@@ -1,0 +1,255 @@
+namespace store
+
+pub const NAR_MAGIC: str = "nix-archive-1"
+pub const NAR_MAX_DEPTH: u64 = 64
+
+@derive(Eq, Copy)
+pub enum NarEntryKind {
+    Regular
+    Executable
+    Symlink
+    Directory
+}
+
+pub struct NarEntry {
+    pub rel_path: str
+    pub kind: NarEntryKind
+    pub data_off: u64
+    pub data_len: u64
+    pub target: str
+}
+
+@derive(Copy)
+priv struct NarSpan {
+    off: u64
+    len: u64
+}
+
+@derive(Copy)
+priv struct NarReader {
+    pos: u64
+}
+
+priv fn read_u64_le(data: [u8], mut r: NarReader) -> u64 fails { Error } {
+    if data.len() - r.pos < 8 {
+        fail Error { msg: "truncated nar u64 length" }
+    }
+    let p = r.pos
+    r.pos += 8
+    let b0 = data[p].to_u64()
+    let b1 = data[p + 1].to_u64() << 8
+    let b2 = data[p + 2].to_u64() << 16
+    let b3 = data[p + 3].to_u64() << 24
+    let b4 = data[p + 4].to_u64() << 32
+    let b5 = data[p + 5].to_u64() << 40
+    let b6 = data[p + 6].to_u64() << 48
+    let b7 = data[p + 7].to_u64() << 56
+    b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7
+}
+
+priv fn read_padded_span(data: [u8], mut r: NarReader) -> NarSpan fails { Error } {
+    let len = read_u64_le(data, mut r)?
+    if data.len() - r.pos < len {
+        fail Error { msg: "truncated nar payload" }
+    }
+    let off = r.pos
+    r.pos += len
+    let rem = len % 8
+    if rem != 0 {
+        let pad = 8 - rem
+        if data.len() - r.pos < pad {
+            fail Error { msg: "truncated nar padding" }
+        }
+        for i in 0..pad {
+            if data[r.pos + i] != 0 {
+                fail Error { msg: "non-zero nar padding byte" }
+            }
+        }
+        r.pos += pad
+    }
+    NarSpan { off: off, len: len }
+}
+
+priv fn read_nar_str(data: [u8], mut r: NarReader) -> str fails { Error } {
+    let span = read_padded_span(data, mut r)?
+    let slice = data[span.off..span.off + span.len]
+    std.text.from_utf8_slice(slice) catch {
+        std.Malformed => fail Error { msg: "invalid utf-8 in nar token" }
+    }
+}
+
+priv fn expect_nar_str(data: [u8], mut r: NarReader, expected: str) fails { Error } {
+    let got = read_nar_str(data, mut r)?
+    if got != expected {
+        fail Error { msg: "expected nar token '$expected', got '$got'" }
+    }
+}
+
+priv fn validate_entry_name(name: str) fails { Error } {
+    if name.is_empty() {
+        fail Error { msg: "empty nar directory entry name" }
+    }
+    if name == "." || name == ".." {
+        fail Error { msg: "invalid nar directory entry name: $name" }
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '/' || b == 0 {
+            fail Error { msg: "illegal byte in nar directory entry name: $name" }
+        }
+    }
+}
+
+priv fn str_gt_bytes(a: str, b: str) -> bool {
+    let min_len = std.num.min(a.len(), b.len())
+    for i in 0..min_len {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab != bb {
+            return ab > bb
+        }
+    }
+    a.len() > b.len()
+}
+
+priv fn parse_nar_node(
+    data: [u8]
+    mut r: NarReader
+    rel_path: str
+    depth: u64
+    mut out: Vec<NarEntry>
+) fails { Error } {
+    if depth > NAR_MAX_DEPTH {
+        fail Error { msg: "nar nesting exceeds max depth" }
+    }
+    expect_nar_str(data, mut r, "(")?
+    expect_nar_str(data, mut r, "type")?
+    let kind_str = read_nar_str(data, mut r)?
+
+    if kind_str == "regular" {
+        let tok = read_nar_str(data, mut r)?
+        let kind = NarEntryKind.Regular
+        if tok == "executable" {
+            expect_nar_str(data, mut r, "")?
+            kind = NarEntryKind.Executable
+            expect_nar_str(data, mut r, "contents")?
+        } else if tok != "contents" {
+            fail Error { msg: "unexpected regular nar field: $tok" }
+        }
+        let span = read_padded_span(data, mut r)?
+        expect_nar_str(data, mut r, ")")?
+        out.push(NarEntry {
+            rel_path: rel_path.clone()
+            kind: kind
+            data_off: span.off
+            data_len: span.len
+            target: ""
+        })
+        return
+    }
+
+    if kind_str == "symlink" {
+        expect_nar_str(data, mut r, "target")?
+        let target = read_nar_str(data, mut r)?
+        for i in 0..target.len() {
+            if target.byte(i) == 0 {
+                fail Error { msg: "nul byte in nar symlink target" }
+            }
+        }
+        expect_nar_str(data, mut r, ")")?
+        out.push(NarEntry {
+            rel_path: rel_path.clone()
+            kind: NarEntryKind.Symlink
+            data_off: 0
+            data_len: 0
+            target: target
+        })
+        return
+    }
+
+    if kind_str == "directory" {
+        out.push(NarEntry {
+            rel_path: rel_path.clone()
+            kind: NarEntryKind.Directory
+            data_off: 0
+            data_len: 0
+            target: ""
+        })
+        let prev_name = ""
+        let has_prev = false
+        loop {
+            let tok = read_nar_str(data, mut r)?
+            if tok == ")" {
+                break
+            }
+            if tok != "entry" {
+                fail Error { msg: "unexpected directory nar token: $tok" }
+            }
+            expect_nar_str(data, mut r, "(")?
+            expect_nar_str(data, mut r, "name")?
+            let name = read_nar_str(data, mut r)?
+            validate_entry_name(name)?
+            if has_prev && !str_gt_bytes(name, prev_name) {
+                fail Error { msg: "nar directory entries not strictly sorted: $name" }
+            }
+            prev_name = name.clone()
+            has_prev = true
+            expect_nar_str(data, mut r, "node")?
+            let child_path = if rel_path.is_empty() {
+                name
+            } else {
+                "$rel_path/$name"
+            }
+            parse_nar_node(data, mut r, child_path, depth + 1, mut out)?
+            expect_nar_str(data, mut r, ")")?
+        }
+        return
+    }
+
+    fail Error { msg: "unknown nar node type: $kind_str" }
+}
+
+pub fn parse_nar(data: [u8]) -> Vec<NarEntry> fails { Error } {
+    let r = NarReader { pos: 0 }
+    expect_nar_str(data, mut r, NAR_MAGIC)?
+    let entries: Vec<NarEntry> = []
+    parse_nar_node(data, mut r, "", 0, mut entries)?
+    if r.pos != data.len() {
+        fail Error { msg: "trailing bytes after nar root node" }
+    }
+    entries
+}
+
+pub fn nar_write_bytes(mut out: std.bytes.Bytes, data: [u8]) {
+    let len = data.len()
+    out.push_u64_le(len)
+    out.push_bytes(data)
+    let rem = len % 8
+    if rem != 0 {
+        let pad = 8 - rem
+        for _ in 0..pad {
+            out.push_byte(0)
+        }
+    }
+}
+
+pub fn nar_write_str(mut out: std.bytes.Bytes, s: str) {
+    let raw = std.bytes.of_str(s)
+    nar_write_bytes(mut out, raw.view_of())
+}
+
+pub fn encode_nar_single_file(contents: [u8], executable: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    nar_write_str(mut out, NAR_MAGIC)
+    nar_write_str(mut out, "(")
+    nar_write_str(mut out, "type")
+    nar_write_str(mut out, "regular")
+    if executable {
+        nar_write_str(mut out, "executable")
+        nar_write_str(mut out, "")
+    }
+    nar_write_str(mut out, "contents")
+    nar_write_bytes(mut out, contents)
+    nar_write_str(mut out, ")")
+    std.bytes.Bytes.into_vec(move out)
+}

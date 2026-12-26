@@ -1,0 +1,162 @@
+namespace store
+
+pub struct HydraOutputs {
+    pub nix_name: str
+    pub bin_path: Option<str>
+    pub out_path: Option<str>
+    pub lib_path: Option<str>
+}
+
+pub struct BasePkgSpec {
+    pub attr: str
+    pub prefer_lib_only: bool
+}
+
+priv fn is_attr_char(b: u8) -> bool {
+    if b >= 'a' && b <= 'z' { return true }
+    if b >= 'A' && b <= 'Z' { return true }
+    if b >= '0' && b <= '9' { return true }
+    b == '_' || b == '.' || b == '-'
+}
+
+pub fn is_valid_hydra_attr(attr: str) -> bool {
+    let n = attr.len()
+    if n == 0 {
+        return false
+    }
+    if attr.byte(0) == '.' || attr.byte(n - 1) == '.' {
+        return false
+    }
+    if attr.contains("..") {
+        return false
+    }
+    for i in 0..n {
+        if !is_attr_char(attr.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn hydra_job_urls(channel: str, attr: str, system: str) -> Vec<str> fails { Error } {
+    if system != "x86_64-linux" && system != "aarch64-linux" {
+        fail Error { msg: "unsupported system: $system" }
+    }
+    if !is_valid_hydra_attr(attr) {
+        fail Error { msg: "invalid hydra attribute: $attr" }
+    }
+    let trunk_url = "https://hydra.nixos.org/job/nixpkgs/trunk/$attr.$system/latest-finished"
+    if channel == "26.05" {
+        return [
+            "https://hydra.nixos.org/job/nixos/release-26.05/nixpkgs.$attr.$system/latest-finished"
+            trunk_url
+        ]
+    }
+    if channel == "latest" {
+        return [
+            "https://hydra.nixos.org/job/nixos/trunk-combined/nixpkgs.$attr.$system/latest-finished"
+            trunk_url
+        ]
+    }
+    fail Error { msg: "unsupported hydra channel: $channel" }
+}
+
+priv fn extract_output_path(outputs_cur: std.json.Cursor, name: str) -> Option<str> fails { Error } {
+    let opt = outputs_cur.opt_field(name) catch {
+        std.json.Bad => fail Error { msg: "malformed hydra buildoutputs.$name" }
+    }
+    let .Some(entry) = opt else {
+        return .None
+    }
+    let path = entry.opt_str("path") catch {
+        std.json.Bad => fail Error { msg: "malformed hydra buildoutputs.$name.path" }
+    }
+    let .Some(p) = path else {
+        return .None
+    }
+    if !is_valid_store_path(p) {
+        fail Error { msg: "invalid store path in hydra buildoutputs.$name.path: $p" }
+    }
+    .Some(p)
+}
+
+pub fn parse_hydra_build_json(raw: str) -> HydraOutputs fails { Error } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+    let finished = cur.u64_or("finished", 0) catch {
+        std.json.Bad => fail Error { msg: "invalid hydra json: finished" }
+    }
+    if finished != 1 {
+        fail Error { msg: "hydra build is not finished" }
+    }
+    let buildstatus = cur.u64_or("buildstatus", 1) catch {
+        std.json.Bad => fail Error { msg: "invalid hydra json: buildstatus" }
+    }
+    if buildstatus != 0 {
+        fail Error { msg: "hydra build failed with status $buildstatus" }
+    }
+    let nix_name = cur.str_or("nixname", "") catch {
+        std.json.Bad => fail Error { msg: "invalid hydra json: nixname" }
+    }
+    let outputs_cur = cur.field("buildoutputs") catch {
+        std.json.Bad => fail Error { msg: "invalid hydra json: missing buildoutputs" }
+    }
+    let bin_path = extract_output_path(outputs_cur, "bin")?
+    let out_path = extract_output_path(outputs_cur, "out")?
+    let lib_path = extract_output_path(outputs_cur, "lib")?
+    HydraOutputs {
+        nix_name: nix_name
+        bin_path: bin_path
+        out_path: out_path
+        lib_path: lib_path
+    }
+}
+
+pub fn select_app_output_paths(outputs: HydraOutputs, prefer_lib_only: bool) -> Vec<str> fails { Error } {
+    let chosen: Vec<str> = []
+    if prefer_lib_only {
+        if outputs.lib_path is .Some(lp) {
+            chosen.push(lp.clone())
+            return chosen
+        }
+        if outputs.out_path is .Some(op) {
+            chosen.push(op.clone())
+            return chosen
+        }
+        fail Error { msg: "hydra build has neither lib nor out output" }
+    }
+    if outputs.bin_path is .Some(bp) {
+        chosen.push(bp.clone())
+    }
+    if outputs.out_path is .Some(op) {
+        if !chosen.contains(op) {
+            chosen.push(op.clone())
+        }
+    }
+    if chosen.is_empty() {
+        if outputs.lib_path is .Some(lp) {
+            chosen.push(lp.clone())
+        }
+    }
+    if chosen.is_empty() {
+        fail Error { msg: "hydra build has no usable bin/out/lib output" }
+    }
+    chosen
+}
+
+pub fn base_fhs_specs() -> Vec<BasePkgSpec> {
+    [
+        BasePkgSpec { attr: "bashInteractive", prefer_lib_only: false }
+        BasePkgSpec { attr: "coreutils", prefer_lib_only: false }
+        BasePkgSpec { attr: "findutils", prefer_lib_only: false }
+        BasePkgSpec { attr: "gnugrep", prefer_lib_only: false }
+        BasePkgSpec { attr: "gnused", prefer_lib_only: false }
+        BasePkgSpec { attr: "gawk", prefer_lib_only: false }
+        BasePkgSpec { attr: "diffutils", prefer_lib_only: false }
+        BasePkgSpec { attr: "which", prefer_lib_only: false }
+        BasePkgSpec { attr: "less", prefer_lib_only: false }
+        BasePkgSpec { attr: "cacert", prefer_lib_only: false }
+        BasePkgSpec { attr: "tzdata", prefer_lib_only: false }
+        BasePkgSpec { attr: "glibc", prefer_lib_only: false }
+        BasePkgSpec { attr: "gcc-unwrapped", prefer_lib_only: true }
+    ]
+}

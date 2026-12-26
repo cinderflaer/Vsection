@@ -1,0 +1,202 @@
+namespace store
+
+pub struct Error {
+    pub msg: str
+}
+
+pub const NIX_BASE32_ALPHABET: str = "0123456789abcdfghijklmnpqrsvwxyz"
+
+pub fn nix_base32_value(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' {
+        return .Some((b - '0').to_u64())
+    }
+    if b >= 'a' && b <= 'd' {
+        return .Some((b - 'a').to_u64() + 10)
+    }
+    if b >= 'f' && b <= 'i' {
+        return .Some((b - 'f').to_u64() + 14)
+    }
+    if b >= 'j' && b <= 'n' {
+        return .Some((b - 'j').to_u64() + 18)
+    }
+    if b >= 'p' && b <= 's' {
+        return .Some((b - 'p').to_u64() + 23)
+    }
+    if b >= 'v' && b <= 'z' {
+        return .Some((b - 'v').to_u64() + 27)
+    }
+    .None
+}
+
+pub fn is_nix_base32_char(b: u8) -> bool {
+    nix_base32_value(b).is_some()
+}
+
+pub fn encode_nix_base32(bytes: [u8]) -> str {
+    let n = bytes.len()
+    if n == 0 {
+        return ""
+    }
+    let len_chars = (n * 8 + 4) / 5
+    let out = std.bytes.Bytes.with_capacity(len_chars)
+    for k in 0..len_chars {
+        let idx = len_chars - 1 - k
+        let b = idx * 5
+        let i = b / 8
+        let j = b % 8
+        let lo = bytes[i].to_u64() >> j
+        let hi = if i + 1 < n {
+            bytes[i + 1].to_u64() << (8 - j)
+        } else {
+            0
+        }
+        let c = (lo | hi) & 0x1f
+        out.push_byte(NIX_BASE32_ALPHABET.byte(c))
+    }
+    out.to_str() catch {
+        std.Malformed => {
+            assert false
+            ""
+        }
+    }
+}
+
+pub fn decode_nix_base32(s: str) -> Vec<u8> fails { Error } {
+    let s_len = s.len()
+    if s_len == 0 {
+        return []
+    }
+    let out_len = (s_len * 5) / 8
+    let out = Vec.filled<u8>(out_len, 0)
+    for k in 0..s_len {
+        let n = s_len - 1 - k
+        let ch = s.byte(k)
+        let digit = match nix_base32_value(ch) {
+            .Some(v) => v
+            .None => fail Error { msg: "invalid nix base32 character" }
+        }
+        let b = n * 5
+        let i = b / 8
+        let j = b % 8
+        if i >= out_len {
+            if digit != 0 {
+                fail Error { msg: "nix base32 trailing bits overflow" }
+            }
+        } else {
+            out[i] = (out[i].to_u64() | ((digit << j) & 0xff)).to_u8()
+            let spill = digit >> (8 - j)
+            if i + 1 < out_len {
+                out[i + 1] = (out[i + 1].to_u64() | spill).to_u8()
+            } else if spill != 0 {
+                fail Error { msg: "nix base32 non-zero trailing bits" }
+            }
+        }
+    }
+    out
+}
+
+pub fn decode_base64(s: str) -> Vec<u8> fails { Error } {
+    let raw = std.bytes.of_str(s)
+    std.enc.base64_decode_vec(raw.view_of(), .Standard) catch {
+        std.Malformed => fail Error { msg: "invalid base64 encoding" }
+    }
+}
+
+pub fn sha256_nix_base32(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    let buf = std.bytes.Bytes.with_capacity(32)
+    for i in 0..32 {
+        buf.push_byte(digest[i])
+    }
+    let encoded = encode_nix_base32(buf.view_of())
+    "sha256:$encoded"
+}
+
+priv fn vec_to_hash32(v: Vec<u8>) -> [u8; 32] fails { Error } {
+    if v.len() != 32 {
+        fail Error { msg: "sha256 digest must be 32 bytes" }
+    }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        out[i] = v[i]
+    }
+    out
+}
+
+pub fn parse_sha256_hash(raw: str) -> [u8; 32] fails { Error } {
+    if raw.starts_with("sha256:") {
+        let rest = raw[7..raw.len()].clone()
+        if rest.len() == 52 {
+            let decoded = decode_nix_base32(rest)?
+            return vec_to_hash32(decoded)?
+        }
+        if rest.len() == 64 {
+            let decoded = std.enc.hex_decode_vec(rest) catch {
+                std.Malformed => fail Error { msg: "invalid sha256 hex digest" }
+            }
+            return vec_to_hash32(decoded)?
+        }
+        fail Error { msg: "invalid sha256 digest length" }
+    }
+    if raw.starts_with("sha256-") {
+        let rest = raw[7..raw.len()].clone()
+        let decoded = decode_base64(rest)?
+        return vec_to_hash32(decoded)?
+    }
+    fail Error { msg: "unsupported hash prefix (expected sha256: or sha256-)" }
+}
+
+priv fn is_store_name_char(b: u8) -> bool {
+    if b >= 'a' && b <= 'z' { return true }
+    if b >= 'A' && b <= 'Z' { return true }
+    if b >= '0' && b <= '9' { return true }
+    b == '+' || b == '_' || b == '.' || b == '-' || b == '?' || b == '='
+}
+
+pub fn is_valid_store_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0 {
+        return false
+    }
+    if name.contains("..") {
+        return false
+    }
+    for i in 0..n {
+        if !is_store_name_char(name.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_valid_store_basename(base: str) -> bool {
+    let n = base.len()
+    if n < 34 {
+        return false
+    }
+    for i in 0..32 {
+        if !is_nix_base32_char(base.byte(i)) {
+            return false
+        }
+    }
+    if base.byte(32) != '-' {
+        return false
+    }
+    let name = base[33..n].clone()
+    is_valid_store_name(name)
+}
+
+pub fn is_valid_store_path(p: str) -> bool {
+    if !p.starts_with("/nix/store/") {
+        return false
+    }
+    let rest = p[11..p.len()].clone()
+    is_valid_store_basename(rest)
+}
+
+pub fn store_path_hash(p: str) -> str fails { Error } {
+    if !is_valid_store_path(p) {
+        fail Error { msg: "invalid nix store path: $p" }
+    }
+    p[11..43].clone()
+}

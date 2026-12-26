@@ -1,0 +1,51 @@
+namespace store
+
+pub struct LinkerPaths {
+    pub primary: str
+    pub fallback: str
+}
+
+pub fn dynamic_linker_paths(system: str) -> LinkerPaths fails { Error } {
+    if system == "x86_64-linux" {
+        return LinkerPaths {
+            primary: "lib64/ld-linux-x86-64.so.2"
+            fallback: "lib/ld-linux-x86-64.so.2"
+        }
+    }
+    if system == "aarch64-linux" {
+        return LinkerPaths {
+            primary: "lib/ld-linux-aarch64.so.1"
+            fallback: "lib/ld-linux-aarch64.so.1"
+        }
+    }
+    fail Error { msg: "unsupported system architecture: $system" }
+}
+
+pub fn etc_passwd() -> str {
+    "root:x:0:0:System administrator:/root:/bin/sh\nnobody:x:65534:65534:Unprivileged account:/var/empty:/sbin/nologin\n"
+}
+
+pub fn etc_group() -> str {
+    "root:x:0:\nnogroup:x:65534:\n"
+}
+
+pub fn etc_os_release() -> str {
+    "ID=venesection\nNAME=\"Venesection FHS Workspace\"\nPRETTY_NAME=\"Venesection Pure-Blood FHS Workspace\"\nVERSION_ID=\"0.1\"\n"
+}
+
+pub fn etc_nsswitch_conf() -> str {
+    "passwd: files\ngroup: files\nhosts: files dns\n"
+}
+
+pub fn etc_hosts() -> str {
+    "127.0.0.1 localhost\n::1 localhost\n"
+}
+
+pub fn etc_profile(tzdata_path: str) -> str {
+    let base = "export PATH=\"/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin\"\nexport SSL_CERT_FILE=\"/etc/ssl/certs/ca-bundle.crt\"\nexport NIX_SSL_CERT_FILE=\"/etc/ssl/certs/ca-bundle.crt\"\n"
+    if tzdata_path.is_empty() {
+        base
+    } else {
+        "${base}export TZDIR=\"$tzdata_path/share/zoneinfo\"\n"
+    }
+}

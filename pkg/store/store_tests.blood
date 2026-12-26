@@ -1,0 +1,454 @@
+namespace store
+
+const JQ_NARINFO: str = "StorePath: /nix/store/54dx99c6ph9hpz8k6sh9k4n21yvb259n-jq-1.8.2\nURL: nar/1v8sjgcyyr1yqcnx13ndvvf87z9kqdh36w63vjnjg2l7ldcnhzpk.nar.zst\nCompression: zstd\nFileHash: sha256:0wad92mmgcl0d627qdcd14wy5kzcxkg3v022r7fcclim8q3sp70a\nFileSize: 175313\nNarHash: sha256:1v8sjgcyyr1yqcnx13ndvvf87z9kqdh36w63vjnjg2l7ldcnhzpk\nNarSize: 458776\nReferences: 54dx99c6ph9hpz8k6sh9k4n21yvb259n-jq-1.8.2 dri4ss0rvnmklyyl1i2vqmdg1nr79vnc-oniguruma-6.9.10-lib q4ncxd1d509cmav0w39vfsavxq85ljrl-glibc-2.44-94\nDeriver: 0r2vwl043v9qpaa0ps83wl77173zzz27-jq-1.8.2.drv\nSig: cache.nixos.org-1:LrmYOUEIUMsmg0TsQGiOaiRQMWp2o+t/QKQS791NavNfZ0vcBCLqUrJ6Od6GrXqaY7dIm0Q2GS/7gruVxhP3Dg==\n"
+
+test "sha256 empty nix base32" {
+    let empty: Vec<u8> = []
+    let got = sha256_nix_base32(empty.view_of())
+    assert got == "sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73"
+}
+
+test "nix base32 roundtrip" {
+    let cases = [
+        std.bytes.of_str("")
+        std.bytes.of_str("a")
+        std.bytes.of_str("hello world")
+        std.bytes.of_str("venesection-pure-blood-store-0123456789")
+    ]
+    for case in cases {
+        let enc = encode_nix_base32(case.view_of())
+        let dec = decode_nix_base32(enc) catch {
+            Error { .. } => {
+                assert false
+                Vec.new<u8>()
+            }
+        }
+        assert dec.len() == case.len()
+        for i in 0..dec.len() {
+            assert dec[i] == case[i]
+        }
+    }
+}
+
+test "nix base32 rejects omitted chars" {
+    let bad = ["e", "o", "t", "u", "A", "0e0", "0o0", "0t0", "0u0"]
+    for s in bad {
+        let failed = false
+        let _ = decode_nix_base32(s) catch {
+            Error { .. } => {
+                failed = true
+                Vec.new<u8>()
+            }
+        }
+        assert failed
+    }
+}
+
+test "parse sha256 all formats match" {
+    // SHA-256("") in Nix base32, SRI base64, and hex
+    let h_nix: [u8; 32] = parse_sha256_hash("sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73") catch {
+        Error { .. } => {
+            assert false
+            [0; 32]
+        }
+    }
+    let h_sri: [u8; 32] = parse_sha256_hash("sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=") catch {
+        Error { .. } => {
+            assert false
+            [0; 32]
+        }
+    }
+    let h_hex: [u8; 32] = parse_sha256_hash("sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") catch {
+        Error { .. } => {
+            assert false
+            [0; 32]
+        }
+    }
+    for i in 0..32 {
+        assert h_nix[i] == h_sri[i]
+        assert h_nix[i] == h_hex[i]
+    }
+}
+
+test "store path validation" {
+    let good = "/nix/store/54dx99c6ph9hpz8k6sh9k4n21yvb259n-jq-1.8.2"
+    assert is_valid_store_path(good)
+    let h = store_path_hash(good) catch {
+        Error { .. } => {
+            assert false
+            ""
+        }
+    }
+    assert h == "54dx99c6ph9hpz8k6sh9k4n21yvb259n"
+
+    let bad = [
+        ""
+        "/tmp/54dx99c6ph9hpz8k6sh9k4n21yvb259n-jq-1.8.2"
+        "/nix/store/54dx99c6ph9hpz8k6sh9k4n21yvb259-jq-1.8.2"
+        "/nix/store/54dx99c6ph9hpz8k6sh9k4n21yvb259e-jq-1.8.2"
+        "/nix/store/54dx99c6ph9hpz8k6sh9k4n21yvb259n-"
+        "/nix/store/54dx99c6ph9hpz8k6sh9k4n21yvb259n-jq/bin"
+        "/nix/store/54dx99c6ph9hpz8k6sh9k4n21yvb259n-..jq"
+    ]
+    for p in bad {
+        assert !is_valid_store_path(p)
+    }
+}
+
+priv fn must_parse_narinfo(raw: str) -> NarInfo {
+    parse_narinfo(raw) catch {
+        Error { .. } => {
+            assert false
+            NarInfo {
+                store_path: ""
+                url: ""
+                compression: ""
+                file_hash: ""
+                file_size: 0
+                nar_hash: ""
+                nar_size: 0
+                references: []
+                sigs: []
+            }
+        }
+    }
+}
+
+priv fn must_verify_sig(info: NarInfo, key_name: str, pubkey_b64: str) -> bool {
+    verify_narinfo_sig(info, key_name, pubkey_b64) catch {
+        Error { .. } => {
+            assert false
+            false
+        }
+    }
+}
+
+test "narinfo real cache.nixos.org-1 sig valid" {
+    let info = must_parse_narinfo(JQ_NARINFO)
+    assert info.store_path == "/nix/store/54dx99c6ph9hpz8k6sh9k4n21yvb259n-jq-1.8.2"
+    assert info.compression == "zstd"
+    assert info.file_size == 175313
+    assert info.nar_size == 458776
+    assert info.references.len() == 3
+    assert info.sigs.len() == 1
+
+    assert must_verify_sig(info, CACHE_NIXOS_ORG_KEY_NAME, CACHE_NIXOS_ORG_PUBKEY_B64)
+}
+
+test "narinfo tampered sig fails" {
+    let info = must_parse_narinfo(JQ_NARINFO)
+
+    let bad_hash = NarInfo {
+        store_path: info.store_path.clone()
+        url: info.url.clone()
+        compression: info.compression.clone()
+        file_hash: info.file_hash.clone()
+        file_size: info.file_size
+        nar_hash: "sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73"
+        nar_size: info.nar_size
+        references: info.references.clone()
+        sigs: info.sigs.clone()
+    }
+    assert !must_verify_sig(bad_hash, CACHE_NIXOS_ORG_KEY_NAME, CACHE_NIXOS_ORG_PUBKEY_B64)
+
+    let bad_path = NarInfo {
+        store_path: "/nix/store/54dx99c6ph9hpz8k6sh9k4n21yvb259n-evil-1.0"
+        url: info.url.clone()
+        compression: info.compression.clone()
+        file_hash: info.file_hash.clone()
+        file_size: info.file_size
+        nar_hash: info.nar_hash.clone()
+        nar_size: info.nar_size
+        references: info.references.clone()
+        sigs: info.sigs.clone()
+    }
+    assert !must_verify_sig(bad_path, CACHE_NIXOS_ORG_KEY_NAME, CACHE_NIXOS_ORG_PUBKEY_B64)
+
+    let bad_sig_list: Vec<str> = ["cache.nixos.org-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="]
+    let bad_sig = NarInfo {
+        store_path: info.store_path.clone()
+        url: info.url.clone()
+        compression: info.compression.clone()
+        file_hash: info.file_hash.clone()
+        file_size: info.file_size
+        nar_hash: info.nar_hash.clone()
+        nar_size: info.nar_size
+        references: info.references.clone()
+        sigs: bad_sig_list
+    }
+    assert !must_verify_sig(bad_sig, CACHE_NIXOS_ORG_KEY_NAME, CACHE_NIXOS_ORG_PUBKEY_B64)
+
+    assert !must_verify_sig(info, "other-key-1", CACHE_NIXOS_ORG_PUBKEY_B64)
+}
+
+test "narinfo rejects bad urls and refs" {
+    let bad_url = "StorePath: /nix/store/54dx99c6ph9hpz8k6sh9k4n21yvb259n-jq-1.8.2\nURL: nar/../secret.nar.zst\nCompression: zstd\nFileHash: sha256:0wad92mmgcl0d627qdcd14wy5kzcxkg3v022r7fcclim8q3sp70a\nFileSize: 1\nNarHash: sha256:1v8sjgcyyr1yqcnx13ndvvf87z9kqdh36w63vjnjg2l7ldcnhzpk\nNarSize: 1\n"
+    let failed_url = false
+    let _ = parse_narinfo(bad_url) catch {
+        Error { .. } => {
+            failed_url = true
+            NarInfo { store_path: "", url: "", compression: "", file_hash: "", file_size: 0, nar_hash: "", nar_size: 0, references: [], sigs: [] }
+        }
+    }
+    assert failed_url
+
+    let bad_ref = "StorePath: /nix/store/54dx99c6ph9hpz8k6sh9k4n21yvb259n-jq-1.8.2\nURL: nar/1v8sjgcyyr1yqcnx13ndvvf87z9kqdh36w63vjnjg2l7ldcnhzpk.nar.zst\nCompression: zstd\nFileHash: sha256:0wad92mmgcl0d627qdcd14wy5kzcxkg3v022r7fcclim8q3sp70a\nFileSize: 1\nNarHash: sha256:1v8sjgcyyr1yqcnx13ndvvf87z9kqdh36w63vjnjg2l7ldcnhzpk\nNarSize: 1\nReferences: ../evil\n"
+    let failed_ref = false
+    let _ = parse_narinfo(bad_ref) catch {
+        Error { .. } => {
+            failed_ref = true
+            NarInfo { store_path: "", url: "", compression: "", file_hash: "", file_size: 0, nar_hash: "", nar_size: 0, references: [], sigs: [] }
+        }
+    }
+    assert failed_ref
+}
+
+test "hydra urls and json" {
+    let urls = hydra_job_urls("26.05", "jq", "x86_64-linux") catch {
+        Error { .. } => {
+            assert false
+            Vec.new<str>()
+        }
+    }
+    assert urls.len() == 2
+    assert urls[0] == "https://hydra.nixos.org/job/nixos/release-26.05/nixpkgs.jq.x86_64-linux/latest-finished"
+
+    let latest_urls = hydra_job_urls("latest", "curl", "aarch64-linux") catch {
+        Error { .. } => {
+            assert false
+            Vec.new<str>()
+        }
+    }
+    assert latest_urls[0] == "https://hydra.nixos.org/job/nixos/trunk-combined/nixpkgs.curl.aarch64-linux/latest-finished"
+
+    let jq_json = "{\"finished\":1,\"buildstatus\":0,\"nixname\":\"jq-1.8.2\",\"buildoutputs\":{\"bin\":{\"path\":\"/nix/store/54dx99c6ph9hpz8k6sh9k4n21yvb259n-jq-1.8.2\"},\"out\":{\"path\":\"/nix/store/dri4ss0rvnmklyyl1i2vqmdg1nr79vnc-jq-1.8.2-out\"}}}"
+    let parsed = parse_hydra_build_json(jq_json) catch {
+        Error { .. } => {
+            assert false
+            HydraOutputs { nix_name: "", bin_path: .None, out_path: .None, lib_path: .None }
+        }
+    }
+    assert parsed.nix_name == "jq-1.8.2"
+    let paths = select_app_output_paths(parsed, false) catch {
+        Error { .. } => {
+            assert false
+            Vec.new<str>()
+        }
+    }
+    assert paths.len() == 2
+
+    let gcc_json = "{\"finished\":1,\"buildstatus\":0,\"nixname\":\"gcc-15\",\"buildoutputs\":{\"lib\":{\"path\":\"/nix/store/q4ncxd1d509cmav0w39vfsavxq85ljrl-gcc-15-lib\"},\"out\":{\"path\":\"/nix/store/dri4ss0rvnmklyyl1i2vqmdg1nr79vnc-gcc-15\"}}}"
+    let gcc_out = parse_hydra_build_json(gcc_json) catch {
+        Error { .. } => {
+            assert false
+            HydraOutputs { nix_name: "", bin_path: .None, out_path: .None, lib_path: .None }
+        }
+    }
+    let gcc_paths = select_app_output_paths(gcc_out, true) catch {
+        Error { .. } => {
+            assert false
+            Vec.new<str>()
+        }
+    }
+    assert gcc_paths.len() == 1
+    assert gcc_paths[0] == "/nix/store/q4ncxd1d509cmav0w39vfsavxq85ljrl-gcc-15-lib"
+
+    let failed_json = "{\"finished\":1,\"buildstatus\":1,\"nixname\":\"broken\",\"buildoutputs\":{}}"
+    let saw_fail = false
+    let _ = parse_hydra_build_json(failed_json) catch {
+        Error { .. } => {
+            saw_fail = true
+            HydraOutputs { nix_name: "", bin_path: .None, out_path: .None, lib_path: .None }
+        }
+    }
+    assert saw_fail
+
+    let specs = base_fhs_specs()
+    assert specs.len() == 13
+    assert specs[12].attr == "gcc-unwrapped" && specs[12].prefer_lib_only
+}
+
+priv fn build_sample_dir_nar() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    nar_write_str(mut out, NAR_MAGIC)
+    nar_write_str(mut out, "(")
+    nar_write_str(mut out, "type")
+    nar_write_str(mut out, "directory")
+    nar_write_str(mut out, "entry")
+    nar_write_str(mut out, "(")
+    nar_write_str(mut out, "name")
+    nar_write_str(mut out, "bin")
+    nar_write_str(mut out, "node")
+    nar_write_str(mut out, "(")
+    nar_write_str(mut out, "type")
+    nar_write_str(mut out, "directory")
+    nar_write_str(mut out, "entry")
+    nar_write_str(mut out, "(")
+    nar_write_str(mut out, "name")
+    nar_write_str(mut out, "jq")
+    nar_write_str(mut out, "node")
+    nar_write_str(mut out, "(")
+    nar_write_str(mut out, "type")
+    nar_write_str(mut out, "regular")
+    nar_write_str(mut out, "executable")
+    nar_write_str(mut out, "")
+    nar_write_str(mut out, "contents")
+    nar_write_str(mut out, "#!/bin/sh\necho hi\n")
+    nar_write_str(mut out, ")")
+    nar_write_str(mut out, ")")
+    nar_write_str(mut out, ")")
+    nar_write_str(mut out, ")")
+    nar_write_str(mut out, "entry")
+    nar_write_str(mut out, "(")
+    nar_write_str(mut out, "name")
+    nar_write_str(mut out, "link")
+    nar_write_str(mut out, "node")
+    nar_write_str(mut out, "(")
+    nar_write_str(mut out, "type")
+    nar_write_str(mut out, "symlink")
+    nar_write_str(mut out, "target")
+    nar_write_str(mut out, "bin/jq")
+    nar_write_str(mut out, ")")
+    nar_write_str(mut out, ")")
+    nar_write_str(mut out, ")")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "nar single file and dir roundtrip" {
+    let payload = std.bytes.of_str("hello nar!")
+    let single = encode_nar_single_file(payload.view_of(), false)
+    let entries = parse_nar(single.view_of()) catch {
+        Error { .. } => {
+            assert false
+            Vec.new<NarEntry>()
+        }
+    }
+    assert entries.len() == 1
+    assert entries[0].kind == .Regular
+    assert entries[0].data_len == 10
+
+    let dir_nar = build_sample_dir_nar()
+    let dentries = parse_nar(dir_nar.view_of()) catch {
+        Error { .. } => {
+            assert false
+            Vec.new<NarEntry>()
+        }
+    }
+    assert dentries.len() == 4
+    assert dentries[0].kind == .Directory && dentries[0].rel_path == ""
+    assert dentries[1].kind == .Directory && dentries[1].rel_path == "bin"
+    assert dentries[2].kind == .Executable && dentries[2].rel_path == "bin/jq"
+    let jq_slice = dir_nar[dentries[2].data_off..dentries[2].data_off + dentries[2].data_len]
+    let jq_text = std.text.from_utf8_slice(jq_slice) catch {
+        std.Malformed => {
+            assert false
+            ""
+        }
+    }
+    assert jq_text == "#!/bin/sh\necho hi\n"
+    assert dentries[3].kind == .Symlink && dentries[3].target == "bin/jq"
+}
+
+priv fn expect_nar_rejected(data: [u8]) {
+    let failed = false
+    let _ = parse_nar(data) catch {
+        Error { .. } => {
+            failed = true
+            Vec.new<NarEntry>()
+        }
+    }
+    assert failed
+}
+
+test "nar adversarial rejections" {
+    // 1. Trailing garbage
+    let trail = encode_nar_single_file(std.bytes.of_str("abc").view_of(), false)
+    trail.push(0)
+    expect_nar_rejected(trail.view_of())
+
+    // 2. Non-zero padding byte
+    let badpad = encode_nar_single_file(std.bytes.of_str("a").view_of(), false)
+    let last_idx = badpad.len() - 1
+    badpad[last_idx] = 1
+    expect_nar_rejected(badpad.view_of())
+
+    // 3. Truncated NAR
+    let trunc = encode_nar_single_file(std.bytes.of_str("hello").view_of(), false)
+    let short_vec = trunc.slice(0, trunc.len() - 4)
+    expect_nar_rejected(short_vec.view_of())
+
+    // 4. Traversal entry name ".."
+    let trav = std.bytes.Bytes.new()
+    nar_write_str(mut trav, NAR_MAGIC)
+    nar_write_str(mut trav, "(")
+    nar_write_str(mut trav, "type")
+    nar_write_str(mut trav, "directory")
+    nar_write_str(mut trav, "entry")
+    nar_write_str(mut trav, "(")
+    nar_write_str(mut trav, "name")
+    nar_write_str(mut trav, "..")
+    nar_write_str(mut trav, "node")
+    nar_write_str(mut trav, "(")
+    nar_write_str(mut trav, "type")
+    nar_write_str(mut trav, "directory")
+    nar_write_str(mut trav, ")")
+    nar_write_str(mut trav, ")")
+    nar_write_str(mut trav, ")")
+    expect_nar_rejected(trav.view_of())
+
+    // 5. Unsorted directory entries ("z" before "a")
+    let unsorted = std.bytes.Bytes.new()
+    nar_write_str(mut unsorted, NAR_MAGIC)
+    nar_write_str(mut unsorted, "(")
+    nar_write_str(mut unsorted, "type")
+    nar_write_str(mut unsorted, "directory")
+    nar_write_str(mut unsorted, "entry")
+    nar_write_str(mut unsorted, "(")
+    nar_write_str(mut unsorted, "name")
+    nar_write_str(mut unsorted, "z")
+    nar_write_str(mut unsorted, "node")
+    nar_write_str(mut unsorted, "(")
+    nar_write_str(mut unsorted, "type")
+    nar_write_str(mut unsorted, "directory")
+    nar_write_str(mut unsorted, ")")
+    nar_write_str(mut unsorted, ")")
+    nar_write_str(mut unsorted, "entry")
+    nar_write_str(mut unsorted, "(")
+    nar_write_str(mut unsorted, "name")
+    nar_write_str(mut unsorted, "a")
+    nar_write_str(mut unsorted, "node")
+    nar_write_str(mut unsorted, "(")
+    nar_write_str(mut unsorted, "type")
+    nar_write_str(mut unsorted, "directory")
+    nar_write_str(mut unsorted, ")")
+    nar_write_str(mut unsorted, ")")
+    nar_write_str(mut unsorted, ")")
+    expect_nar_rejected(unsorted.view_of())
+}
+
+test "rootfs seeds and linkers" {
+    let x86 = dynamic_linker_paths("x86_64-linux") catch {
+        Error { .. } => {
+            assert false
+            LinkerPaths { primary: "", fallback: "" }
+        }
+    }
+    assert x86.primary == "lib64/ld-linux-x86-64.so.2"
+    assert x86.fallback == "lib/ld-linux-x86-64.so.2"
+
+    let arm = dynamic_linker_paths("aarch64-linux") catch {
+        Error { .. } => {
+            assert false
+            LinkerPaths { primary: "", fallback: "" }
+        }
+    }
+    assert arm.primary == "lib/ld-linux-aarch64.so.1"
+    assert arm.fallback == "lib/ld-linux-aarch64.so.1"
+
+    assert etc_passwd().contains("root:x:0:0:")
+    assert etc_group().contains("root:x:0:")
+    assert etc_os_release().contains("ID=venesection")
+    assert etc_nsswitch_conf().contains("hosts: files dns")
+    assert etc_hosts().contains("127.0.0.1 localhost")
+    assert etc_profile("/nix/store/tz").contains("TZDIR=\"/nix/store/tz/share/zoneinfo\"")
+}
