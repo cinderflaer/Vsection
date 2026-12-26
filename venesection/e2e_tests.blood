@@ -957,8 +957,10 @@ test "live e2e full suite against release binary" {
         // =========================================================================
         // 9. Starter system.conf templates (`init --template` / `--list-templates`)
         // =========================================================================
+        let existing_conf = std.path.join(work_proj, "system.conf")
+        write_file_str(existing_conf, conf_text)
         let list_tpl = run_bin(bin, ["init", "--list-templates"], work_proj, env)
-        assert_cmd_ok("init --list-templates", list_tpl)
+        assert_cmd_ok("init --list-templates with existing system.conf", list_tpl)
         assert list_tpl.stdout.contains("blood\n")
         assert list_tpl.stdout.contains("rust\n")
         assert list_tpl.stdout.contains("go\n")

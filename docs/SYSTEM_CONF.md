@@ -88,7 +88,7 @@ venesection init -t go --name my-svc --packages protobuf
 
 | Template | Key `devtools` | Caches (`ttl`, `scope`, `max_size`) | Notes |
 | :--- | :--- | :--- | :--- |
-| `blood` | `clang_21`, `lld`, `pkg-config`, `gnutar`, `gzip`, `xz` | `blood` (`/root/.local/blood`, `30d`, `shared`, `2G`), `blood-cache` (`/root/.cache/blood`, `14d`, `shared`, `4G`) | SHA-256-verified Blood `0.0.23` `on_create` install hook |
+| `blood` | `clang_21`, `lld`, `pkg-config`, `gnutar`, `gzip`, `xz` | `blood` (`/root/.cache/blood`, `30d`, `shared`, `4G`) | SHA-256-verified Blood `0.0.23` `on_create` install hook (versioned `toolchain-0.0.23` + `/usr/local/bin/blood` symlink, matching root `/system.conf`) |
 | `rust` | `rustc`, `cargo`, `clippy`, `rustfmt`, `pkg-config`, `gcc` | `cargo` (`/root/.cargo`, `14d`, `shared`, `8G`), `cargo-target` (`/root/.cache/cargo-target`, `7d`, `project`, `8G`) | Sets `CARGO_TARGET_DIR` outside `/work` to keep host checkout clean |
 | `go` | `go`, `gopls`, `golangci-lint` | `gomod` (`/root/go/pkg/mod`, `14d`, `shared`, `4G`), `gobuild` (`/root/.cache/go-build`, `7d`, `project`, `4G`) | Sets `GOPATH`, `GOMODCACHE`, and `GOCACHE` |
 | `python` | `python3`, `uv`, `ruff` | `uv` (`/root/.cache/uv`, `14d`, `shared`, `4G`), `pip` (`/root/.cache/pip`, `14d`, `shared`, `2G`) | Sets `UV_CACHE_DIR`, `PIP_CACHE_DIR`, `PYTHONDONTWRITEBYTECODE=1` |

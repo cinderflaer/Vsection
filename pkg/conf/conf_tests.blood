@@ -719,26 +719,40 @@ test "render_template_toml round-trips all 5 starter templates" {
         assert cfg.hostname == "tpl-$t"
         assert cfg.nix.rev == VALID_REV
         assert cfg.nix.nar_hash == VALID_HASH
-        assert cfg.caches.len() == 2
-        assert cfg.caches[0].max_size_bytes > 0
-        assert cfg.caches[1].max_size_bytes > 0
+        let expected_caches: u64 = if t == "blood" { 1 } else { 2 }
+        assert cfg.caches.len() == expected_caches
+        for c in cfg.caches {
+            assert c.max_size_bytes > 0
+        }
         require_locked(cfg)?
     }
 
-    // Verify blood template specifics
+    // Verify blood template specifics (parity with root /system.conf)
     let blood_cfg = parse(render_template_toml("blood", "bproj", VALID_REV, VALID_HASH, [])?)?
     assert blood_cfg.devtools.contains("clang_21")
     assert blood_cfg.devtools.contains("lld")
     assert blood_cfg.on_create.len() == 2
     assert blood_cfg.on_create[0].contains("22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a")
-    assert blood_cfg.on_create[0].contains("/root/.local/blood")
+    assert blood_cfg.on_create[0].contains("/root/.cache/blood/toolchain-0.0.23")
+    assert blood_cfg.on_create[0].contains("rm -rf \"$$dir\"")
+    assert blood_cfg.on_create[0].contains("mv \"$$tmp/install\" \"$$dir\"")
+    assert blood_cfg.on_create[0].contains("ln -sf \"$$dir/blood\" /usr/local/bin/blood")
+    assert blood_cfg.caches.len() == 1
     assert blood_cfg.caches[0].name == "blood"
-    assert blood_cfg.caches[0].target == "/root/.local/blood"
+    assert blood_cfg.caches[0].target == "/root/.cache/blood"
     assert blood_cfg.caches[0].scope == .Shared
-    assert blood_cfg.caches[0].max_size_bytes == 2 * 1024 * 1024 * 1024
-    assert blood_cfg.caches[1].name == "blood-cache"
-    assert blood_cfg.caches[1].target == "/root/.cache/blood"
-    assert blood_cfg.caches[1].max_size_bytes == 4 * 1024 * 1024 * 1024
+    assert blood_cfg.caches[0].max_size_bytes == 4 * 1024 * 1024 * 1024
+    for e in blood_cfg.env {
+        assert e.key != "PATH"
+    }
+    assert blood_cfg.env.contains(EnvEntry {
+        key: "BLOOD_STD_STORE",
+        value: "/root/.cache/blood/toolchain-0.0.23/std-store",
+    })
+    assert blood_cfg.env.contains(EnvEntry {
+        key: "BLOOD_CACHE_DIR",
+        value: "/root/.cache/blood",
+    })
 
     // Verify rust template specifics (CARGO_TARGET_DIR off /work)
     let rust_cfg = parse(render_template_toml("rust", "rproj", VALID_REV, VALID_HASH, [])?)?

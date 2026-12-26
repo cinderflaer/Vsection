@@ -31,21 +31,22 @@ priv struct TemplateSpec {
 priv fn blood_on_create_script() -> str {
     let s = ""
     s.push("\"\"\"set -eu\n")
-    s.push("dir=/root/.local/blood\n")
+    s.push("dir=/root/.cache/blood/toolchain-0.0.23\n")
     s.push("if [ ! -x \"$$dir/blood\" ] || [ ! -s \"$$dir/std-store/sysroot.k2\" ]; then\n")
-    s.push("  mkdir -p \"$$dir\"\n")
-    s.push("  tmp=$$(mktemp -d \"$$dir/.toolchain-0.0.23.XXXXXX\")\n")
+    s.push("  mkdir -p /root/.cache/blood\n")
+    s.push("  tmp=$$(mktemp -d /root/.cache/blood/.toolchain-0.0.23.XXXXXX)\n")
     s.push("  trap 'rm -rf \"$$tmp\"' EXIT\n")
     s.push("  curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz -o \"$$tmp/blood.tar.gz\"\n")
     s.push("  printf '22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a  %s\\n' \"$$tmp/blood.tar.gz\" | sha256sum -c - >/dev/null\n")
     s.push("  mkdir -p \"$$tmp/install\"\n")
     s.push("  tar -xzf \"$$tmp/blood.tar.gz\" -C \"$$tmp/install\"\n")
-    s.push("  rm -rf \"$$dir/std-store\" \"$$dir/blood\"\n")
-    s.push("  mv \"$$tmp/install/blood\" \"$$dir/blood\"\n")
-    s.push("  mv \"$$tmp/install/std-store\" \"$$dir/std-store\"\n")
+    s.push("  rm -rf \"$$dir\"\n")
+    s.push("  mv \"$$tmp/install\" \"$$dir\"\n")
     s.push("  rm -rf \"$$tmp\"\n")
     s.push("  trap - EXIT\n")
-    s.push("fi\"\"\"")
+    s.push("fi\n")
+    s.push("mkdir -p /usr/local/bin\n")
+    s.push("ln -sf \"$$dir/blood\" /usr/local/bin/blood\"\"\"")
     s
 }
 
@@ -69,21 +70,14 @@ priv fn lookup_template(template: str) -> TemplateSpec fails { Error } {
                 EnvEntry { key: "LANG", value: "C.UTF-8" },
                 EnvEntry { key: "BLOOD_TOOLCHAIN", value: "local" },
                 EnvEntry { key: "BLOOD_CC", value: "clang" },
-                EnvEntry { key: "BLOOD_STD_STORE", value: "/root/.local/blood/std-store" },
-                EnvEntry { key: "PATH", value: "/root/.local/blood:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" },
+                EnvEntry { key: "BLOOD_STD_STORE", value: "/root/.cache/blood/toolchain-0.0.23/std-store" },
+                EnvEntry { key: "BLOOD_CACHE_DIR", value: "/root/.cache/blood" },
             ],
             caches: [
                 TemplateCache {
                     name: "blood",
-                    target: "/root/.local/blood",
-                    ttl: "30d",
-                    scope: "shared",
-                    max_size: "2G",
-                },
-                TemplateCache {
-                    name: "blood-cache",
                     target: "/root/.cache/blood",
-                    ttl: "14d",
+                    ttl: "30d",
                     scope: "shared",
                     max_size: "4G",
                 },
