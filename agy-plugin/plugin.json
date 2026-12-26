@@ -2,7 +2,7 @@
   "name": "venesection",
   "displayName": "Venesection",
   "version": "0.1.0",
-  "description": "Spawn 100% reproducible, rootless, throwaway Linux FHS workspaces for coding agents and ad-hoc app testing — keeping the host clean while preserving host MCP access and configurable persistent caches.",
+  "description": "Spawn 100% reproducible, zero-Nix, rootless, throwaway Linux FHS workspaces with app-list system.conf, --worktree git isolation, persistent caches, and a native 16-tool MCP server.",
   "logo": "assets/logo.svg",
   "repository": "https://github.com/cinderflaer/venesection",
   "suggestedPrompts": [

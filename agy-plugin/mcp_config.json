@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "venesection": {
+      "command": "venesection",
+      "type": "stdio",
+      "args": [
+        "mcp"
+      ]
+    }
+  }
+}
