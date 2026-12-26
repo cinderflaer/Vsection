@@ -105,8 +105,7 @@ priv struct DirEnt {
     pub dtype: u8
 }
 
-priv fn read_dirfd_entries(dirfd: i32, dir_label: str) -> Vec<DirEnt> needs { Linux } fails { Error } {
-    let abi = host_abi()?
+priv fn read_dirfd_entries(abi: ArchAbi, dirfd: i32, dir_label: str) -> Vec<DirEnt> needs { Linux } fails { Error } {
     let entries: Vec<DirEnt> = []
     let buf = Vec.filled<u8>(32768, 0u8)
     let buf_len = buf.len()
@@ -212,8 +211,7 @@ priv fn rmdir_retry(cpath: std.ffi.CStr, label: str) needs { Linux } fails { Err
     }
 }
 
-priv fn open_child_dir_writable(parent_fd: i32, cname: std.ffi.CStr, label: str) -> i32 needs { Linux } fails { Error } {
-    let abi = host_abi()?
+priv fn open_child_dir_writable(abi: ArchAbi, parent_fd: i32, cname: std.ffi.CStr, label: str) -> i32 needs { Linux } fails { Error } {
     let first = try Linux.openat(parent_fd, cname, O_RDONLY | abi.o_directory | abi.o_nofollow | O_CLOEXEC, 0)
     match first {
         .Ok(fd) => {
@@ -264,6 +262,7 @@ priv struct WipeBatch {
 }
 
 priv fn wipe_entry_at(
+    abi: ArchAbi,
     dirfd: i32,
     dir_label: str,
     child_name: str,
@@ -276,7 +275,6 @@ priv fn wipe_entry_at(
         } else if dtype != DT_UNKNOWN {
             false
         } else {
-            let abi = host_abi()?
             let st = Vec.filled<u8>(abi.stat_buf_size, 0u8)
             let _ = Linux.fstatat(dirfd, cname, mut st, AT_SYMLINK_NOFOLLOW) catch {
                 e => {
@@ -300,8 +298,8 @@ priv fn wipe_entry_at(
                 }
             }
         } else {
-            let child_fd = open_child_dir_writable(dirfd, cname, "$dir_label/$child_name")?
-            let wres = try wipe_dirfd_contents(child_fd, "$dir_label/$child_name")
+            let child_fd = open_child_dir_writable(abi, dirfd, cname, "$dir_label/$child_name")?
+            let wres = try wipe_dirfd_contents(abi, child_fd, "$dir_label/$child_name")
             close_quiet(child_fd)
             if wres is .Err(err) {
                 fail err
@@ -311,10 +309,10 @@ priv fn wipe_entry_at(
     }
 }
 
-priv fn wipe_dirfd_contents(dirfd: i32, dir_label: str) needs { Linux } fails { Error } {
-    let entries = read_dirfd_entries(dirfd, dir_label)?
+priv fn wipe_dirfd_contents(abi: ArchAbi, dirfd: i32, dir_label: str) needs { Linux } fails { Error } {
+    let entries = read_dirfd_entries(abi, dirfd, dir_label)?
     for entry in entries {
-        wipe_entry_at(dirfd, dir_label, entry.name, entry.dtype)?
+        wipe_entry_at(abi, dirfd, dir_label, entry.name, entry.dtype)?
     }
 }
 
@@ -373,9 +371,9 @@ priv fn reap_workers(workers: [WorkerProc], mut first_err: Option<Error>) needs 
     }
 }
 
-priv fn run_wipe_batch(batch: WipeBatch) -> Option<Error> needs { Linux } {
+priv fn run_wipe_batch(abi: ArchAbi, batch: WipeBatch) -> Option<Error> needs { Linux } {
     for item in batch.items {
-        let res = try wipe_entry_at(item.parent_fd, item.parent_label, item.name, item.dtype)
+        let res = try wipe_entry_at(abi, item.parent_fd, item.parent_label, item.name, item.dtype)
         if res is .Err(err) {
             return .Some(err)
         }
@@ -383,13 +381,13 @@ priv fn run_wipe_batch(batch: WipeBatch) -> Option<Error> needs { Linux } {
     .None
 }
 
-priv fn run_wipe_items_parallel(move items: Vec<WipeItem>, dir_count: u64) needs { Linux } fails { Error } {
+priv fn run_wipe_items_parallel(abi: ArchAbi, move items: Vec<WipeItem>, dir_count: u64) needs { Linux } fails { Error } {
     let total = items.len()
     if total == 0 {
         return
     }
     if total < PAR_MIN_ENTRIES && dir_count < PAR_MIN_DIRS {
-        let err = run_wipe_batch(WipeBatch { items: move items })
+        let err = run_wipe_batch(abi, WipeBatch { items: move items })
         if err is .Some(e) {
             fail e
         }
@@ -417,7 +415,7 @@ priv fn run_wipe_items_parallel(move items: Vec<WipeItem>, dir_count: u64) needs
         let fds = Vec.filled<i32>(2, -1)
         let pipe_res = try Linux.pipe(mut fds)
         if pipe_res.is_err() {
-            record_first_err(mut first_err, run_wipe_batch(batch))
+            record_first_err(mut first_err, run_wipe_batch(abi, batch))
             continue
         }
         let fork_res = try Linux.fork()
@@ -425,7 +423,7 @@ priv fn run_wipe_items_parallel(move items: Vec<WipeItem>, dir_count: u64) needs
             .Ok(pid) => {
                 if pid == 0 {
                     close_quiet(fds[0])
-                    let child_err = run_wipe_batch(batch)
+                    let child_err = run_wipe_batch(abi, batch)
                     if child_err is .Some(err) {
                         write_worker_err(fds[1], err)
                         close_quiet(fds[1])
@@ -440,13 +438,13 @@ priv fn run_wipe_items_parallel(move items: Vec<WipeItem>, dir_count: u64) needs
             .Err(_) => {
                 close_quiet(fds[0])
                 close_quiet(fds[1])
-                record_first_err(mut first_err, run_wipe_batch(batch))
+                record_first_err(mut first_err, run_wipe_batch(abi, batch))
             }
         }
     }
 
     // Run bucket 0 inline while child workers execute concurrently.
-    record_first_err(mut first_err, run_wipe_batch(WipeBatch { items: std.mem.take(mut buckets[0]) }))
+    record_first_err(mut first_err, run_wipe_batch(abi, WipeBatch { items: std.mem.take(mut buckets[0]) }))
 
     // Unconditionally reap EVERY child worker (including after errors).
     reap_workers(workers, mut first_err)
@@ -456,8 +454,8 @@ priv fn run_wipe_items_parallel(move items: Vec<WipeItem>, dir_count: u64) needs
     }
 }
 
-priv fn wipe_dirfd_root(root_fd: i32, root_label: str) needs { Linux } fails { Error } {
-    let entries = read_dirfd_entries(root_fd, root_label)?
+priv fn wipe_dirfd_root(abi: ArchAbi, root_fd: i32, root_label: str) needs { Linux } fails { Error } {
+    let entries = read_dirfd_entries(abi, root_fd, root_label)?
     let l1_dir_count: u64 = 0
     for entry in entries {
         if entry.dtype == DT_DIR {
@@ -482,7 +480,7 @@ priv fn wipe_dirfd_root(root_fd: i32, root_label: str) needs { Linux } fails { E
                 let open_res: Result<i32, Error> = try {
                     provide { std.mem.Arena } {
                         let cname = cstr_or_err(child_name)?
-                        open_child_dir_writable(root_fd, cname, "$root_label/$child_name")?
+                        open_child_dir_writable(abi, root_fd, cname, "$root_label/$child_name")?
                     }
                 }
                 match open_res {
@@ -490,7 +488,7 @@ priv fn wipe_dirfd_root(root_fd: i32, root_label: str) needs { Linux } fails { E
                         expanded_fds.push(child_fd)
                         expanded_names.push(child_name.clone())
                         let child_label = "$root_label/$child_name"
-                        let list_res = try read_dirfd_entries(child_fd, child_label)
+                        let list_res = try read_dirfd_entries(abi, child_fd, child_label)
                         match list_res {
                             .Ok(sub_entries) => {
                                 for se in sub_entries {
@@ -529,7 +527,7 @@ priv fn wipe_dirfd_root(root_fd: i32, root_label: str) needs { Linux } fails { E
         let work_res: Result<(), Error> = if expand_err is .Some(e) {
             .Err(e)
         } else {
-            try run_wipe_items_parallel(move items, sub_dir_count)
+            try run_wipe_items_parallel(abi, move items, sub_dir_count)
         }
 
         // All workers have been joined before we close any expanded parent fds.
@@ -558,7 +556,7 @@ priv fn wipe_dirfd_root(root_fd: i32, root_label: str) needs { Linux } fails { E
             dtype: entry.dtype
         })
     }
-    run_wipe_items_parallel(move items, l1_dir_count)?
+    run_wipe_items_parallel(abi, move items, l1_dir_count)?
 }
 
 /// Recursively deletes `path` using `lstat`, `O_NOFOLLOW`, and `*at` syscalls, NEVER following symlinks.
@@ -607,7 +605,7 @@ pub fn wipe_dir_safe(path: str) needs { Linux } fails { Error } {
                     fail errno_error("open($path)", e)
                 }
             }
-            let wres = try wipe_dirfd_root(root_fd, path)
+            let wres = try wipe_dirfd_root(abi, root_fd, path)
             close_quiet(root_fd)
             if wres is .Err(err) {
                 fail err

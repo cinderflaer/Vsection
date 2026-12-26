@@ -45,8 +45,7 @@ priv fn has_etc_entry(content: str, name: str) -> bool {
     false
 }
 
-priv fn open_dir_nofollow(parent_fd: i32, name: str) -> i32 needs { Linux } fails { Error } {
-    let abi = host_abi()?
+priv fn open_dir_nofollow(abi: ArchAbi, parent_fd: i32, name: str) -> i32 needs { Linux } fails { Error } {
     provide { std.mem.Arena } {
         let cname = cstr_or_err(name)?
         Linux.openat(parent_fd, cname, O_RDONLY | abi.o_directory | abi.o_nofollow | O_CLOEXEC, 0) catch {
@@ -115,7 +114,7 @@ priv fn ensure_etc_line_nofollow(filename: str, name: str, entry: str) needs { L
     let root_fd = Linux.open(c"/", O_RDONLY | abi.o_directory | abi.o_nofollow | O_CLOEXEC, 0) catch {
         e => fail errno_error("open(/)", e)
     }
-    let etc_fd = open_dir_nofollow(root_fd, "etc") catch {
+    let etc_fd = open_dir_nofollow(abi, root_fd, "etc") catch {
         err => {
             close_quiet(root_fd)
             fail err

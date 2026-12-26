@@ -38,8 +38,7 @@ priv fn is_dot_or_dotdot(name: [u8]) -> bool {
     false
 }
 
-priv fn read_dirfd_raw_entries(dirfd: i32, dir_label: str) -> Vec<RawDirEnt> needs { Linux } fails { Error } {
-    let abi = host_abi()?
+priv fn read_dirfd_raw_entries(abi: ArchAbi, dirfd: i32, dir_label: str) -> Vec<RawDirEnt> needs { Linux } fails { Error } {
     let entries: Vec<RawDirEnt> = []
     let buf = Vec.filled<u8>(32768, 0u8)
     let buf_len = buf.len()
@@ -192,14 +191,14 @@ priv fn readlink_safe(dirfd: i32, cname: std.ffi.CStr, label: str) -> str needs 
 }
 
 priv fn scan_dirfd_recursive(
+    abi: ArchAbi,
     dirfd: i32,
     scope: str,
     prefix: str,
     mut out: Vec<DiffEntry>,
 ) needs { Linux } fails { Error } {
     let label = if prefix.is_empty() { scope.clone() } else { "$scope/$prefix" }
-    let abi = host_abi()?
-    let entries = read_dirfd_raw_entries(dirfd, label)?
+    let entries = read_dirfd_raw_entries(abi, dirfd, label)?
     for entry in entries {
         let display_name = format_lossy_utf8(entry.name_bytes.view_of())
         let rel = if prefix.is_empty() {
@@ -244,7 +243,7 @@ priv fn scan_dirfd_recursive(
                         fail errno_error("openat($scope/$rel)", e)
                     }
                 }
-                let rres = try scan_dirfd_recursive(child_fd, scope, rel, mut out)
+                let rres = try scan_dirfd_recursive(abi, child_fd, scope, rel, mut out)
                 close_quiet(child_fd)
                 if rres is .Err(err) {
                     fail err
@@ -327,7 +326,7 @@ pub fn scan_tree_safe(root_dir: str, scope: str) -> Vec<DiffEntry> needs { Linux
                 fail errno_error("open($root_dir)", e)
             }
         }
-        let sres = try scan_dirfd_recursive(rfd, scope, "", mut out)
+        let sres = try scan_dirfd_recursive(abi, rfd, scope, "", mut out)
         close_quiet(rfd)
         if sres is .Err(err) {
             fail err
@@ -342,13 +341,13 @@ pub fn scan_tree_safe(root_dir: str, scope: str) -> Vec<DiffEntry> needs { Linux
 /// Recovers unreadable (`0000`) directories temporarily after verifying `S_IFDIR` and restores
 /// their original mode before returning.
 priv fn scan_whiteouts_dirfd(
+    abi: ArchAbi,
     dirfd: i32,
     prefix: str,
     mut out: Vec<str>,
 ) needs { Linux } fails { Error } {
-    let abi = host_abi()?
     let label = if prefix.is_empty() { "upper" } else { "upper/$prefix" }
-    let entries = read_dirfd_raw_entries(dirfd, label)?
+    let entries = read_dirfd_raw_entries(abi, dirfd, label)?
     for entry in entries {
         let name_res = try std.text.from_utf8_slice(entry.name_bytes.view_of())
         let .Ok(name) = name_res else {
@@ -373,10 +372,10 @@ priv fn scan_whiteouts_dirfd(
                     out.push(rel)
                 }
             } else if ftype == S_IFDIR {
-                let open_res = try open_src_dir_for_copy(dirfd, cname, "upper/$rel", true)
+                let open_res = try open_src_dir_for_copy(abi, dirfd, cname, "upper/$rel", true)
                 match open_res {
                     .Ok((child_fd, restore_perm)) => {
-                        let rres = try scan_whiteouts_dirfd(child_fd, rel, mut out)
+                        let rres = try scan_whiteouts_dirfd(abi, child_fd, rel, mut out)
                         if restore_perm is .Some(orig) {
                             let _ = Linux.fchmod(child_fd, orig) catch { std.os.Errno { .. } => 0i32 }
                         }
@@ -413,7 +412,7 @@ pub fn scan_upper_whiteouts(upper_dir: str) -> Vec<str> needs { Linux } fails { 
                 fail errno_error("open($upper_dir)", e)
             }
         }
-        let sres = try scan_whiteouts_dirfd(rfd, "", mut out)
+        let sres = try scan_whiteouts_dirfd(abi, rfd, "", mut out)
         close_quiet(rfd)
         if sres is .Err(err) {
             fail err
@@ -461,12 +460,12 @@ pub fn normalize_export_path(raw: str, is_upper: bool) -> Vec<str> fails { Error
 }
 
 priv fn export_reg_at(
+    abi: ArchAbi,
     src_dirfd: i32,
     dst_dirfd: i32,
     cname: std.ffi.CStr,
     label: str,
 ) needs { Linux } fails { Error } {
-    let abi = host_abi()?
     let sfd = Linux.openat(src_dirfd, cname, O_RDONLY | abi.o_nofollow | O_CLOEXEC, 0) catch {
         e => {
             if e.code == ELOOP_ERRNO {
@@ -497,13 +496,13 @@ priv fn export_reg_at(
 }
 
 priv fn export_dirfd_recursive(
+    abi: ArchAbi,
     src_fd: i32,
     dst_fd: i32,
     label: str,
     mut report: ExportReport,
 ) needs { Linux } fails { Error } {
-    let abi = host_abi()?
-    let entries = read_dirfd_raw_entries(src_fd, label)?
+    let entries = read_dirfd_raw_entries(abi, src_fd, label)?
     for entry in entries {
         // Skip non-UTF-8 guest filenames cleanly instead of aborting the whole export.
         let name_res = try std.text.from_utf8_slice(entry.name_bytes.view_of())
@@ -525,7 +524,7 @@ priv fn export_dirfd_recursive(
             }
             let ftype = parse_stat_fields(abi, st).mode & S_IFMT
             if ftype == S_IFREG {
-                export_reg_at(src_fd, dst_fd, cname, child_label)?
+                export_reg_at(abi, src_fd, dst_fd, cname, child_label)?
                 report.files_copied += 1
             } else if ftype == S_IFDIR {
                 // Open child_src with O_NOFOLLOW BEFORE creating destination directory to prevent TOCTOU.
@@ -550,7 +549,7 @@ priv fn export_dirfd_recursive(
                     }
                 }
                 report.dirs_created += 1
-                let cres = try export_dirfd_recursive(child_src, child_dst, child_label, mut report)
+                let cres = try export_dirfd_recursive(abi, child_src, child_dst, child_label, mut report)
                 close_quiet(child_dst)
                 close_quiet(child_src)
                 if cres is .Err(err) {
@@ -565,11 +564,11 @@ priv fn export_dirfd_recursive(
 }
 
 priv fn open_parent_dirfd(
+    abi: ArchAbi,
     scope_root: str,
     segments: Vec<str>,
     raw_src_path: str,
 ) -> i32 needs { Linux } fails { Error } {
-    let abi = host_abi()?
     provide { std.mem.Arena } {
         let croot = cstr_or_err(scope_root)?
         let cur_fd = Linux.open(croot, O_RDONLY | abi.o_directory | abi.o_nofollow | O_CLOEXEC, 0) catch {
@@ -639,7 +638,7 @@ pub fn export_from_scope(
     }
 
     let abi = host_abi()?
-    let cur_fd = open_parent_dirfd(scope_root, segments, raw_src_path)?
+    let cur_fd = open_parent_dirfd(abi, scope_root, segments, raw_src_path)?
     defer close_quiet(cur_fd)
 
     provide { std.mem.Arena } {
@@ -726,7 +725,7 @@ pub fn export_from_scope(
                 e => fail errno_error("open(dst_dir, $dest_path)", e)
             }
             report.dirs_created = 1
-            let cres = try export_dirfd_recursive(src_fd, ddir_fd, raw_src_path, mut report)
+            let cres = try export_dirfd_recursive(abi, src_fd, ddir_fd, raw_src_path, mut report)
             close_quiet(ddir_fd)
             if cres is .Err(err) {
                 fail err

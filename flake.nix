@@ -75,8 +75,9 @@
           };
 
           # Patched Blood compiler + matching K2 std-store for 100% offline pure Nix sandbox builds.
-          # Inside the Nix sandbox, /lib64/ld-linux-*.so.* does not exist, so we patch the ELF
-          # interpreter/rpath directly and reseal std-store with `blood build --std-store`.
+          # Inside the Nix sandbox, /lib64/ld-linux-x86-64.so.2 and /lib/ld-linux-aarch64.so.1
+          # do not exist, so we patch the ELF interpreter/rpath directly and reseal std-store with
+          # `blood build --std-store`.
           bloodSandbox = pkgs.stdenvNoCC.mkDerivation {
             pname = "blood-sandbox";
             version = bloodVersion;

@@ -72,7 +72,7 @@ priv fn usage_dirfd_recursive(
     mut seen_inodes: Set<str>,
 ) -> u64 needs { Linux } fails { Error } {
     let total: u64 = 0
-    let entries = read_dirfd_raw_entries(dirfd, label)?
+    let entries = read_dirfd_raw_entries(abi, dirfd, label)?
     for entry in entries {
         provide { std.mem.Arena } {
             let cname = cstr_bytes_or_err(entry.name_bytes.view_of())?
@@ -160,7 +160,7 @@ priv fn collect_lru_recursive(
     mut dirs: Vec<Vec<Vec<u8>>>,
 ) needs { Linux } fails { Error } {
     let label = if prefix.is_empty() { "." } else { prefix.clone() }
-    let entries = read_dirfd_raw_entries(dirfd, label)?
+    let entries = read_dirfd_raw_entries(abi, dirfd, label)?
     for entry in entries {
         let disp = format_lossy_utf8(entry.name_bytes.view_of())
         let rel_key = if prefix.is_empty() { disp } else { "$prefix/$disp" }
