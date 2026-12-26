@@ -76,6 +76,24 @@ max_size = "2G"                 # optional LRU quota (B, K/KiB, M/MiB, G/GiB, T/
 - **Reserved guest targets:** `workdir`, `cache.target`, and `mount.target` cannot equal `/`, `/proc`, `/dev`, `/sys`, `/nix`, `/nix/store`, `/tmp`, or `/run`, cannot sit under `/proc/`, `/dev/`, `/sys/`, or `/nix/store/`, and cannot overlap each other. Subpaths under `/tmp/*` and `/run/*` are allowed.
 - **Cache TTL & `max_size` semantics:** `ttl` must be strictly positive (`> 0`) or `"forever"`. Ephemeral directories simply omit `[[cache]]`. When two projects declare the same `scope = "shared"` cache name with different TTLs, the **longest TTL wins** (`"forever"` beats any finite duration). Optional `max_size` enforces a soft byte quota via LRU eviction (oldest `max(atime, mtime)` first, tie-broken by path, pruning emptied subdirectories bottom-up) during `cache prune` and auto-prune without following symlinks or counting hardlinks twice; for `scope = "shared"` caches, if a cache was previously unlimited (`0`) it adopts the configured quota, and when both projects specify a quota the **largest `max_size` wins** so a smaller project does not wipe a larger project's shared cache. `max_size` does **not** affect `env_id`. Active sessions always protect their bound caches and GC roots from TTL expiry and LRU eviction.
 
+## Starter Templates (`venesection init --template`)
+
+Generate a ready-to-use pinned `system.conf` with curated `devtools`, `[env]`, and `[[cache]]` quotas:
+
+```sh
+venesection init --list-templates
+venesection init --template rust --name my-crate
+venesection init -t go --name my-svc --packages protobuf
+```
+
+| Template | Key `devtools` | Caches (`ttl`, `scope`, `max_size`) | Notes |
+| :--- | :--- | :--- | :--- |
+| `blood` | `clang_21`, `lld`, `pkg-config`, `gnutar`, `gzip`, `xz` | `blood` (`/root/.local/blood`, `30d`, `shared`, `2G`), `blood-cache` (`/root/.cache/blood`, `14d`, `shared`, `4G`) | SHA-256-verified Blood `0.0.23` `on_create` install hook |
+| `rust` | `rustc`, `cargo`, `clippy`, `rustfmt`, `pkg-config`, `gcc` | `cargo` (`/root/.cargo`, `14d`, `shared`, `8G`), `cargo-target` (`/root/.cache/cargo-target`, `7d`, `project`, `8G`) | Sets `CARGO_TARGET_DIR` outside `/work` to keep host checkout clean |
+| `go` | `go`, `gopls`, `golangci-lint` | `gomod` (`/root/go/pkg/mod`, `14d`, `shared`, `4G`), `gobuild` (`/root/.cache/go-build`, `7d`, `project`, `4G`) | Sets `GOPATH`, `GOMODCACHE`, and `GOCACHE` |
+| `python` | `python3`, `uv`, `ruff` | `uv` (`/root/.cache/uv`, `14d`, `shared`, `4G`), `pip` (`/root/.cache/pip`, `14d`, `shared`, `2G`) | Sets `UV_CACHE_DIR`, `PIP_CACHE_DIR`, `PYTHONDONTWRITEBYTECODE=1` |
+| `node` | `nodejs_22`, `pnpm` | `pnpm-store` (`/root/.local/share/pnpm/store`, `14d`, `shared`, `4G`), `npm-cache` (`/root/.cache/npm`, `14d`, `shared`, `2G`) | Sets `PNPM_HOME`, `npm_config_cache`, `XDG_CACHE_HOME` |
+
 ## Ready-to-Use Language Cache Recipes
 
 ```toml

@@ -953,5 +953,55 @@ test "live e2e full suite against release binary" {
         let timing_msg = "E2E TIMINGS (ms): warm_build=$warm_build_ms warm_up=$warm_up_ms warm_exec=$warm_exec_ms warm_down=$warm_down_ms warm_run=$warm_run_ms\n"
         let wres = try write_stdout(timing_msg)
         assert wres.is_ok()
+
+        // =========================================================================
+        // 9. Starter system.conf templates (`init --template` / `--list-templates`)
+        // =========================================================================
+        let list_tpl = run_bin(bin, ["init", "--list-templates"], work_proj, env)
+        assert_cmd_ok("init --list-templates", list_tpl)
+        assert list_tpl.stdout.contains("blood\n")
+        assert list_tpl.stdout.contains("rust\n")
+        assert list_tpl.stdout.contains("go\n")
+        assert list_tpl.stdout.contains("python\n")
+        assert list_tpl.stdout.contains("node\n")
+
+        let bad_tpl = run_bin(bin, ["init", "--template", "bogus"], work_proj, env)
+        assert exit_code_of(bad_tpl) == 2
+        assert bad_tpl.stderr.contains("blood")
+        assert bad_tpl.stderr.contains("rust")
+
+        let rust_path = std.path.join(work_proj, "rust.conf")
+        let init_rust = run_bin(
+            bin,
+            ["init", "--template", "rust", "--name", "rtest", "--packages", "jq,bat", rust_path.clone()],
+            work_proj,
+            env,
+        )
+        assert_cmd_ok("init --template rust", init_rust)
+        assert init_rust.stdout.contains("template=rust")
+        let rust_cfg = conf.parse(read_file_str(rust_path))?
+        assert rust_cfg.name == "rtest"
+        assert rust_cfg.devtools.contains("rustc")
+        assert rust_cfg.devtools.contains("cargo")
+        assert rust_cfg.devtools.contains("bat")
+        assert rust_cfg.caches.len() == 2
+        assert rust_cfg.caches[1].target == "/root/.cache/cargo-target"
+        conf.require_locked(rust_cfg)?
+
+        let go_path = std.path.join(work_proj, "go.conf")
+        let init_go = run_bin(
+            bin,
+            ["init", "-t", "go", "--name", "gtest", go_path.clone()],
+            work_proj,
+            env,
+        )
+        assert_cmd_ok("init -t go", init_go)
+        assert init_go.stdout.contains("template=go")
+        let go_cfg = conf.parse(read_file_str(go_path))?
+        assert go_cfg.name == "gtest"
+        assert go_cfg.devtools.contains("go")
+        assert go_cfg.devtools.contains("golangci-lint")
+        assert go_cfg.caches.len() == 2
+        conf.require_locked(go_cfg)?
     }
 }

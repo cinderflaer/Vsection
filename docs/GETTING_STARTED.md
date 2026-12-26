@@ -52,6 +52,10 @@ To customize your global scratch defaults, place a pinned TOML config at `~/.con
 
 1. Initialize a pinned `system.conf` (reads `/etc/nixos/flake.lock` in `<1 ms` on NixOS, or resolves `github:NixOS/nixpkgs/nixos-unstable` and caches the pin for 24h in `<cache_dir>/host-nixpkgs-pin.json` on non-NixOS hosts):
    ```sh
+   # From a starter template (blood | rust | go | python | node)
+   venesection init --template rust --name myproj
+
+   # Or custom packages
    venesection init --name myproj --packages git,ripgrep,fd,jq,cargo,rustc
    ```
 2. Optional: add persistent `[[cache]]` blocks (e.g., `/root/.cargo` with `ttl = "14d"`, `scope = "shared"`) and `[setup].on_create` hooks — see [`/docs/SYSTEM_CONF.md`](/docs/SYSTEM_CONF.md).

@@ -707,3 +707,106 @@ test "parse [[cache]].max_size valid/invalid and env_id invariance" {
         assert (try parse(bad)).is_err()
     }
 }
+
+test "render_template_toml round-trips all 5 starter templates" {
+    let names = template_names()
+    assert names.len() == 5
+    for t in names {
+        assert is_valid_template(t)
+        let rendered = render_template_toml(t, "tpl-$t", VALID_REV, VALID_HASH, [])?
+        let cfg = parse(rendered)?
+        assert cfg.name == "tpl-$t"
+        assert cfg.hostname == "tpl-$t"
+        assert cfg.nix.rev == VALID_REV
+        assert cfg.nix.nar_hash == VALID_HASH
+        assert cfg.caches.len() == 2
+        assert cfg.caches[0].max_size_bytes > 0
+        assert cfg.caches[1].max_size_bytes > 0
+        require_locked(cfg)?
+    }
+
+    // Verify blood template specifics
+    let blood_cfg = parse(render_template_toml("blood", "bproj", VALID_REV, VALID_HASH, [])?)?
+    assert blood_cfg.devtools.contains("clang_21")
+    assert blood_cfg.devtools.contains("lld")
+    assert blood_cfg.on_create.len() == 2
+    assert blood_cfg.on_create[0].contains("22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a")
+    assert blood_cfg.on_create[0].contains("/root/.local/blood")
+    assert blood_cfg.caches[0].name == "blood"
+    assert blood_cfg.caches[0].target == "/root/.local/blood"
+    assert blood_cfg.caches[0].scope == .Shared
+    assert blood_cfg.caches[0].max_size_bytes == 2 * 1024 * 1024 * 1024
+    assert blood_cfg.caches[1].name == "blood-cache"
+    assert blood_cfg.caches[1].target == "/root/.cache/blood"
+    assert blood_cfg.caches[1].max_size_bytes == 4 * 1024 * 1024 * 1024
+
+    // Verify rust template specifics (CARGO_TARGET_DIR off /work)
+    let rust_cfg = parse(render_template_toml("rust", "rproj", VALID_REV, VALID_HASH, [])?)?
+    assert rust_cfg.devtools.contains("rustc")
+    assert rust_cfg.devtools.contains("cargo")
+    assert rust_cfg.devtools.contains("clippy")
+    assert rust_cfg.devtools.contains("rustfmt")
+    assert rust_cfg.caches[0].name == "cargo"
+    assert rust_cfg.caches[0].target == "/root/.cargo"
+    assert rust_cfg.caches[0].scope == .Shared
+    assert rust_cfg.caches[0].max_size_bytes == 8 * 1024 * 1024 * 1024
+    assert rust_cfg.caches[1].name == "cargo-target"
+    assert rust_cfg.caches[1].target == "/root/.cache/cargo-target"
+    assert rust_cfg.caches[1].scope == .Project
+    assert rust_cfg.caches[1].max_size_bytes == 8 * 1024 * 1024 * 1024
+    assert rust_cfg.on_create.is_empty()
+
+    // Verify go template specifics
+    let go_cfg = parse(render_template_toml("go", "gproj", VALID_REV, VALID_HASH, [])?)?
+    assert go_cfg.devtools.contains("go")
+    assert go_cfg.devtools.contains("gopls")
+    assert go_cfg.devtools.contains("golangci-lint")
+    assert go_cfg.caches[0].target == "/root/go/pkg/mod"
+    assert go_cfg.caches[1].target == "/root/.cache/go-build"
+    assert go_cfg.caches[1].scope == .Project
+
+    // Verify python template specifics
+    let py_cfg = parse(render_template_toml("python", "pproj", VALID_REV, VALID_HASH, [])?)?
+    assert py_cfg.devtools.contains("python3")
+    assert py_cfg.devtools.contains("uv")
+    assert py_cfg.devtools.contains("ruff")
+    assert py_cfg.caches[0].target == "/root/.cache/uv"
+    assert py_cfg.caches[1].target == "/root/.cache/pip"
+
+    // Verify node template specifics
+    let node_cfg = parse(render_template_toml("node", "nproj", VALID_REV, VALID_HASH, [])?)?
+    assert node_cfg.devtools.contains("nodejs_22")
+    assert node_cfg.devtools.contains("pnpm")
+    assert node_cfg.caches[0].target == "/root/.local/share/pnpm/store"
+    assert node_cfg.caches[1].target == "/root/.cache/npm"
+
+    // Verify extra_devtools deduplication and append
+    let extra_cfg = parse(render_template_toml("go", "g2", VALID_REV, VALID_HASH, ["jq", "bat", "go", "fd"])?)?
+    assert extra_cfg.devtools.contains("bat")
+    let jq_count: u64 = 0
+    for p in extra_cfg.devtools {
+        if p == "jq" {
+            jq_count += 1
+        }
+    }
+    assert jq_count == 1
+}
+
+test "render_template_toml rejects unknown template and unsafe extra devtools" {
+    assert !is_valid_template("bogus")
+    assert !is_valid_template("")
+    assert !is_valid_template("Rust")
+    let res = try render_template_toml("bogus", "app", VALID_REV, VALID_HASH, [])
+    match res {
+        .Err(e) => {
+            assert e.msg.contains("blood")
+            assert e.msg.contains("rust")
+            assert e.msg.contains("go")
+            assert e.msg.contains("python")
+            assert e.msg.contains("node")
+        }
+        .Ok(_) => assert false
+    }
+    let bad_extra = try render_template_toml("rust", "app", VALID_REV, VALID_HASH, ["git; rm -rf /"])
+    assert bad_extra.is_err()
+}

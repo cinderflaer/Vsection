@@ -2,7 +2,6 @@
 
 What is still missing:
 
-- [ ] Starter `system.conf` templates (`init --template blood|rust|go|python|node`)
 - [ ] Instant Btrfs CoW session snapshots and rollback (`venesection snapshot` / `reset`)
 - [ ] Outbound network allowlist / proxy mode (`network = "host" | "none" | "allowlist"`)
 - [ ] NixOS & Home Manager flake outputs (`packages.default`, `homeManagerModules.default`, periodic `cache prune` timer)

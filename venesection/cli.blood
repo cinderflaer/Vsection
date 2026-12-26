@@ -15,6 +15,8 @@ pub fn usage_err(msg: str) -> CliError {
 
 pub struct InitOptions {
     pub name: Option<str>
+    pub template: Option<str>
+    pub list_templates: bool
     pub packages: Vec<str>
     pub path: str
 }
@@ -111,7 +113,9 @@ pub fn usage_text() -> str {
     out.push("USAGE:\n")
     out.push("  venesection <command> [options]\n\n")
     out.push("COMMANDS:\n")
-    out.push("  init [--name NAME] [--packages a,b] [PATH]     Scaffold a pinned system.conf\n")
+    out.push("  init [--name NAME] [--template T] [--packages a,b] [PATH]\n")
+    out.push("                                                 Scaffold a pinned system.conf\n")
+    out.push("       (--template|-t: blood|rust|go|python|node; --list-templates)\n")
     out.push("  lock [-c FILE]                                 Pin [nix] and [[flake]] revs/hashes inline\n")
     out.push("  build [-c FILE]                                Build and cache reproducible FHS rootfs\n")
     out.push("  up [-c FILE] [--name NAME] [--with P]          Spawn disposable session (or scratch mode)\n")
@@ -156,6 +160,8 @@ priv fn require_value(args: Vec<str>, idx: u64, flag: str) -> str fails { CliErr
 
 priv fn parse_init(args: Vec<str>) -> Command fails { CliError } {
     let name: Option<str> = .None
+    let template: Option<str> = .None
+    let list_templates = false
     let packages: Vec<str> = []
     let path = "system.conf"
     let has_path = false
@@ -167,6 +173,15 @@ priv fn parse_init(args: Vec<str>) -> Command fails { CliError } {
         } else if a == "--name" {
             i += 1
             name = .Some(require_value(args, i, "--name")?)
+        } else if a == "--template" || a == "-t" {
+            i += 1
+            let v = require_value(args, i, a)?
+            if !conf.is_valid_template(v) {
+                fail usage_err("unknown template '$v' (valid templates: blood, rust, go, python, node)")
+            }
+            template = .Some(v)
+        } else if a == "--list-templates" {
+            list_templates = true
         } else if a == "--packages" || a == "--with" {
             i += 1
             let v = require_value(args, i, a)?
@@ -185,6 +200,8 @@ priv fn parse_init(args: Vec<str>) -> Command fails { CliError } {
     .Init {
         opts: InitOptions {
             name: name
+            template: template
+            list_templates: list_templates
             packages: packages
             path: path
         }
@@ -971,4 +988,40 @@ test "cli parse --user / -u on up, run, exec, and enter" {
     assert (try parse_args(["exec", "--user", "", "s1", "--", "true"])).is_err()
     assert (try parse_args(["enter", "--user"])).is_err()
     assert (try parse_args(["enter", "--user", "65535:1000"])).is_err()
+}
+
+test "cli parse init --template, -t, --list-templates, and invalid template" {
+    let t1 = parse_args(["init", "--template", "rust", "--name", "myapp", "--packages", "jq,bat", "out.conf"])?
+    match t1 {
+        .Init { opts } => {
+            assert opts.template == .Some("rust")
+            assert !opts.list_templates
+            assert opts.name == .Some("myapp")
+            assert opts.packages.len() == 2
+            assert opts.path == "out.conf"
+        }
+        _ => assert false
+    }
+
+    let t2 = parse_args(["init", "-t", "go"])?
+    match t2 {
+        .Init { opts } => {
+            assert opts.template == .Some("go")
+            assert opts.path == "system.conf"
+        }
+        _ => assert false
+    }
+
+    let t3 = parse_args(["init", "--list-templates"])?
+    match t3 {
+        .Init { opts } => {
+            assert opts.list_templates
+            assert opts.template.is_none()
+        }
+        _ => assert false
+    }
+
+    assert (try parse_args(["init", "--template"])).is_err()
+    assert (try parse_args(["init", "--template", "bogus"])).is_err()
+    assert (try parse_args(["init", "-t", "haskell"])).is_err()
 }

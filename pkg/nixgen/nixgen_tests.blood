@@ -252,3 +252,15 @@ test "parse_host_nixpkgs_lock handles /etc/nixos/flake.lock and nix flake metada
     assert (try parse_host_nixpkgs_lock("{}")).is_err()
     assert (try parse_host_nixpkgs_lock("not json")).is_err()
 }
+
+test "generate succeeds for all 5 starter templates" {
+    for t in conf.template_names() {
+        let rendered = conf.render_template_toml(t, "tpl-$t", REV_A, HASH_A, [])?
+        let cfg = conf.parse(rendered)?
+        let gen = generate(cfg)?
+        assert gen.env_id.len() == 16
+        assert gen.flake_nix.contains("pkgs.git")
+        assert gen.flake_lock.contains(REV_A)
+        assert gen.flake_lock.contains(HASH_A)
+    }
+}

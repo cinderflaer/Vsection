@@ -4,7 +4,7 @@
 
 | Command | Aliases | Description |
 | :--- | :--- | :--- |
-| `venesection init [--name NAME] [--packages a,b] [PATH]` | — | Scaffold a pinned `system.conf` (default `./system.conf`), auto-pinning host `nixpkgs` from `/etc/nixos/flake.lock` |
+| `venesection init [--name NAME] [--template T] [--packages a,b] [PATH]` | — | Scaffold a pinned `system.conf` (default `./system.conf`), auto-pinning host `nixpkgs` from `/etc/nixos/flake.lock`. `-t`/`--template` supports `blood`, `rust`, `go`, `python`, `node`; `--list-templates` prints available templates |
 | `venesection lock [-c FILE]` | — | Resolve `[nix]` and all `[[flake]]` `rev` + `nar_hash` via `nix flake metadata --json` and edit `system.conf` inline without stripping comments |
 | `venesection build [-c FILE]` | — | Validate locked `system.conf` and build or reuse cached FHS rootfs (`env_id=...`, `rootfs=/nix/store/...`) |
 | `venesection up [OPTIONS]` | — | Spawn a disposable session, run `[setup].on_create`, and print session ID + host `work/` path |
