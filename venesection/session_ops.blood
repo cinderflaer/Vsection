@@ -149,6 +149,114 @@ priv fn clone_into_work(clone_url: str, work_dir: str) needs { std.sys.Process }
     }
 }
 
+priv fn run_git_checked(repo: str, args: Vec<str>, label: str) -> std.sys.Output needs { std.sys.Process } fails { CliError } {
+    let full_args: Vec<str> = ["-C", repo.clone()]
+    for a in args {
+        full_args.push(a.clone())
+    }
+    let cmd = std.sys.Command {
+        program: "git"
+        args: full_args
+        cwd: ""
+        env: .None
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 0
+    }
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => fail cli_err("failed to execute git for $label: ${e.kind}")
+    }
+    match out.status {
+        .Code { code } => {
+            if code != 0 {
+                let err_txt = out.stderr.trim()
+                if err_txt.is_empty() {
+                    fail cli_err("$label failed (exit $code)")
+                }
+                fail cli_err("$label failed (exit $code): $err_txt")
+            }
+        }
+        .Signal { number } => fail cli_err("$label killed by signal $number")
+        .Unknown => fail cli_err("$label exited with unknown status")
+    }
+    out
+}
+
+priv struct WorktreeSetup {
+    pub repo_abs: str
+    pub git_common_dir: str
+}
+
+priv fn setup_worktree_into_work(
+    repo_raw: str,
+    branch_opt: Option<str>,
+    work_dir: str,
+    home: str,
+) -> WorktreeSetup needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    if repo_raw.is_empty() || repo_raw.starts_with("-") {
+        fail usage_err("invalid --worktree repo path '$repo_raw': must be non-empty and not start with '-'")
+    }
+    if branch_opt is .Some(b) {
+        if b.is_empty() || b.starts_with("-") {
+            fail usage_err("invalid --branch name '$b': must be non-empty and not start with '-'")
+        }
+    }
+    let expanded = expand_tilde(repo_raw, home)
+    let repo_abs = std.sys.Fs.resolve(expanded) catch {
+        e => fail cli_err("failed to resolve --worktree path '$repo_raw': ${e.kind}")
+    }
+    let common_out = run_git_checked(
+        repo_abs,
+        ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        "git rev-parse --git-common-dir",
+    )?
+    let git_common_dir = common_out.stdout.trim()
+    if git_common_dir.is_empty() {
+        fail cli_err("'$repo_abs' is not a git repository")
+    }
+    let wt_args: Vec<str> = ["worktree", "add"]
+    if branch_opt is .Some(b) {
+        wt_args.push("-b")
+        wt_args.push(b.clone())
+    } else {
+        wt_args.push("--detach")
+    }
+    wt_args.push("--")
+    wt_args.push(work_dir.clone())
+    wt_args.push("HEAD")
+    let _ = run_git_checked(repo_abs, wt_args, "git worktree add")?
+    WorktreeSetup {
+        repo_abs: repo_abs
+        git_common_dir: git_common_dir
+    }
+}
+
+priv fn detach_worktree_best_effort(repo_path: str, work_dir: str) needs { std.sys.Process } {
+    if repo_path.is_empty() {
+        return
+    }
+    let rm_cmd = std.sys.Command {
+        program: "git"
+        args: ["-C", repo_path.clone(), "worktree", "remove", "--force", "--", work_dir.clone()]
+        cwd: ""
+        env: .None
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 0
+    }
+    let _ = try std.sys.Process.run_status(rm_cmd)
+    let prune_cmd = std.sys.Command {
+        program: "git"
+        args: ["-C", repo_path.clone(), "worktree", "prune"]
+        cwd: ""
+        env: .None
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 0
+    }
+    let _ = try std.sys.Process.run_status(prune_cmd)
+}
+
 pub struct ResolvedConfig {
     pub cfg: conf.SystemConf
     pub conf_path: str
@@ -206,16 +314,20 @@ pub fn resolve_config_for_session(
         if loaded_default is .Some(r) {
             r
         } else {
-            let pin = discover_host_nixpkgs(layout.cache_dir, now)?
-            let sc = conf.scratch_config(pin.rev, pin.nar_hash, [], true, false)
+            let sc = conf.scratch_config("26.05", [], true, false) catch {
+                e => fail cli_err("failed creating scratch config: ${e.msg}")
+            }
             ResolvedConfig { cfg: sc, conf_path: "" }
         }
     }
 
     let cfg = resolved.cfg
     for p in opts.extra_packages {
-        if !cfg.devtools.contains(p) {
-            cfg.devtools.push(p.clone())
+        let _ = conf.resolve_app_spec(p) catch {
+            e => fail usage_err(e.msg)
+        }
+        if !cfg.apps.contains(p) {
+            cfg.apps.push(p.clone())
         }
     }
     if opts.no_net {
@@ -395,7 +507,7 @@ pub fn rollback_wipe_dir(path: str) needs { linux_ns.Linux } {
     }
 }
 
-priv fn rollback_destroy_session(layout: state.Layout, rec: state.SessionRecord) needs { linux_ns.Linux } {
+priv fn rollback_destroy_session(layout: state.Layout, rec: state.SessionRecord) needs { std.sys.Process, linux_ns.Linux } {
     let res = try destroy_session_by_record(layout, rec)
     if res is .Err(_) {
         return
@@ -609,7 +721,7 @@ priv fn stop_helpers_best_effort(pids: Vec<u64>, ticks: Vec<u64>) needs { linux_
 pub fn destroy_session_by_record(
     layout: state.Layout,
     rec: state.SessionRecord,
-) needs { linux_ns.Linux } fails { CliError } {
+) needs { std.sys.Process, linux_ns.Linux } fails { CliError } {
     let mode = state.effective_mode(rec)
     if mode == "ns" {
         let sock_path = state.session_sock_path(layout, rec.id)
@@ -636,6 +748,9 @@ pub fn destroy_session_by_record(
             e => fail cli_err("failed to stop VM process for '${rec.id}': ${e.msg}")
         }
         stop_helpers_best_effort(rec.helper_pids, rec.helper_start_ticks)
+    }
+    if !rec.worktree_repo.is_empty() {
+        detach_worktree_best_effort(rec.worktree_repo, rec.workdir_host)
     }
     let sdir = state.session_dir(layout, rec.id)
     linux_ns.wipe_dir_safe(sdir) catch {
@@ -826,9 +941,10 @@ pub fn create_session(
     } else if cfg.mode == "vm" {
         let _ = preflight_vm(cfg.vm)?
     }
-    let built = ensure_rootfs_built(layout, cfg, now)?
+    let built = ensure_rootfs_built(layout, cfg, resolved.conf_path, opts.frozen, now)?
     let rootfs_path = built.store_path
     let env_id = built.env_id
+    let store_host_dir = state.store_dir(layout)
 
     // 3. Determine unique session ID.
     let session_id = if opts.name is .Some(n) {
@@ -901,7 +1017,8 @@ pub fn create_session(
         })
     }
 
-    // 6. Populate work/ via --clone or --copy.
+    // 6. Populate work/ via --clone, --copy, or --worktree.
+    let worktree_repo = ""
     if opts.clone_url is .Some(url) {
         clone_into_work(url, work_dir) catch {
             e => {
@@ -917,6 +1034,20 @@ pub fn create_session(
                 fail e
             }
         }
+    }
+    if opts.worktree_path is .Some(wt_repo) {
+        let wt = setup_worktree_into_work(wt_repo, opts.branch, work_dir, home) catch {
+            e => {
+                rollback_wipe_dir(sdir)
+                fail e
+            }
+        }
+        worktree_repo = wt.repo_abs
+        bind_mounts.push(linux_ns.BindMount {
+            host_path: wt.git_common_dir.clone()
+            guest_path: wt.git_common_dir.clone()
+            read_only: false
+        })
     }
 
     // 7. Resolve optional Wayland host socket for --gui.
@@ -986,6 +1117,7 @@ pub fn create_session(
             helper_pids: []
             helper_start_ticks: []
             vm_qmp_sock: ""
+            worktree_repo: worktree_repo
         }
         let guest_env = build_guest_env(rec, user_spec)
         let nspawn_spec = linux_ns.NspawnSpec {
@@ -994,8 +1126,9 @@ pub fn create_session(
             hostname: cfg.hostname.clone()
             rootfs_path: rootfs_path
             upper_dir: std.path.join(sdir, "upper")
-            workdir_host: work_dir
+            workdir_host: work_dir.clone()
             workdir_guest: cfg.workdir.clone()
+            store_host_dir: store_host_dir.clone()
             caches: ensured_caches.mounts
             mounts: bind_mounts
             network: cfg.network
@@ -1056,7 +1189,7 @@ pub fn create_session(
             linux_ns.VirtiofsShare {
                 tag: "nixstore"
                 sock_path: std.path.join(sdir, "vfs-nixstore.sock")
-                shared_dir: "/nix/store"
+                shared_dir: store_host_dir.clone()
                 read_only: true
             },
         ]
@@ -1161,6 +1294,7 @@ pub fn create_session(
             helper_pids: helper_pids
             helper_start_ticks: helper_ticks
             vm_qmp_sock: qmp_sock
+            worktree_repo: worktree_repo
         }
         write_str_atomic(state.session_json_path(layout, session_id), state.encode_session(rec)) catch {
             e => {
@@ -1222,6 +1356,7 @@ pub fn create_session(
         user_home: user_spec.home.clone()
         replay_whiteouts: []
         proxy_sock_host: proxy_sock_host
+        store_host_dir: store_host_dir
     }
 
     let cg_limits = linux_ns.CgroupLimits {
@@ -1300,6 +1435,7 @@ pub fn create_session(
         helper_pids: []
         helper_start_ticks: []
         vm_qmp_sock: ""
+        worktree_repo: worktree_repo
     }
     write_str_atomic(state.session_json_path(layout, session_id), state.encode_session(rec)) catch {
         e => {
@@ -1701,7 +1837,7 @@ pub fn cmd_down(
     layout: state.Layout,
     session_opt: Option<str>,
     all: bool,
-) needs { std.sys.Fs, std.sys.Stdio, linux_ns.Linux } fails { CliError } {
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, linux_ns.Linux } fails { CliError } {
     // O(1) fast path when caller names an exact session ID (works for both live and stale sessions).
     if !all {
         if session_opt is .Some(req_id) {
@@ -1752,7 +1888,8 @@ pub fn cmd_run(
     let cfg = resolved.cfg
     if cfg.mode == "nspawn" {
         let prereqs = preflight_nspawn()?
-        let built = ensure_rootfs_built(layout, cfg, now)?
+        let built = ensure_rootfs_built(layout, cfg, resolved.conf_path, opts.up.frozen, now)?
+        let store_host_dir = state.store_dir(layout)
         let session_id = if opts.up.name is .Some(n) {
             if !conf.validate_ident(n) {
                 fail cli_err("invalid session name '$n'")
@@ -1795,11 +1932,26 @@ pub fn cmd_run(
                 read_only: ro
             })
         }
+        let worktree_repo = ""
         if opts.up.clone_url is .Some(url) {
             clone_into_work(url, work_dir)?
         }
         if opts.up.copy_path is .Some(cp_src) {
             copy_into_work(cp_src, work_dir, home)?
+        }
+        if opts.up.worktree_path is .Some(wt_repo) {
+            let wt = setup_worktree_into_work(wt_repo, opts.up.branch, work_dir, home)?
+            worktree_repo = wt.repo_abs
+            bind_mounts.push(linux_ns.BindMount {
+                host_path: wt.git_common_dir.clone()
+                guest_path: wt.git_common_dir.clone()
+                read_only: false
+            })
+        }
+        defer {
+            if !worktree_repo.is_empty() {
+                detach_worktree_best_effort(worktree_repo, work_dir)
+            }
         }
         let user_spec = conf.parse_user_spec(cfg.user) catch {
             e => fail cli_err("invalid system.user '${cfg.user}': ${e.msg}")
@@ -1838,6 +1990,7 @@ pub fn cmd_run(
             helper_pids: []
             helper_start_ticks: []
             vm_qmp_sock: ""
+            worktree_repo: worktree_repo.clone()
         }
         let run_cmd: Vec<str> = if opts.cmd.is_empty() {
             [cfg.shell.clone(), "-l"]
@@ -1850,8 +2003,9 @@ pub fn cmd_run(
             hostname: cfg.hostname.clone()
             rootfs_path: built.store_path
             upper_dir: std.path.join(sdir, "upper")
-            workdir_host: work_dir
+            workdir_host: work_dir.clone()
             workdir_guest: cfg.workdir.clone()
+            store_host_dir: store_host_dir
             caches: ensured_caches.mounts
             mounts: bind_mounts
             network: cfg.network
@@ -2360,6 +2514,7 @@ pub fn cmd_reset(
         helper_pids: rec.helper_pids.clone()
         helper_start_ticks: rec.helper_start_ticks.clone()
         vm_qmp_sock: rec.vm_qmp_sock.clone()
+        worktree_repo: rec.worktree_repo.clone()
     }
     write_str_atomic(state.session_json_path(layout, rec.id), state.encode_session(new_rec)) catch {
         e => {

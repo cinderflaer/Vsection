@@ -1,0 +1,1117 @@
+namespace venesection
+
+pub const ROOTFS_DEFAULT_TTL_SECS: i64 = 2592000
+pub const HYDRA_CACHE_TTL_SECS: u64 = 86400
+
+pub fn write_stdout(text: str) needs { std.sys.Stdio } fails { CliError } {
+    std.sys.Stdio.write_out(std.bytes.of_str(text).view_of()) catch {
+        e => fail cli_err("failed to write stdout: ${e.kind}")
+    }
+}
+
+pub fn remove_if_present(path: str) needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if exists {
+        let res = try std.sys.Fs.remove(path)
+        if res is .Err(_) {
+            return
+        }
+    }
+}
+
+pub fn write_str_atomic(path: str, text: str) needs { std.sys.Fs } fails { CliError } {
+    let bytes = std.bytes.of_str(text)
+    std.sys.Fs.write_atomic(path, bytes.view_of()) catch {
+        e => fail cli_err("failed to write '$path': ${e.kind}")
+    }
+}
+
+pub fn rootfs_meta_path(layout: state.Layout, env_id: str) -> str {
+    state.rootfs_meta_path(layout, env_id)
+}
+
+pub fn store_basename(store_path: str) -> str fails { CliError } {
+    if !store.is_valid_store_path(store_path) {
+        fail cli_err("invalid nix store path: $store_path")
+    }
+    store_path[11..store_path.len()].clone()
+}
+
+priv fn curl_download_to_file(url: str, dst_path: str, accept_json: bool) -> Option<u32> needs { std.sys.Process } fails { CliError } {
+    // Uses curl -sSL with HTTP status capture; returns .Some(status) when HTTP succeeded in connecting,
+    // or fails CliError on transport errors.
+    let args: Vec<str> = [
+        "-sSL",
+        "--retry",
+        "2",
+        "--retry-delay",
+        "1",
+    ]
+    if accept_json {
+        args.push("-H")
+        args.push("Accept: application/json")
+    }
+    args.push("-o")
+    args.push(dst_path.clone())
+    args.push("-w")
+    args.push("%{http_code}")
+    args.push("--")
+    args.push(url.clone())
+    let cmd = std.sys.Command {
+        program: "curl"
+        args: args
+        cwd: ""
+        env: .None
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 0
+    }
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => fail cli_err("failed to execute 'curl': ${e.kind}")
+    }
+    match out.status {
+        .Code { code } => {
+            if code != 0 {
+                let err_txt = out.stderr.trim()
+                if err_txt.is_empty() {
+                    fail cli_err("curl failed downloading '$url' (exit $code)")
+                }
+                fail cli_err("curl failed downloading '$url' (exit $code): $err_txt")
+            }
+        }
+        .Signal { number } => fail cli_err("curl killed by signal $number downloading '$url'")
+        .Unknown => fail cli_err("curl exited with unknown status downloading '$url'")
+    }
+    let status_s = out.stdout.trim()
+    let status_u = std.num.parse_u64(status_s) catch {
+        std.Malformed => return .None
+        std.Overflow => return .None
+    }
+    .Some(status_u.to_u32())
+}
+
+priv fn curl_fetch_text(url: str, cache_dir: str, label: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    std.sys.Fs.make_dir_all(cache_dir) catch {
+        e => fail cli_err("failed to create cache dir '$cache_dir': ${e.kind}")
+    }
+    let pid = std.sys.Process.pid()
+    let tmp = std.path.join(cache_dir, ".tmp-$label-$pid")
+    defer remove_if_present(tmp)
+
+    let status_opt = curl_download_to_file(url, tmp, label.starts_with("hydra-"))?
+    let status = status_opt ?? 0u32
+    if status == 404 {
+        return .None
+    }
+    if status < 200 || status >= 300 {
+        fail cli_err("HTTP $status fetching '$url'")
+    }
+    let text = std.sys.Fs.read_text(tmp) catch {
+        std.sys.IoError { kind, .. } => fail cli_err("failed reading fetched '$url': $kind")
+        std.Malformed { .. } => fail cli_err("non-UTF-8 response from '$url'")
+    }
+    .Some(text)
+}
+
+priv fn is_file_fresh(path: str, ttl_secs: u64, now: u64) -> bool needs { std.sys.Fs } {
+    let st_res = try std.sys.Fs.stat(path)
+    let .Ok(st) = st_res else {
+        return false
+    }
+    if st.modified.ns <= 0 {
+        return false
+    }
+    let mtime_secs = (st.modified.ns / 1000000000).to_u64()
+    if now < mtime_secs {
+        return true
+    }
+    (now - mtime_secs) < ttl_secs
+}
+
+priv fn fetch_hydra_outputs(
+    layout: state.Layout,
+    channel: str,
+    attr: str,
+    system: str,
+    now: u64,
+    force_refresh: bool,
+) -> store.HydraOutputs needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    let hdir = state.hydra_cache_dir(layout, channel, system)
+    let cpath = state.hydra_cache_path(layout, channel, system, attr)
+
+    if !force_refresh && is_file_fresh(cpath, HYDRA_CACHE_TTL_SECS, now) {
+        let cached_opt: Option<str> = try std.sys.Fs.read_text(cpath)
+        if cached_opt is .Some(raw) {
+            let parsed_res = try store.parse_hydra_build_json(raw)
+            if parsed_res is .Ok(outputs) {
+                return outputs
+            }
+        }
+    }
+
+    let urls = store.hydra_job_urls(channel, attr, system) catch {
+        e => fail cli_err(e.msg)
+    }
+    let raw_found: Option<str> = .None
+    for url in urls {
+        let resp = curl_fetch_text(url, hdir, "hydra-$attr")?
+        if resp is .Some(text) {
+            // Verify JSON parses cleanly before caching.
+            let check = try store.parse_hydra_build_json(text)
+            if check is .Ok(_) {
+                raw_found = .Some(text)
+                break
+            }
+        }
+    }
+    let .Some(raw) = raw_found else {
+        fail cli_err("unknown app '$attr' — try 'venesection search $attr'")
+    }
+    let outputs = store.parse_hydra_build_json(raw) catch {
+        e => fail cli_err("failed to parse Hydra metadata for '$attr': ${e.msg}")
+    }
+    let _saved = try write_str_atomic(cpath, raw)
+    outputs
+}
+
+priv fn fetch_verified_narinfo(
+    layout: state.Layout,
+    hash: str,
+) -> store.NarInfo needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    let ndir = state.narinfo_cache_dir(layout)
+    let cpath = state.narinfo_cache_path(layout, hash)
+
+    let cached_opt: Option<str> = try std.sys.Fs.read_text(cpath)
+    if cached_opt is .Some(raw) {
+        let info_res = try store.parse_narinfo(raw)
+        if info_res is .Ok(info) {
+            let sig_ok = store.verify_narinfo_sig(
+                info,
+                store.CACHE_NIXOS_ORG_KEY_NAME,
+                store.CACHE_NIXOS_ORG_PUBKEY_B64,
+            ) catch {
+                store.Error { .. } => false
+            }
+            if sig_ok {
+                return info
+            }
+        }
+    }
+
+    let url = "https://cache.nixos.org/$hash.narinfo"
+    let resp = curl_fetch_text(url, ndir, "narinfo-$hash")?
+    let .Some(raw) = resp else {
+        fail cli_err("narinfo not found on cache.nixos.org for store hash '$hash'")
+    }
+    let info = store.parse_narinfo(raw) catch {
+        e => fail cli_err("invalid narinfo from '$url': ${e.msg}")
+    }
+    let sig_ok = store.verify_narinfo_sig(
+        info,
+        store.CACHE_NIXOS_ORG_KEY_NAME,
+        store.CACHE_NIXOS_ORG_PUBKEY_B64,
+    ) catch {
+        e => fail cli_err("failed verifying narinfo signature for '${info.store_path}': ${e.msg}")
+    }
+    if !sig_ok {
+        fail cli_err("invalid Ed25519 signature on narinfo for '${info.store_path}' (refusing untrusted store path)")
+    }
+    let _saved = try write_str_atomic(cpath, raw)
+    info
+}
+
+priv fn first_matching_sig(info: store.NarInfo, key_name: str) -> str fails { CliError } {
+    let prefix = "$key_name:"
+    for sig in info.sigs {
+        if sig.starts_with(prefix) {
+            return sig.clone()
+        }
+    }
+    fail cli_err("narinfo for '${info.store_path}' missing signature for '$key_name'")
+}
+
+priv fn verify_locked_item_sig(item: conf.LockedStoreItem) fails { CliError } {
+    let info = store.NarInfo {
+        store_path: item.path.clone()
+        url: item.url.clone()
+        compression: item.compression.clone()
+        file_hash: item.file_hash.clone()
+        file_size: item.file_size
+        nar_hash: item.nar_hash.clone()
+        nar_size: item.nar_size
+        references: item.references.clone()
+        sigs: [item.sig.clone()]
+    }
+    let ok = store.verify_narinfo_sig(
+        info,
+        store.CACHE_NIXOS_ORG_KEY_NAME,
+        store.CACHE_NIXOS_ORG_PUBKEY_B64,
+    ) catch {
+        e => fail cli_err("signature check error for '${item.path}': ${e.msg}")
+    }
+    if !ok {
+        fail cli_err("invalid Ed25519 signature in system.lock for '${item.path}'")
+    }
+}
+
+priv fn verify_sha256_matches(bytes: [u8], expected_nix_hash: str, label: str) fails { CliError } {
+    let expected = store.parse_sha256_hash(expected_nix_hash) catch {
+        e => fail cli_err("invalid expected sha256 for $label: ${e.msg}")
+    }
+    let actual = std.crypto.sha256(bytes)
+    for i in 0..32 {
+        if actual[i] != expected[i] {
+            fail cli_err("sha256 mismatch for $label (expected $expected_nix_hash)")
+        }
+    }
+}
+
+pub fn resolve_system_lock(
+    layout: state.Layout,
+    channel: str,
+    user_apps: Vec<str>,
+    resolved_apps: Vec<str>,
+    system: str,
+    now: u64,
+    force_refresh: bool,
+    existing_lock: Option<conf.SystemLock>,
+) -> conf.SystemLock needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    let root_packages: Vec<str> = []
+    let bash_path = ""
+    let coreutils_path = ""
+    let glibc_path = ""
+    let cacert_path = ""
+    let tzdata_path = ""
+
+    for spec in store.base_fhs_specs() {
+        let outputs = fetch_hydra_outputs(layout, channel, spec.attr, system, now, force_refresh)?
+        let chosen = store.select_app_output_paths(outputs, spec.prefer_lib_only) catch {
+            e => fail cli_err("failed selecting outputs for base package '${spec.attr}': ${e.msg}")
+        }
+        for p in chosen {
+            if !root_packages.contains(p) {
+                root_packages.push(p.clone())
+            }
+        }
+        if spec.attr == "bashInteractive" && !chosen.is_empty() {
+            bash_path = chosen[0].clone()
+        } else if spec.attr == "coreutils" && !chosen.is_empty() {
+            coreutils_path = chosen[0].clone()
+        } else if spec.attr == "glibc" && !chosen.is_empty() {
+            glibc_path = chosen[0].clone()
+        } else if spec.attr == "cacert" && !chosen.is_empty() {
+            cacert_path = chosen[0].clone()
+        } else if spec.attr == "tzdata" && !chosen.is_empty() {
+            tzdata_path = chosen[0].clone()
+        }
+    }
+
+    for attr in resolved_apps {
+        let outputs = fetch_hydra_outputs(layout, channel, attr, system, now, force_refresh)?
+        let chosen = store.select_app_output_paths(outputs, false) catch {
+            e => fail cli_err("failed selecting outputs for app '$attr': ${e.msg}")
+        }
+        for p in chosen {
+            if !root_packages.contains(p) {
+                root_packages.push(p.clone())
+            }
+        }
+    }
+
+    // BFS over cache.nixos.org narinfos to resolve the complete transitive runtime closure.
+    let queue: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for p in root_packages {
+        let h = store.store_path_hash(p) catch {
+            e => fail cli_err(e.msg)
+        }
+        if seen.insert(h.clone()) {
+            queue.push(h)
+        }
+    }
+
+    let items: Vec<conf.LockedStoreItem> = []
+    let q_idx: u64 = 0
+    while q_idx < queue.len() {
+        let h = queue[q_idx]
+        q_idx += 1
+        let info = fetch_verified_narinfo(layout, h)?
+        let sig = first_matching_sig(info, store.CACHE_NIXOS_ORG_KEY_NAME)?
+        items.push(conf.LockedStoreItem {
+            path: info.store_path.clone()
+            url: info.url.clone()
+            compression: info.compression.clone()
+            file_hash: info.file_hash.clone()
+            file_size: info.file_size
+            nar_hash: info.nar_hash.clone()
+            nar_size: info.nar_size
+            references: info.references.clone()
+            sig: sig
+        })
+        for r in info.references {
+            if r.len() >= 32 {
+                let rh = r[0..32].clone()
+                if seen.insert(rh.clone()) {
+                    queue.push(rh)
+                }
+            }
+        }
+    }
+
+    items.sort_by { a, b =>
+        if a.path < b.path {
+            .Less
+        } else if a.path > b.path {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    let closure = conf.LockedArchClosure {
+        root_packages: root_packages
+        bash_path: bash_path
+        coreutils_path: coreutils_path
+        glibc_path: glibc_path
+        cacert_path: cacert_path
+        tzdata_path: tzdata_path
+        items: items
+    }
+
+    let other_x86: Option<conf.LockedArchClosure> = .None
+    let other_arm: Option<conf.LockedArchClosure> = .None
+    if existing_lock is .Some(prev) {
+        if prev.channel == channel {
+            other_x86 = prev.x86_64_linux.clone()
+            other_arm = prev.aarch64_linux.clone()
+        }
+    }
+
+    if system == "x86_64-linux" {
+        conf.SystemLock {
+            version: conf.LOCKFILE_VERSION
+            channel: channel.clone()
+            apps: user_apps.clone()
+            x86_64_linux: .Some(closure)
+            aarch64_linux: other_arm
+        }
+    } else {
+        conf.SystemLock {
+            version: conf.LOCKFILE_VERSION
+            channel: channel.clone()
+            apps: user_apps.clone()
+            x86_64_linux: other_x86
+            aarch64_linux: .Some(closure)
+        }
+    }
+}
+
+priv fn decompress_nar_external(program: str, src_path: str) -> Vec<u8> needs { std.sys.Process } fails { CliError } {
+    let cmd = std.sys.Command {
+        program: program.clone()
+        args: ["-dc", "--", src_path.clone()]
+        cwd: ""
+        env: .None
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 0
+    }
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => fail cli_err("failed to execute '$program': ${e.kind}")
+    }
+    match out.status {
+        .Code { code } => {
+            if code != 0 {
+                fail cli_err("$program failed (exit $code) decompressing '$src_path': ${out.stderr.trim()}")
+            }
+        }
+        .Signal { number } => fail cli_err("$program killed by signal $number decompressing '$src_path'")
+        .Unknown => fail cli_err("$program exited with unknown status decompressing '$src_path'")
+    }
+    std.bytes.of_str(out.stdout)
+}
+
+priv fn decompress_nar_file(
+    item: conf.LockedStoreItem,
+    compressed_path: str,
+    compressed_bytes: [u8],
+) -> Vec<u8> needs { std.sys.Process } fails { CliError } {
+    if item.compression == "none" {
+        let out: Vec<u8> = []
+        for b in compressed_bytes {
+            out.push(b)
+        }
+        return out
+    }
+    if item.compression == "zstd" {
+        let max_out = item.nar_size + 1024
+        return std.compress.zstd.decompress(compressed_bytes, max_out) catch {
+            e => fail cli_err("zstd decompression failed for '${item.path}': $e")
+        }
+    }
+    if item.compression == "xz" {
+        return decompress_nar_external("xz", compressed_path)?
+    }
+    if item.compression == "bzip2" {
+        return decompress_nar_external("bzip2", compressed_path)?
+    }
+    fail cli_err("unsupported NAR compression '${item.compression}' for '${item.path}'")
+}
+
+priv fn unpack_nar_into(
+    nar_bytes: [u8],
+    entries: Vec<store.NarEntry>,
+    dst_root: str,
+) needs { linux_ns.Linux } fails { CliError } {
+    let root_path = dst_root.clone()
+    for entry in entries {
+        let target_path = if entry.rel_path.is_empty() {
+            root_path
+        } else {
+            std.path.join(root_path, entry.rel_path)
+        }
+        match entry.kind {
+            .Directory => {
+                linux_ns.mkdir_mode(target_path, 0o755) catch {
+                    e => fail cli_err("failed creating NAR directory '$target_path': ${e.msg}")
+                }
+            }
+            .Regular => {
+                let slice = nar_bytes[entry.data_off..entry.data_off + entry.data_len]
+                linux_ns.write_file_mode(target_path, slice, 0o644) catch {
+                    e => fail cli_err("failed writing NAR file '$target_path': ${e.msg}")
+                }
+            }
+            .Executable => {
+                let slice = nar_bytes[entry.data_off..entry.data_off + entry.data_len]
+                linux_ns.write_file_mode(target_path, slice, 0o755) catch {
+                    e => fail cli_err("failed writing NAR executable '$target_path': ${e.msg}")
+                }
+            }
+            .Symlink => {
+                linux_ns.symlink_path(entry.target, target_path) catch {
+                    e => fail cli_err("failed creating NAR symlink '$target_path': ${e.msg}")
+                }
+            }
+        }
+    }
+}
+
+priv fn cleanup_tmp_item(path: str) needs { linux_ns.Linux } {
+    let kind = linux_ns.stat_path_kind(path) catch { linux_ns.Error { .. } => 0u8 }
+    if kind == 1 {
+        let _ = try linux_ns.wipe_dir_safe(path)
+    } else if kind != 0 {
+        // File or symlink: wipe_dir_safe handles dirs, remove via unlink isn't exposed directly;
+        // use std.sys.Fs inside caller where needed.
+        return
+    }
+}
+
+pub fn ensure_store_materialized(
+    layout: state.Layout,
+    closure: conf.LockedArchClosure,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, linux_ns.Linux } fails { CliError } {
+    let sdir = state.store_dir(layout)
+    std.sys.Fs.make_dir_all(sdir) catch {
+        e => fail cli_err("failed to create store cache dir '$sdir': ${e.kind}")
+    }
+    let no_host_store = (std.sys.Env.var("VENESECTION_NO_HOST_STORE") ?? "") == "1"
+    let pid = std.sys.Process.pid()
+
+    for item in closure.items {
+        let base = store_basename(item.path)?
+        let dst = state.store_item_path(layout, base)
+        let dst_kind = linux_ns.stat_path_kind(dst) catch { linux_ns.Error { .. } => 0u8 }
+        if dst_kind != 0 {
+            continue
+        }
+
+        // Fail closed if signature in system.lock is invalid or tampered.
+        verify_locked_item_sig(item)?
+
+        let tmp_dst = std.path.join(sdir, ".tmp-$base-$pid")
+        let tmp_kind = linux_ns.stat_path_kind(tmp_dst) catch { linux_ns.Error { .. } => 0u8 }
+        if tmp_kind == 1 {
+            let _ = try linux_ns.wipe_dir_safe(tmp_dst)
+        } else if tmp_kind != 0 {
+            remove_if_present(tmp_dst)
+        }
+
+        // Local host /nix/store CoW reflink fast-path (disabled when VENESECTION_NO_HOST_STORE=1).
+        let copied_from_host = false
+        if !no_host_store {
+            let host_src = "/nix/store/$base"
+            let host_kind = linux_ns.stat_path_kind(host_src) catch { linux_ns.Error { .. } => 0u8 }
+            if host_kind != 0 {
+                linux_ns.copy_tree_cow(host_src, tmp_dst) catch {
+                    e => {
+                        cleanup_tmp_item(tmp_dst)
+                        remove_if_present(tmp_dst)
+                        fail cli_err("failed copying '$host_src' into cache store: ${e.msg}")
+                    }
+                }
+                copied_from_host = true
+            }
+        }
+
+        if !copied_from_host {
+            let dl_tmp = std.path.join(sdir, ".dl-$base-$pid")
+            let dl_url = "https://cache.nixos.org/${item.url}"
+            let status_opt = curl_download_to_file(dl_url, dl_tmp, false) catch {
+                e => {
+                    remove_if_present(dl_tmp)
+                    fail e
+                }
+            }
+            let status = status_opt ?? 0u32
+            if status < 200 || status >= 300 {
+                remove_if_present(dl_tmp)
+                fail cli_err("HTTP $status downloading NAR '$dl_url'")
+            }
+
+            let compressed_bytes = std.sys.Fs.read(dl_tmp) catch {
+                e => {
+                    remove_if_present(dl_tmp)
+                    fail cli_err("failed reading downloaded NAR '$dl_tmp': ${e.kind}")
+                }
+            }
+            let hash_res = try verify_sha256_matches(compressed_bytes.view_of(), item.file_hash, "compressed NAR ${item.path}")
+            if hash_res is .Err(e) {
+                remove_if_present(dl_tmp)
+                fail e
+            }
+
+            let nar_bytes = decompress_nar_file(item, dl_tmp, compressed_bytes.view_of()) catch {
+                e => {
+                    remove_if_present(dl_tmp)
+                    fail e
+                }
+            }
+            remove_if_present(dl_tmp)
+
+            if nar_bytes.len() != item.nar_size {
+                fail cli_err("NAR size mismatch for '${item.path}' (got ${nar_bytes.len()}, expected ${item.nar_size})")
+            }
+            verify_sha256_matches(nar_bytes.view_of(), item.nar_hash, "NAR ${item.path}")?
+
+            let entries = store.parse_nar(nar_bytes.view_of()) catch {
+                e => fail cli_err("invalid NAR archive for '${item.path}': ${e.msg}")
+            }
+            unpack_nar_into(nar_bytes.view_of(), entries, tmp_dst) catch {
+                e => {
+                    cleanup_tmp_item(tmp_dst)
+                    remove_if_present(tmp_dst)
+                    fail e
+                }
+            }
+        }
+
+        // Atomically commit into <cache_dir>/store/<basename>.
+        let ren_res = try linux_ns.rename_path(tmp_dst, dst)
+        if ren_res is .Err(e) {
+            let raced_kind = linux_ns.stat_path_kind(dst) catch { linux_ns.Error { .. } => 0u8 }
+            cleanup_tmp_item(tmp_dst)
+            remove_if_present(tmp_dst)
+            if raced_kind == 0 {
+                fail cli_err("failed finalizing store path '$dst': ${e.msg}")
+            }
+        }
+    }
+}
+
+priv fn link_tree_into_fhs(
+    host_src_dir: str,
+    guest_src_dir: str,
+    dst_dir: str,
+) needs { std.sys.Fs, linux_ns.Linux } fails { CliError } {
+    let kind = linux_ns.stat_path_kind(host_src_dir) catch { linux_ns.Error { .. } => 0u8 }
+    if kind != 1 {
+        return
+    }
+    linux_ns.mkdir_mode(dst_dir, 0o755) catch {
+        e => fail cli_err("failed creating FHS dir '$dst_dir': ${e.msg}")
+    }
+    let entries = std.sys.Fs.list(host_src_dir) catch {
+        std.sys.IoError { .. } => return
+    }
+    for entry in entries {
+        let src_child_host = std.path.join(host_src_dir, entry.name)
+        let src_child_guest = std.path.join(guest_src_dir, entry.name)
+        let dst_child = std.path.join(dst_dir, entry.name)
+        let dst_kind = linux_ns.stat_path_kind(dst_child) catch { linux_ns.Error { .. } => 0u8 }
+        if entry.kind == .Dir {
+            if dst_kind == 0 {
+                linux_ns.symlink_path(src_child_guest, dst_child) catch {
+                    linux_ns.Error { code, msg } => {
+                        if code != 17 {
+                            fail cli_err("failed linking FHS dir '$dst_child': $msg")
+                        }
+                    }
+                }
+            } else if dst_kind == 1 {
+                link_tree_into_fhs(src_child_host, src_child_guest, dst_child)?
+            } else if dst_kind == 3 {
+                // Existing symlink collides with a directory: skip first-wins.
+                continue
+            }
+        } else {
+            if dst_kind == 0 {
+                linux_ns.symlink_path(src_child_guest, dst_child) catch {
+                    linux_ns.Error { code, msg } => {
+                        if code != 17 {
+                            fail cli_err("failed linking FHS entry '$dst_child': $msg")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn link_first_existing_lib(
+    rootfs_stage: str,
+    glibc_guest: str,
+    rel_target: str,
+    lib_names: [str],
+) needs { linux_ns.Linux } {
+    for lib_name in lib_names {
+        let dst = std.path.join(rootfs_stage, rel_target)
+        let target = "$glibc_guest/lib/$lib_name"
+        let dst_kind = linux_ns.stat_path_kind(dst) catch { linux_ns.Error { .. } => 0u8 }
+        if dst_kind == 0 {
+            let _ = try linux_ns.symlink_path(target, dst)
+        }
+        return
+    }
+}
+
+priv fn assemble_fhs_rootfs(
+    layout: state.Layout,
+    closure: conf.LockedArchClosure,
+    host_system: str,
+    stage_dir: str,
+) needs { std.sys.Fs, linux_ns.Linux } fails { CliError } {
+    let base_dirs: Vec<str> = [
+        "bin",
+        "usr/bin",
+        "sbin",
+        "usr/sbin",
+        "lib",
+        "lib64",
+        "usr/lib",
+        "usr/lib64",
+        "etc",
+        "etc/ssl/certs",
+        "proc",
+        "dev",
+        "sys",
+        "tmp",
+        "var",
+        "run",
+        "root",
+        "nix/store",
+        "work",
+    ]
+    for rel in base_dirs {
+        let d = std.path.join(stage_dir, rel)
+        linux_ns.mkdir_mode(d, 0o755) catch {
+            e => fail cli_err("failed creating FHS dir '$d': ${e.msg}")
+        }
+    }
+
+    // Link bin/, sbin/, and lib/ from each root package in the closure.
+    for pkg_path in closure.root_packages {
+        let base = store_basename(pkg_path)?
+        let host_pkg = state.store_item_path(layout, base)
+        link_tree_into_fhs(std.path.join(host_pkg, "bin"), "$pkg_path/bin", std.path.join(stage_dir, "bin"))?
+        link_tree_into_fhs(std.path.join(host_pkg, "bin"), "$pkg_path/bin", std.path.join(stage_dir, "usr/bin"))?
+        link_tree_into_fhs(std.path.join(host_pkg, "sbin"), "$pkg_path/sbin", std.path.join(stage_dir, "sbin"))?
+        link_tree_into_fhs(std.path.join(host_pkg, "sbin"), "$pkg_path/sbin", std.path.join(stage_dir, "usr/sbin"))?
+        link_tree_into_fhs(std.path.join(host_pkg, "lib"), "$pkg_path/lib", std.path.join(stage_dir, "lib"))?
+        link_tree_into_fhs(std.path.join(host_pkg, "lib"), "$pkg_path/lib", std.path.join(stage_dir, "usr/lib"))?
+    }
+
+    // Essential FHS links: /bin/sh, /usr/bin/env, dynamic linker, CA certificates.
+    if !closure.bash_path.is_empty() {
+        let sh_dst = std.path.join(stage_dir, "bin/sh")
+        if (linux_ns.stat_path_kind(sh_dst) catch { linux_ns.Error { .. } => 0u8 }) == 0 {
+            let _ = try linux_ns.symlink_path("${closure.bash_path}/bin/bash", sh_dst)
+        }
+    }
+    if !closure.coreutils_path.is_empty() {
+        let env_dst = std.path.join(stage_dir, "usr/bin/env")
+        if (linux_ns.stat_path_kind(env_dst) catch { linux_ns.Error { .. } => 0u8 }) == 0 {
+            let _ = try linux_ns.symlink_path("${closure.coreutils_path}/bin/env", env_dst)
+        }
+    }
+    if !closure.glibc_path.is_empty() {
+        let linker = store.dynamic_linker_paths(host_system) catch {
+            e => fail cli_err(e.msg)
+        }
+        let ld_name = if host_system == "aarch64-linux" {
+            "ld-linux-aarch64.so.1"
+        } else {
+            "ld-linux-x86-64.so.2"
+        }
+        link_first_existing_lib(stage_dir, closure.glibc_path, linker.primary, [ld_name.clone()])
+        if linker.fallback != linker.primary {
+            link_first_existing_lib(stage_dir, closure.glibc_path, linker.fallback, [ld_name])
+        }
+    }
+    if !closure.cacert_path.is_empty() {
+        let ca_src = "${closure.cacert_path}/etc/ssl/certs/ca-bundle.crt"
+        let ca_dst1 = std.path.join(stage_dir, "etc/ssl/certs/ca-bundle.crt")
+        let ca_dst2 = std.path.join(stage_dir, "etc/ssl/certs/ca-certificates.crt")
+        if (linux_ns.stat_path_kind(ca_dst1) catch { linux_ns.Error { .. } => 0u8 }) == 0 {
+            let _ = try linux_ns.symlink_path(ca_src, ca_dst1)
+        }
+        if (linux_ns.stat_path_kind(ca_dst2) catch { linux_ns.Error { .. } => 0u8 }) == 0 {
+            let _ = try linux_ns.symlink_path(ca_src, ca_dst2)
+        }
+    }
+
+    // Write minimal /etc files from pure store.etc_* templates.
+    write_str_atomic(std.path.join(stage_dir, "etc/passwd"), store.etc_passwd())?
+    write_str_atomic(std.path.join(stage_dir, "etc/group"), store.etc_group())?
+    write_str_atomic(std.path.join(stage_dir, "etc/os-release"), store.etc_os_release())?
+    write_str_atomic(std.path.join(stage_dir, "etc/nsswitch.conf"), store.etc_nsswitch_conf())?
+    write_str_atomic(std.path.join(stage_dir, "etc/hosts"), store.etc_hosts())?
+    write_str_atomic(std.path.join(stage_dir, "etc/profile"), store.etc_profile(closure.tzdata_path))?
+}
+
+pub struct BuiltRootfs {
+    pub env_id: str
+    pub store_path: str
+}
+
+priv fn load_existing_lock(lock_path: str) -> Option<conf.SystemLock> needs { std.sys.Fs } {
+    if lock_path.is_empty() {
+        return .None
+    }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(lock_path)
+    let .Some(raw) = raw_opt else {
+        return .None
+    }
+    let dec = try conf.decode_system_lock(raw)
+    match dec {
+        .Ok(lock) => .Some(lock)
+        .Err(_) => .None
+    }
+}
+
+pub fn ensure_rootfs_built(
+    layout: state.Layout,
+    cfg: conf.SystemConf,
+    conf_path: str,
+    frozen: bool,
+    now: u64,
+) -> BuiltRootfs needs { std.sys.Env, std.sys.Fs, std.sys.Process, linux_ns.Linux } fails { CliError } {
+    let host_system = linux_ns.host_nix_system() catch {
+        e => fail cli_err("failed to detect host architecture: ${e.msg}")
+    }
+    let resolved_apps = conf.resolve_all_apps(cfg.apps) catch {
+        e => fail cli_err("invalid app list: ${e.msg}")
+    }
+
+    let lock: conf.SystemLock = if !conf_path.is_empty() {
+        let lock_path = conf.lock_path_for_conf(conf_path)
+        let existing = load_existing_lock(lock_path)
+        let valid_match = match existing {
+            .Some(l) => conf.lock_matches_config(l, cfg.channel, resolved_apps, host_system)
+            .None => false
+        }
+        if valid_match {
+            let .Some(l) = existing else {
+                fail cli_err("internal lock error")
+            }
+            l
+        } else if frozen {
+            fail cli_err("$lock_path is missing or out of date with $conf_path (--frozen); run 'venesection lock'")
+        } else {
+            let fresh = resolve_system_lock(
+                layout,
+                cfg.channel,
+                cfg.apps,
+                resolved_apps,
+                host_system,
+                now,
+                false,
+                existing,
+            )?
+            write_str_atomic(lock_path, conf.encode_system_lock(fresh))?
+            fresh
+        }
+    } else {
+        resolve_system_lock(
+            layout,
+            cfg.channel,
+            cfg.apps,
+            resolved_apps,
+            host_system,
+            now,
+            false,
+            .None,
+        )?
+    }
+
+    let .Some(closure) = conf.lock_closure_for_system(lock, host_system) else {
+        fail cli_err("system.lock is missing closure for host architecture '$host_system'")
+    }
+    let env_id = conf.compute_env_id_from_closure(closure, host_system)
+    let rdir = state.rootfs_dir(layout, env_id)
+    let meta_path = state.rootfs_meta_path(layout, env_id)
+    let sdir = state.store_dir(layout)
+
+    // Warm rootfs fast-path: coalesce metadata writes (60s) and skip assembly!
+    let r_kind = linux_ns.stat_path_kind(rdir) catch { linux_ns.Error { .. } => 0u8 }
+    let s_kind = linux_ns.stat_path_kind(sdir) catch { linux_ns.Error { .. } => 0u8 }
+    if r_kind == 1 && s_kind == 1 {
+        let created_at = now
+        let need_write = true
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(meta_path)
+        if raw_opt is .Some(existing_raw) {
+            let decoded = try state.decode_gc_meta(existing_raw)
+            if decoded is .Ok(m) {
+                created_at = m.created_at
+                if m.store_path == rdir && now >= m.last_used_at && (now - m.last_used_at) < 60 {
+                    need_write = false
+                }
+            }
+        }
+        if need_write {
+            let meta = state.GcRootMeta {
+                env_id: env_id.clone()
+                store_path: rdir.clone()
+                ttl_secs: ROOTFS_DEFAULT_TTL_SECS
+                created_at: created_at
+                last_used_at: now
+            }
+            write_str_atomic(meta_path, state.encode_gc_meta(meta))?
+        }
+        return BuiltRootfs { env_id: env_id, store_path: rdir }
+    }
+
+    // Cold path: materialize verified store items + assemble Pure-Blood FHS rootfs.
+    ensure_store_materialized(layout, closure)?
+
+    let rootfs_root = state.rootfs_root_dir(layout)
+    std.sys.Fs.make_dir_all(rootfs_root) catch {
+        e => fail cli_err("failed to create rootfs dir '$rootfs_root': ${e.kind}")
+    }
+    let pid = std.sys.Process.pid()
+    let stage = std.path.join(rootfs_root, ".tmp-$env_id-$pid")
+    if (linux_ns.stat_path_kind(stage) catch { linux_ns.Error { .. } => 0u8 }) == 1 {
+        let _ = try linux_ns.wipe_dir_safe(stage)
+    }
+    assemble_fhs_rootfs(layout, closure, host_system, stage) catch {
+        e => {
+            cleanup_tmp_item(stage)
+            fail e
+        }
+    }
+
+    let ren_res = try linux_ns.rename_path(stage, rdir)
+    if ren_res is .Err(e) {
+        cleanup_tmp_item(stage)
+        let raced = linux_ns.stat_path_kind(rdir) catch { linux_ns.Error { .. } => 0u8 }
+        if raced != 1 {
+            fail cli_err("failed committing rootfs '$rdir': ${e.msg}")
+        }
+    }
+
+    let meta = state.GcRootMeta {
+        env_id: env_id.clone()
+        store_path: rdir.clone()
+        ttl_secs: ROOTFS_DEFAULT_TTL_SECS
+        created_at: now
+        last_used_at: now
+    }
+    write_str_atomic(meta_path, state.encode_gc_meta(meta))?
+    BuiltRootfs { env_id: env_id, store_path: rdir }
+}
+
+pub fn cmd_init(
+    layout: state.Layout,
+    opts: InitOptions,
+    now: u64,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, linux_ns.Linux } fails { CliError } {
+    if opts.list_templates {
+        let out = ""
+        for t in conf.template_names() {
+            out.push(t)
+            out.push("\n")
+        }
+        write_stdout(out)?
+        return
+    }
+
+    let exists = std.sys.Fs.exists(opts.path) catch {
+        e => fail cli_err("failed to stat '${opts.path}': ${e.kind}")
+    }
+    if exists {
+        fail cli_err("'${opts.path}' already exists; refusing to overwrite")
+    }
+
+    let name = if opts.name is .Some(n) { n } else { "dev" }
+    if !conf.validate_ident(name) {
+        fail cli_err("invalid system name '$name' (expected [a-zA-Z0-9._-]{1,64}, not starting with '.')")
+    }
+    let channel = if opts.channel.is_empty() { "26.05" } else { opts.channel.clone() }
+    conf.validate_channel(channel) catch {
+        e => fail usage_err(e.msg)
+    }
+
+    for a in opts.apps {
+        let _ = conf.resolve_app_spec(a) catch {
+            e => fail usage_err(e.msg)
+        }
+    }
+
+    let rendered = if opts.template is .Some(tpl) {
+        conf.render_app_template_toml(tpl, name, channel, opts.apps) catch {
+            e => fail usage_err(e.msg)
+        }
+    } else {
+        let apps: Vec<str> = if opts.apps.is_empty() {
+            ["git", "ripgrep", "fd", "curl", "jq"]
+        } else {
+            opts.apps.clone()
+        }
+        conf.render_app_conf_toml(name, channel, apps)
+    }
+
+    write_str_atomic(opts.path, rendered)?
+
+    if !opts.no_lock {
+        let cfg = conf.parse(rendered) catch {
+            e => fail cli_err("internal error parsing generated config: ${e.msg}")
+        }
+        let host_system = linux_ns.host_nix_system() catch {
+            e => fail cli_err("failed to detect host architecture: ${e.msg}")
+        }
+        let resolved_apps = conf.resolve_all_apps(cfg.apps) catch {
+            e => fail cli_err(e.msg)
+        }
+        let lock = resolve_system_lock(layout, cfg.channel, cfg.apps, resolved_apps, host_system, now, false, .None)?
+        let lock_path = conf.lock_path_for_conf(opts.path)
+        write_str_atomic(lock_path, conf.encode_system_lock(lock))?
+        write_stdout("Created ${opts.path} and $lock_path (name=$name, channel=$channel)\n")?
+    } else {
+        write_stdout("Created ${opts.path} (name=$name, channel=$channel, unlocked)\n")?
+    }
+}
+
+pub fn cmd_lock(
+    layout: state.Layout,
+    conf_path: str,
+    force_refresh: bool,
+    now: u64,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, linux_ns.Linux } fails { CliError } {
+    let raw = std.sys.Fs.read_text(conf_path) catch {
+        std.sys.IoError { kind, .. } => fail cli_err("failed to read '$conf_path': $kind")
+        std.Malformed { .. } => fail cli_err("'$conf_path' is not valid UTF-8")
+    }
+    let cfg = conf.parse(raw) catch {
+        e => fail cli_err("invalid config '$conf_path' (line ${e.line}, col ${e.col}): ${e.msg}")
+    }
+    let host_system = linux_ns.host_nix_system() catch {
+        e => fail cli_err("failed to detect host architecture: ${e.msg}")
+    }
+    let resolved_apps = conf.resolve_all_apps(cfg.apps) catch {
+        e => fail cli_err("invalid app list: ${e.msg}")
+    }
+    let lock_path = conf.lock_path_for_conf(conf_path)
+    let existing = load_existing_lock(lock_path)
+    let lock = resolve_system_lock(
+        layout,
+        cfg.channel,
+        cfg.apps,
+        resolved_apps,
+        host_system,
+        now,
+        force_refresh,
+        existing,
+    )?
+    write_str_atomic(lock_path, conf.encode_system_lock(lock))?
+    let closure_len = match conf.lock_closure_for_system(lock, host_system) {
+        .Some(c) => c.items.len()
+        .None => 0
+    }
+    let verb = if force_refresh { "Updated" } else { "Locked" }
+    write_stdout("$verb $lock_path (channel=${cfg.channel}, apps=${cfg.apps.len()}, items=$closure_len)\n")?
+}
+
+pub fn cmd_add(
+    layout: state.Layout,
+    conf_path: str,
+    apps: Vec<str>,
+    now: u64,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, linux_ns.Linux } fails { CliError } {
+    if apps.is_empty() {
+        fail usage_err("venesection add requires at least one app name")
+    }
+    let raw = std.sys.Fs.read_text(conf_path) catch {
+        std.sys.IoError { kind, .. } => fail cli_err("failed to read '$conf_path': $kind")
+        std.Malformed { .. } => fail cli_err("'$conf_path' is not valid UTF-8")
+    }
+    let edited = conf.edit_apps_in_toml(raw, apps, []) catch {
+        e => fail cli_err("failed updating apps in '$conf_path': ${e.msg}")
+    }
+    write_str_atomic(conf_path, edited.text)?
+    cmd_lock(layout, conf_path, false, now)?
+}
+
+pub fn cmd_remove(
+    layout: state.Layout,
+    conf_path: str,
+    apps: Vec<str>,
+    now: u64,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, linux_ns.Linux } fails { CliError } {
+    if apps.is_empty() {
+        fail usage_err("venesection remove requires at least one app name")
+    }
+    let raw = std.sys.Fs.read_text(conf_path) catch {
+        std.sys.IoError { kind, .. } => fail cli_err("failed to read '$conf_path': $kind")
+        std.Malformed { .. } => fail cli_err("'$conf_path' is not valid UTF-8")
+    }
+    let edited = conf.edit_apps_in_toml(raw, [], apps) catch {
+        e => fail cli_err("failed removing apps from '$conf_path': ${e.msg}")
+    }
+    write_str_atomic(conf_path, edited.text)?
+    cmd_lock(layout, conf_path, false, now)?
+}
+
+@derive(std.Json)
+priv struct SearchResultJson {
+    pub name: str
+    pub summary: str
+    pub attrs: Vec<str>
+}
+
+pub fn cmd_search(query: str, as_json: bool) needs { std.sys.Stdio } fails { CliError } {
+    let matches = conf.search_catalog(query)
+    if as_json {
+        let rows: Vec<SearchResultJson> = []
+        for m in matches {
+            rows.push(SearchResultJson {
+                name: m.name.clone()
+                summary: m.summary.clone()
+                attrs: m.attrs.clone()
+            })
+        }
+        let encoded = std.json.encode(rows)
+        write_stdout("$encoded\n")?
+        return
+    }
+    if matches.is_empty() {
+        write_stdout("No catalog matches for '$query' (you can still pass any nixpkgs attribute name directly to 'venesection add').\n")?
+        return
+    }
+    let out = "NAME\tSUMMARY\tATTRS\n"
+    for m in matches {
+        let attrs_s = std.text.join(m.attrs, ",")
+        out.push("${m.name}\t${m.summary}\t$attrs_s\n")
+    }
+    write_stdout(out)?
+}

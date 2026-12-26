@@ -1,7 +1,6 @@
 Workspace {
     members: [
         "pkg/conf"
-        "pkg/nixgen"
         "pkg/state"
         "pkg/store"
         "pkg/linux_ns"

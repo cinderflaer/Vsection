@@ -168,6 +168,7 @@ test "live rootless namespace anchor, overlayfs, pivot_root, setns, and shutdown
             user_home: "/root"
             replay_whiteouts: []
             proxy_sock_host: ""
+            store_host_dir: ""
         }
 
         // Launch run_anchor_main in a forked child with a readiness pipe
@@ -316,6 +317,7 @@ test "run_anchor_main writes ERR to ready_fd on early failure" {
             user_home: "/root"
             replay_whiteouts: []
             proxy_sock_host: ""
+            store_host_dir: ""
         }
         let res = try run_anchor_main(long_dir, cfg, fds[1])
         assert res.is_err()
@@ -1222,6 +1224,7 @@ test "build_nspawn_argv emits expected overlay, binds, network, user, env, and c
         upper_dir: "/state/sessions/demo/upper"
         workdir_host: "/state/sessions/demo/work"
         workdir_guest: "/work"
+        store_host_dir: ""
         caches: [
             BindMount {
                 host_path: "/cache/cargo"
@@ -1270,6 +1273,7 @@ test "build_nspawn_argv emits expected overlay, binds, network, user, env, and c
         upper_dir: "/u"
         workdir_host: "/w"
         workdir_guest: "/work"
+        store_host_dir: ""
         caches: []
         mounts: []
         network: true
@@ -1405,6 +1409,7 @@ test "qemu_escape_opt escapes commas and backend validators reject colons and wh
         upper_dir: "/state/u"
         workdir_host: "/state/w"
         workdir_guest: "/work"
+        store_host_dir: ""
         caches: [BindMount { host_path: "/cache/c", guest_path: "/root/.c", read_only: false }]
         mounts: [BindMount { host_path: "/host/m", guest_path: "/mnt/m", read_only: true }]
         network: true

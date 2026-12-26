@@ -203,6 +203,10 @@ test "mcp initialize negotiation and tools/list schema validity" {
         "venesection_reset",
         "venesection_cache_ls",
         "venesection_cache_prune",
+        "venesection_add",
+        "venesection_remove",
+        "venesection_search",
+        "venesection_update",
     ]
     let found: Vec<str> = []
     let iter = tools_cur
@@ -332,4 +336,30 @@ test "mcp output truncation preserves utf8 boundary" {
     // Multi-byte UTF-8: 'é' is 2 bytes (bytes 1..3), cutting at 2 must back up to 1.
     let utf = mcp_truncate_output("aéx", 2)
     assert utf == "a\n... [truncated]"
+}
+
+test "mcp zero-nix app tools and worktree/branch/frozen arguments" {
+    let add_s = build_spec_from_json("venesection_add", r#"{"config":"app.conf","apps":["ripgrep","node@22"]}"#)?
+    assert add_s.argv == ["add", "-c", "app.conf", "ripgrep", "node@22"]
+
+    let rm_s = build_spec_from_json("venesection_remove", r#"{"apps":["ripgrep"]}"#)?
+    assert rm_s.argv == ["remove", "ripgrep"]
+
+    let srch = build_spec_from_json("venesection_search", r#"{"query":"clang"}"#)?
+    assert srch.argv == ["search", "--json", "clang"]
+
+    let srch_all = build_spec_from_json("venesection_search", r#"{}"#)?
+    assert srch_all.argv == ["search", "--json"]
+
+    let upd = build_spec_from_json("venesection_update", r#"{"config":"sys.conf"}"#)?
+    assert upd.argv == ["update", "-c", "sys.conf"]
+
+    let wt = build_spec_from_json("venesection_up", r#"{"worktree":"/repo","branch":"feat/x","frozen":true}"#)?
+    assert wt.argv == ["up", "--worktree", "/repo", "--branch", "feat/x", "--frozen"]
+
+    // Leading '-' rejected on worktree, branch, app names, and search query.
+    assert (try build_spec_from_json("venesection_up", r#"{"worktree":"-repo"}"#)).is_err()
+    assert (try build_spec_from_json("venesection_up", r#"{"worktree":"/repo","branch":"-bad"}"#)).is_err()
+    assert (try build_spec_from_json("venesection_add", r#"{"apps":["-evil"]}"#)).is_err()
+    assert (try build_spec_from_json("venesection_search", r#"{"query":"-bad"}"#)).is_err()
 }

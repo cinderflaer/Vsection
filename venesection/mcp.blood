@@ -198,7 +198,10 @@ priv fn write_up_run_common_props(mut w: std.json.Writer) {
     write_prop_str(mut w, "config", "Path to system.conf")
     write_prop_str(mut w, "copy", "Host file or directory path to CoW-copy into /work")
     write_prop_str(mut w, "clone", "Git repository URL to clone into /work")
-    write_prop_str_array(mut w, "with_packages", "Extra nixpkgs attributes to include", 0)
+    write_prop_str(mut w, "worktree", "Host git repository path to check out as a worktree in /work")
+    write_prop_str(mut w, "branch", "Optional branch name to create for --worktree")
+    write_prop_bool(mut w, "frozen", "Refuse updating system.lock if missing or out of sync")
+    write_prop_str_array(mut w, "with_packages", "Extra apps or nixpkgs attributes to include", 0)
     write_prop_enum(mut w, "network", "Network mode: host, none, or allowlist", ["host", "none", "allowlist"])
     write_prop_str_array(mut w, "allow_hosts", "Allowed HOST[:PORT] entries (implies allowlist mode)", 0)
     write_prop_str(mut w, "user", "Guest user spec (e.g. root, nobody, name, uid:gid)")
@@ -408,13 +411,82 @@ pub fn mcp_tools_list_json() -> str {
     // 12. venesection_cache_prune
     w.begin_object()
     w.field_str("name", "venesection_cache_prune")
-    w.field_str("description", "Prune expired persistent caches and unused GC roots.")
+    w.field_str("description", "Prune expired persistent caches and unused rootfs entries.")
     w.key("inputSchema")
     w.begin_object()
     w.field_str("type", "object")
     w.key("properties")
     w.begin_object()
     write_prop_bool(mut w, "dry_run", "Report what would be pruned without deleting")
+    w.end_object()
+    write_required(mut w, [])
+    w.field_bool("additionalProperties", false)
+    w.end_object()
+    w.end_object()
+
+    // 13. venesection_add
+    w.begin_object()
+    w.field_str("name", "venesection_add")
+    w.field_str("description", "Add apps to system.conf and update system.lock.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    write_prop_str(mut w, "config", "Path to system.conf")
+    write_prop_str_array(mut w, "apps", "App names or friendly specs (e.g. ripgrep, node@22, clang@21)", 1)
+    write_prop_str(mut w, "cwd", "Host working directory for resolving relative paths")
+    w.end_object()
+    write_required(mut w, ["apps"])
+    w.field_bool("additionalProperties", false)
+    w.end_object()
+    w.end_object()
+
+    // 14. venesection_remove
+    w.begin_object()
+    w.field_str("name", "venesection_remove")
+    w.field_str("description", "Remove apps from system.conf and update system.lock.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    write_prop_str(mut w, "config", "Path to system.conf")
+    write_prop_str_array(mut w, "apps", "App names to remove from apps = [...]", 1)
+    write_prop_str(mut w, "cwd", "Host working directory for resolving relative paths")
+    w.end_object()
+    write_required(mut w, ["apps"])
+    w.field_bool("additionalProperties", false)
+    w.end_object()
+    w.end_object()
+
+    // 15. venesection_search
+    w.begin_object()
+    w.field_str("name", "venesection_search")
+    w.field_str("description", "Search the curated Venesection app catalog.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    write_prop_str(mut w, "query", "Search substring (omit or empty to list all curated apps)")
+    w.end_object()
+    write_required(mut w, [])
+    w.field_bool("additionalProperties", false)
+    w.end_object()
+    w.end_object()
+
+    // 16. venesection_update
+    w.begin_object()
+    w.field_str("name", "venesection_update")
+    w.field_str("description", "Force-refresh system.lock from Hydra and cache.nixos.org.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    write_prop_str(mut w, "config", "Path to system.conf")
+    write_prop_str(mut w, "cwd", "Host working directory for resolving relative paths")
     w.end_object()
     write_required(mut w, [])
     w.field_bool("additionalProperties", false)
@@ -579,6 +651,25 @@ priv fn push_up_or_run_arg(
         let v = expect_non_flag_path(val, key)?
         argv.push("--clone")
         argv.push(v)
+        return (true, host_cwd)
+    }
+    if key == "worktree" {
+        let v = expect_non_flag_path(val, key)?
+        argv.push("--worktree")
+        argv.push(v)
+        return (true, host_cwd)
+    }
+    if key == "branch" {
+        let v = expect_non_flag_path(val, key)?
+        argv.push("--branch")
+        argv.push(v)
+        return (true, host_cwd)
+    }
+    if key == "frozen" {
+        let b = expect_bool_value(val, key)?
+        if b {
+            argv.push("--frozen")
+        }
         return (true, host_cwd)
     }
     if key == "with_packages" {
@@ -1062,6 +1153,109 @@ pub fn mcp_build_tool_spec(tool_name: str, args_opt: Option<std.json.Cursor>) ->
             argv.push("--dry-run")
         }
         return McpToolCallSpec { argv: argv, host_cwd: "", timeout_ns: 0 }
+    }
+
+    if tool_name == "venesection_add" || tool_name == "venesection_remove" {
+        let is_add = tool_name == "venesection_add"
+        let conf_path: Option<str> = .None
+        let apps_opt: Option<Vec<str>> = .None
+        if checked is .Some(c) {
+            let iter = c
+            while true {
+                let next = iter.next_field() catch {
+                    std.json.Bad { .. } => fail mcp_err(-32602, "malformed arguments object")
+                }
+                let .Some(f) = next else { break }
+                let k = f.key_str() catch {
+                    std.json.Bad { .. } => fail mcp_err(-32602, "malformed argument key")
+                }
+                if k == "config" {
+                    conf_path = .Some(expect_non_flag_path(f.value, k)?)
+                } else if k == "apps" {
+                    apps_opt = .Some(expect_str_array(f.value, k, true)?)
+                } else if k == "cwd" {
+                    host_cwd = expect_str_value(f.value, k, false)?
+                } else {
+                    fail mcp_err(-32602, "unknown argument '$k' for $tool_name")
+                }
+            }
+        }
+        let .Some(apps) = apps_opt else {
+            fail mcp_err(-32602, "missing required argument 'apps' for $tool_name")
+        }
+        argv.push(if is_add { "add" } else { "remove" })
+        if conf_path is .Some(cp) {
+            argv.push("-c")
+            argv.push(cp)
+        }
+        for a in apps {
+            if a.starts_with("-") {
+                fail mcp_err(-32602, "invalid app name '$a': must not start with '-'")
+            }
+            argv.push(a.clone())
+        }
+        return McpToolCallSpec { argv: argv, host_cwd: host_cwd, timeout_ns: 0 }
+    }
+
+    if tool_name == "venesection_search" {
+        let query: Option<str> = .None
+        if checked is .Some(c) {
+            let iter = c
+            while true {
+                let next = iter.next_field() catch {
+                    std.json.Bad { .. } => fail mcp_err(-32602, "malformed arguments object")
+                }
+                let .Some(f) = next else { break }
+                let k = f.key_str() catch {
+                    std.json.Bad { .. } => fail mcp_err(-32602, "malformed argument key")
+                }
+                if k == "query" {
+                    query = .Some(expect_str_value(f.value, k, true)?)
+                } else {
+                    fail mcp_err(-32602, "unknown argument '$k' for venesection_search")
+                }
+            }
+        }
+        argv.push("search")
+        argv.push("--json")
+        if query is .Some(q) {
+            if !q.is_empty() {
+                if q.starts_with("-") {
+                    fail mcp_err(-32602, "invalid search query '$q': must not start with '-'")
+                }
+                argv.push(q)
+            }
+        }
+        return McpToolCallSpec { argv: argv, host_cwd: "", timeout_ns: 0 }
+    }
+
+    if tool_name == "venesection_update" {
+        let conf_path: Option<str> = .None
+        if checked is .Some(c) {
+            let iter = c
+            while true {
+                let next = iter.next_field() catch {
+                    std.json.Bad { .. } => fail mcp_err(-32602, "malformed arguments object")
+                }
+                let .Some(f) = next else { break }
+                let k = f.key_str() catch {
+                    std.json.Bad { .. } => fail mcp_err(-32602, "malformed argument key")
+                }
+                if k == "config" {
+                    conf_path = .Some(expect_non_flag_path(f.value, k)?)
+                } else if k == "cwd" {
+                    host_cwd = expect_str_value(f.value, k, false)?
+                } else {
+                    fail mcp_err(-32602, "unknown argument '$k' for venesection_update")
+                }
+            }
+        }
+        argv.push("update")
+        if conf_path is .Some(cp) {
+            argv.push("-c")
+            argv.push(cp)
+        }
+        return McpToolCallSpec { argv: argv, host_cwd: host_cwd, timeout_ns: 0 }
     }
 
     fail mcp_err(-32602, "unknown tool '$tool_name'")

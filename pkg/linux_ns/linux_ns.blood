@@ -33,6 +33,8 @@ pub struct AnchorConfig {
     pub replay_whiteouts: Vec<str>
     @std.Json(omit_empty)
     pub proxy_sock_host: str
+    @std.Json(omit_empty)
+    pub store_host_dir: str
 }
 
 @derive(Copy)

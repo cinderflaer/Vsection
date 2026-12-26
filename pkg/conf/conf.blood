@@ -19,23 +19,6 @@ pub enum CacheTtl {
 }
 
 @derive(std.Eq, std.Show)
-pub struct NixPin {
-    pub nixpkgs: str
-    pub rev: str
-    pub nar_hash: str
-}
-
-@derive(std.Eq, std.Show)
-pub struct FlakePkg {
-    pub name: str
-    pub url: str
-    pub attr: str
-    pub rev: str
-    pub nar_hash: str
-    pub follows_nixpkgs: bool
-}
-
-@derive(std.Eq, std.Show)
 pub struct CacheSpec {
     pub name: str
     pub target: str
@@ -136,10 +119,7 @@ pub struct SystemConf {
     pub network_allow: Vec<str>
     pub gui: bool
     pub base: str
-    pub nix: NixPin
     pub env: Vec<EnvEntry>
-    pub devtools: Vec<str>
-    pub flakes: Vec<FlakePkg>
     pub on_create: Vec<str>
     pub caches: Vec<CacheSpec>
     pub mounts: Vec<MountSpec>
@@ -152,20 +132,6 @@ pub struct Error {
     pub line: u64
     pub col: u64
     pub msg: str
-}
-
-@derive(std.Eq, std.Show)
-pub struct FlakePinUpdate {
-    pub index: u64
-    pub rev: str
-    pub nar_hash: str
-}
-
-@derive(std.Eq, std.Show)
-pub struct LockUpdate {
-    pub nixpkgs_rev: str
-    pub nixpkgs_nar_hash: str
-    pub flake_pins: Vec<FlakePinUpdate>
 }
 
 pub fn ttl_to_secs(ttl: CacheTtl) -> i64 {
@@ -325,6 +291,10 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
     let root = toml.parse(text) catch {
         toml.Error { line, col, msg, .. } => fail Error { line, col, msg }
     }
+    // Reject legacy Nix-era tables with an explicit migration error.
+    if root.get("nix").is_some() || root.get("flake").is_some() || root.get("packages").is_some() {
+        fail err("legacy [nix] / [packages] config was replaced by a plain app list — use top-level apps = [...] (Venesection manages system.lock automatically)")
+    }
     check_allowed_keys(
         root,
         "root",
@@ -338,13 +308,11 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
             "user",
             "mode",
             "network",
+            "allow_hosts",
             "gui",
             "base",
             "system",
-            "nix",
             "env",
-            "packages",
-            "flake",
             "setup",
             "cache",
             "mount",
@@ -437,20 +405,6 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
         fail err("unsupported system.base '$base' (expected 'linux-fhs')")
     }
 
-    // Optional [nix] (omitted in zero-nix app-list system.conf)
-    let nix = if root.get("nix") is .Some(nix_tbl) {
-        check_allowed_keys(nix_tbl, "nix", ["nixpkgs", "rev", "nar_hash"])?
-        let nixpkgs = req_str(nix_tbl, "nix", "nixpkgs")?
-        if nixpkgs.is_empty() {
-            fail err("nix.nixpkgs must not be empty")
-        }
-        let rev = opt_str(nix_tbl, "nix", "rev", "")?
-        let nar_hash = opt_str(nix_tbl, "nix", "nar_hash", "")?
-        NixPin { nixpkgs, rev, nar_hash }
-    } else {
-        NixPin { nixpkgs: "", rev: "", nar_hash: "" }
-    }
-
     // [env]
     let env: Vec<EnvEntry> = []
     if root.get("env") is .Some(env_tbl) {
@@ -467,71 +421,13 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
         }
     }
 
-    // Top-level apps = [...] and optional legacy [packages].devtools
+    // Top-level apps = [...]
     let apps: Vec<str> = []
-    let has_apps = root.get("apps").is_some()
-    let has_devtools = false
-    let devtools: Vec<str> = []
-    if root.get("packages") is .Some(pkg_tbl) {
-        check_allowed_keys(pkg_tbl, "packages", ["devtools"])?
-        if pkg_tbl.get("devtools").is_some() {
-            has_devtools = true
-            let raw_pkgs = opt_str_list(pkg_tbl, "packages", "devtools")?
-            for p in raw_pkgs {
-                validate_nix_attr(p, "packages.devtools")?
-                devtools.push(p.clone())
-            }
-        }
-    }
-    if has_apps && has_devtools {
-        fail err("specify either top-level 'apps' or [packages].devtools, not both")
-    }
-    if has_apps {
+    if root.get("apps").is_some() {
         let raw_apps = opt_str_list(root, "root", "apps")?
         for a in raw_apps {
             let _ = resolve_app_spec(a)?
             apps.push(a.clone())
-        }
-        devtools = resolve_all_apps(apps)?
-    }
-
-    // [[flake]]
-    let flakes: Vec<FlakePkg> = []
-    let flake_names: Set<str> = Set.new()
-    if root.get("flake") is .Some(fl_val) {
-        let .Array { items } = fl_val else {
-            fail err("expected array of tables for [[flake]]")
-        }
-        for item in items {
-            check_allowed_keys(
-                item,
-                "flake",
-                ["name", "url", "attr", "rev", "nar_hash", "follows_nixpkgs"],
-            )?
-            let fname = req_str(item, "flake", "name")?
-            if !validate_nix_ident(fname) {
-                fail err("invalid flake.name '$fname': must be a valid Nix identifier")
-            }
-            if !flake_names.insert(fname.clone()) {
-                fail err("duplicate flake.name '$fname'")
-            }
-            let url = req_str(item, "flake", "url")?
-            if url.is_empty() {
-                fail err("flake '$fname' url must not be empty")
-            }
-            let attr = req_str(item, "flake", "attr")?
-            validate_nix_attr(attr, "flake.attr")?
-            let frev = opt_str(item, "flake", "rev", "")?
-            let fhash = opt_str(item, "flake", "nar_hash", "")?
-            let follows = opt_bool(item, "flake", "follows_nixpkgs", true)?
-            flakes.push(FlakePkg {
-                name: fname,
-                url,
-                attr,
-                rev: frev,
-                nar_hash: fhash,
-                follows_nixpkgs: follows,
-            })
         }
     }
 
@@ -649,18 +545,29 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
         }
     }
 
-    // [network]
+    // [network] and/or top-level allow_hosts = [...]
     let network_allow: Vec<str> = []
+    if root.get("allow_hosts").is_some() {
+        let raw_top_allow = opt_str_list(root, "root", "allow_hosts")?
+        for entry in raw_top_allow {
+            validate_allow_entry(entry)?
+            if !network_allow.contains(entry) {
+                network_allow.push(entry.clone())
+            }
+        }
+    }
     if root_net_table is .Some(net_tbl) {
         check_allowed_keys(net_tbl, "network", ["allow"])?
         let raw_allow = opt_str_list(net_tbl, "network", "allow")?
         for entry in raw_allow {
             validate_allow_entry(entry)?
-            network_allow.push(entry.clone())
+            if !network_allow.contains(entry) {
+                network_allow.push(entry.clone())
+            }
         }
     }
     if network_mode == "allowlist" && network_allow.is_empty() {
-        fail err("[network].allow must be non-empty when system.network = \"allowlist\"")
+        fail err("allow_hosts or [network].allow must be non-empty when network = \"allowlist\"")
     }
 
     // [vm]
@@ -718,10 +625,7 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
         network_allow,
         gui,
         base,
-        nix,
         env,
-        devtools,
-        flakes,
         on_create,
         caches,
         mounts,
@@ -740,105 +644,31 @@ priv fn cmp_str(a: str, b: str) -> Ordering {
     }
 }
 
-priv fn cmp_flake(a: FlakePkg, b: FlakePkg) -> Ordering {
-    let c1 = cmp_str(a.name, b.name)
-    if c1 != .Equal { return c1 }
-    let c2 = cmp_str(a.url, b.url)
-    if c2 != .Equal { return c2 }
-    let c3 = cmp_str(a.attr, b.attr)
-    if c3 != .Equal { return c3 }
-    let c4 = cmp_str(a.rev, b.rev)
-    if c4 != .Equal { return c4 }
-    let c5 = cmp_str(a.nar_hash, b.nar_hash)
-    if c5 != .Equal { return c5 }
-    if a.follows_nixpkgs == b.follows_nixpkgs {
-        .Equal
-    } else if !a.follows_nixpkgs {
-        .Less
-    } else {
-        .Greater
-    }
-}
-
 priv fn push_len_str(mut b: std.bytes.Bytes, s: str) {
     b.push_u64_le(s.len())
     b.push_str(s)
     b.push_byte(0)
 }
 
-pub fn compute_env_id(config: SystemConf) -> str {
-    compute_env_id_for_system(config, "x86_64-linux")
-}
-
-pub fn compute_env_id_for_system(config: SystemConf, system: str) -> str {
-    let buf = std.bytes.Bytes.new()
-    buf.push_str("venesection-env-v1")
-    buf.push_byte(0)
-    if system != "x86_64-linux" {
-        buf.push_str("system:")
-        buf.push_str(system)
-        buf.push_str("\n")
-    }
-    push_len_str(mut buf, config.base)
-    push_len_str(mut buf, config.nix.rev)
-    push_len_str(mut buf, config.nix.nar_hash)
-
-    let pkgs: Vec<str> = []
-    for p in config.devtools {
-        if !pkgs.contains(p) {
-            pkgs.push(p.clone())
-        }
-    }
-    pkgs.sort()
-    buf.push_u64_le(pkgs.len())
-    for p in pkgs {
-        push_len_str(mut buf, p)
-    }
-
-    let fls: Vec<FlakePkg> = []
-    for f in config.flakes {
-        fls.push(FlakePkg {
-            name: f.name.clone(),
-            url: f.url.clone(),
-            attr: f.attr.clone(),
-            rev: f.rev.clone(),
-            nar_hash: f.nar_hash.clone(),
-            follows_nixpkgs: f.follows_nixpkgs,
-        })
-    }
-    fls.sort_by { a, b => cmp_flake(a, b) }
-    buf.push_u64_le(fls.len())
-    for f in fls {
-        push_len_str(mut buf, f.name)
-        push_len_str(mut buf, f.url)
-        push_len_str(mut buf, f.attr)
-        push_len_str(mut buf, f.rev)
-        push_len_str(mut buf, f.nar_hash)
-        buf.push_byte(if f.follows_nixpkgs { 1 } else { 0 })
-    }
-
-    let digest = std.hash.blake3(buf.view_of())
-    let hex_full = std.enc.hex_32(digest)
-    hex_full[0..16].clone()
-}
-
 pub fn scratch_config(
-    rev: str,
-    nar_hash: str,
-    extra_devtools: Vec<str>,
+    channel: str,
+    extra_apps: Vec<str>,
     network: bool,
     gui: bool,
-) -> SystemConf {
-    let devtools: Vec<str> = ["git", "curl", "jq"]
-    for p in extra_devtools {
-        if !devtools.contains(p) {
-            devtools.push(p.clone())
+) -> SystemConf fails { Error } {
+    let eff_channel = if channel.is_empty() { "26.05" } else { channel.clone() }
+    validate_channel(eff_channel)?
+    let apps: Vec<str> = ["git", "curl", "jq"]
+    for a in extra_apps {
+        if !apps.contains(a) {
+            apps.push(a.clone())
         }
     }
+    let _ = resolve_all_apps(apps)?
     SystemConf {
         name: "scratch",
-        channel: "26.05",
-        apps: devtools.clone(),
+        channel: eff_channel,
+        apps,
         hostname: "scratch",
         shell: "/bin/bash",
         workdir: "/work",
@@ -849,61 +679,11 @@ pub fn scratch_config(
         network_allow: [],
         gui,
         base: "linux-fhs",
-        nix: NixPin {
-            nixpkgs: "github:NixOS/nixpkgs/nixos-unstable",
-            rev: rev.clone(),
-            nar_hash: nar_hash.clone(),
-        },
         env: [],
-        devtools,
-        flakes: [],
         on_create: [],
         caches: [],
         mounts: [],
         limits: empty_limits(),
         vm: default_vm_config(),
     }
-}
-
-pub fn render_default_toml(name: str, rev: str, nar_hash: str, devtools: Vec<str>) -> str {
-    let out = ""
-    out.push("# Venesection reproducible workspace configuration\n")
-    out.push("[system]\n")
-    out.push("name = ")
-    out.push(toml.format_toml_string(name))
-    out.push("\n")
-    out.push("hostname = ")
-    out.push(toml.format_toml_string(name))
-    out.push("\n")
-    out.push("shell = \"/bin/bash\"\n")
-    out.push("workdir = \"/work\"\n")
-    out.push("network = true\n")
-    out.push("gui = false\n")
-    out.push("base = \"linux-fhs\"\n\n")
-
-    out.push("[nix]\n")
-    out.push("nixpkgs = \"github:NixOS/nixpkgs/nixos-unstable\"\n")
-    out.push("rev = ")
-    out.push(toml.format_toml_string(rev))
-    out.push("\n")
-    out.push("nar_hash = ")
-    out.push(toml.format_toml_string(nar_hash))
-    out.push("\n\n")
-
-    out.push("[env]\n")
-    out.push("LANG = \"C.UTF-8\"\n\n")
-
-    out.push("[packages]\n")
-    out.push("devtools = [")
-    for i in 0..devtools.len() {
-        if i > 0 {
-            out.push(", ")
-        }
-        out.push(toml.format_toml_string(devtools[i]))
-    }
-    out.push("]\n\n")
-
-    out.push("[setup]\n")
-    out.push("on_create = []\n")
-    out
 }

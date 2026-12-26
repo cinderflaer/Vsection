@@ -29,6 +29,7 @@ priv fn sample_session(id: str, name: str, pid: u64, ticks: u64) -> SessionRecor
         helper_pids: []
         helper_start_ticks: []
         vm_qmp_sock: ""
+        worktree_repo: ""
     }
 }
 

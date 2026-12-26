@@ -8,6 +8,7 @@ pub struct NspawnSpec {
     pub upper_dir: str
     pub workdir_host: str
     pub workdir_guest: str
+    pub store_host_dir: str
     pub caches: Vec<BindMount>
     pub mounts: Vec<BindMount>
     pub network: bool
@@ -88,6 +89,9 @@ pub fn validate_nspawn_paths(spec: NspawnSpec) fails { Error } {
     if has_colon(spec.workdir_guest) {
         fail Error { code: -1, msg: "systemd-nspawn workdir guest path must not contain ':'" }
     }
+    if has_colon(spec.store_host_dir) {
+        fail Error { code: -1, msg: "systemd-nspawn store host dir path must not contain ':'" }
+    }
     for c in spec.caches {
         if has_colon(c.host_path) || has_colon(c.guest_path) {
             fail Error { code: -1, msg: "systemd-nspawn cache bind path must not contain ':'" }
@@ -125,6 +129,7 @@ pub fn validate_qemu_cmdline_params(hostname: str, workdir_guest: str) fails { E
 pub fn build_nspawn_argv(spec: NspawnSpec) -> Vec<str> {
     let bin = if spec.bin.is_empty() { "systemd-nspawn" } else { spec.bin.clone() }
     let machine = sanitize_machine_name(spec.machine_id)
+    let store_src = if spec.store_host_dir.is_empty() { "/nix/store" } else { spec.store_host_dir.clone() }
     let argv: Vec<str> = [
         bin,
         "--quiet",
@@ -134,7 +139,7 @@ pub fn build_nspawn_argv(spec: NspawnSpec) -> Vec<str> {
         "--hostname=${spec.hostname}",
         "--directory=${spec.rootfs_path}",
         "--overlay=${spec.rootfs_path}:${spec.upper_dir}:/",
-        "--bind-ro=/nix/store:/nix/store",
+        "--bind-ro=$store_src:/nix/store",
         "--bind=${spec.workdir_host}:${spec.workdir_guest}",
     ]
     for c in spec.caches {

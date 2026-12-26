@@ -143,6 +143,7 @@ test "guest env sanitization removes host BASH_ENV and applies custom env" {
             helper_pids: []
             helper_start_ticks: []
             vm_qmp_sock: ""
+            worktree_repo: ""
         }
         let env = build_guest_env(rec, conf.default_root_user())
         assert env.contains("HOME=/root")
@@ -207,38 +208,61 @@ test "live e2e full suite against release binary" {
         let env = build_test_env(state_dir, cache_dir, home_dir)
 
         // =========================================================================
-        // 1. Unpinned system.conf rejected -> lock preserves comments -> build x2 identical
+        // 1. Zero-Nix config migration check -> init (+ system.lock) -> search/add/remove -> build --frozen
         // =========================================================================
-        let unpinned_conf = std.path.join(work_proj, "unpinned.conf")
-        let unpinned_toml = "# Custom header comment that lock MUST preserve\n[system]\nname = \"locktest\"\n\n[nix]\nnixpkgs = \"github:NixOS/nixpkgs/nixos-unstable\"\n\n[packages]\ndevtools = [\"git\", \"jq\"]\n"
-        write_file_str(unpinned_conf, unpinned_toml)
+        let legacy_conf = std.path.join(work_proj, "legacy.conf")
+        let legacy_toml = "[system]\nname = \"old\"\n\n[nix]\nnixpkgs = \"github:NixOS/nixpkgs/nixos-unstable\"\n\n[packages]\ndevtools = [\"git\", \"jq\"]\n"
+        write_file_str(legacy_conf, legacy_toml)
 
-        let bad_build = run_bin(bin, ["build", "-c", unpinned_conf.clone()], work_proj, env)
-        assert exit_code_of(bad_build) != 0
-        assert bad_build.stderr.contains("venesection lock")
+        let bad_legacy = run_bin(bin, ["build", "-c", legacy_conf.clone()], work_proj, env)
+        assert exit_code_of(bad_legacy) != 0
+        assert bad_legacy.stderr.contains("apps = [...]")
 
-        let lock_out = run_bin(bin, ["lock", "-c", unpinned_conf.clone()], work_proj, env)
-        assert exit_code_of(lock_out) == 0
-        let locked_text = read_file_str(unpinned_conf)
-        assert locked_text.contains("# Custom header comment that lock MUST preserve")
-        assert locked_text.contains("rev = \"")
-        assert locked_text.contains("nar_hash = \"sha256-")
-
-        // Use fast init (reads /etc/nixos/flake.lock directly) for the main build/session tests
-        // so Nix reuses host /nix/store packages cleanly!
         let main_conf = std.path.join(work_proj, "system.conf")
-        let init_out = run_bin(bin, ["init", "--name", "e2etest", "--packages", "git,jq", main_conf.clone()], work_proj, env)
-        assert exit_code_of(init_out) == 0
+        let init_out = run_bin(bin, ["init", "--name", "e2etest", "--apps", "git,jq", main_conf.clone()], work_proj, env)
+        assert_cmd_ok("init zero-nix", init_out)
+
+        let init_text = read_file_str(main_conf)
+        assert !init_text.contains("[nix]")
+        assert !init_text.contains("nar_hash")
+        assert init_text.contains("apps =")
+        let main_lock = conf.lock_path_for_conf(main_conf)
+        assert (std.sys.Fs.exists(main_lock) catch { std.sys.IoError { .. } => false })
+
+        let search_out = run_bin(bin, ["search", "clang"], work_proj, env)
+        assert_cmd_ok("search clang", search_out)
+        assert search_out.stdout.contains("clang")
+
+        let add_out = run_bin(bin, ["add", "-c", main_conf.clone(), "ripgrep"], work_proj, env)
+        assert_cmd_ok("add ripgrep", add_out)
+        assert read_file_str(main_conf).contains("ripgrep")
+
+        let rm_out = run_bin(bin, ["remove", "-c", main_conf.clone(), "ripgrep"], work_proj, env)
+        assert_cmd_ok("remove ripgrep", rm_out)
+        assert !read_file_str(main_conf).contains("ripgrep")
+
+        // Verify --frozen succeeds when lock matches, fails when out-of-sync, and auto-syncs without --frozen.
+        let bf_ok = run_bin(bin, ["build", "-c", main_conf.clone(), "--frozen"], work_proj, env)
+        assert_cmd_ok("build --frozen matching", bf_ok)
 
         let conf_text = read_file_str(main_conf)
         let with_cache = conf_text.clone()
         with_cache.push("\n[[cache]]\nname = \"mycache\"\ntarget = \"/root/.mycache\"\nttl = \"1h\"\nscope = \"project\"\n")
         write_file_str(main_conf, with_cache)
 
-        let b1 = run_bin(bin, ["build", "-c", main_conf.clone()], work_proj, env)
-        assert exit_code_of(b1) == 0
+        let b1 = run_bin(bin, ["build", "-c", main_conf.clone(), "--frozen"], work_proj, env)
+        assert_cmd_ok("build -c main_conf --frozen", b1)
         assert b1.stdout.contains("env_id=")
-        assert b1.stdout.contains("rootfs=/nix/store/")
+
+        let edited_conf = conf.edit_apps_in_toml(with_cache, ["fd"], [])?
+        write_file_str(main_conf, edited_conf.text)
+        let bf_fail = run_bin(bin, ["build", "-c", main_conf.clone(), "--frozen"], work_proj, env)
+        assert exit_code_of(bf_fail) != 0
+        assert bf_fail.stderr.contains("--frozen")
+        write_file_str(main_conf, with_cache)
+        let b1_resync = run_bin(bin, ["lock", "-c", main_conf.clone()], work_proj, env)
+        assert_cmd_ok("lock resync", b1_resync)
+        assert b1.stdout.contains("/rootfs/")
 
         let t_warm_build = std.time.Timer.start()
         let b2 = run_bin(bin, ["build", "-c", main_conf.clone()], work_proj, env)
@@ -615,7 +639,7 @@ test "live e2e full suite against release binary" {
 
         // 5e. Failed `on_create`: atomic rollback vs `--keep-on-fail`
         let fail_conf = std.path.join(work_proj, "fail.conf")
-        let fail_toml = conf_text.replace("on_create = []", "on_create = [\"exit 42\"]")
+        let fail_toml = "$conf_text\n[setup]\non_create = [\"exit 42\"]\n"
         write_file_str(fail_conf, fail_toml)
 
         let up_fail1 = run_bin(bin, ["up", "-c", fail_conf.clone(), "--name", "fail1"], work_proj, env)
@@ -688,16 +712,8 @@ test "live e2e full suite against release binary" {
         // 6b. M1: Two projects with different hostname/shell/workdir share env_id yet get distinct /etc/{hosts,passwd,profile}
         let conf_a = std.path.join(work_proj, "proj-a.conf")
         let conf_b = std.path.join(work_proj, "proj-b.conf")
-        let toml_a = conf_text
-            .replace("hostname = \"e2etest\"", "hostname = \"alpha-box\"")
-            .replace("name = \"e2etest\"", "name = \"proja\"")
-            .replace("shell = \"/bin/bash\"", "shell = \"/bin/bash\"")
-            .replace("workdir = \"/work\"", "workdir = \"/work\"")
-        let toml_b = conf_text
-            .replace("hostname = \"e2etest\"", "hostname = \"beta-box\"")
-            .replace("name = \"e2etest\"", "name = \"projb\"")
-            .replace("shell = \"/bin/bash\"", "shell = \"/bin/sh\"")
-            .replace("workdir = \"/work\"", "workdir = \"/workspace\"")
+        let toml_a = "hostname = \"alpha-box\"\nshell = \"/bin/bash\"\nworkdir = \"/work\"\n${conf_text.replace("name = \"e2etest\"", "name = \"proja\"")}"
+        let toml_b = "hostname = \"beta-box\"\nshell = \"/bin/sh\"\nworkdir = \"/workspace\"\n${conf_text.replace("name = \"e2etest\"", "name = \"projb\"")}"
         write_file_str(conf_a, toml_a)
         write_file_str(conf_b, toml_b)
 
@@ -880,7 +896,7 @@ test "live e2e full suite against release binary" {
 
         // 7c. `[system].user = "builder:1500:1500"`: default exec is 1500:1500 (builder), --user root overrides to 0
         let builder_conf = std.path.join(work_proj, "builder.conf")
-        let builder_toml = conf_text.replace("shell = \"/bin/bash\"", "shell = \"/bin/bash\"\nuser = \"builder:1500:1500\"")
+        let builder_toml = "user = \"builder:1500:1500\"\n$conf_text"
         write_file_str(builder_conf, builder_toml)
 
         let up_b = run_bin(bin, ["up", "-c", builder_conf.clone(), "--name", "sess_builder"], work_proj, env)
@@ -1002,15 +1018,13 @@ test "live e2e full suite against release binary" {
             env,
         )
         assert_cmd_ok("init --template rust", init_rust)
-        assert init_rust.stdout.contains("template=rust")
+        assert init_rust.stdout.contains("rust.lock")
         let rust_cfg = conf.parse(read_file_str(rust_path))?
         assert rust_cfg.name == "rtest"
-        assert rust_cfg.devtools.contains("rustc")
-        assert rust_cfg.devtools.contains("cargo")
-        assert rust_cfg.devtools.contains("bat")
+        assert rust_cfg.apps.contains("rust")
+        assert rust_cfg.apps.contains("bat")
         assert rust_cfg.caches.len() == 2
         assert rust_cfg.caches[1].target == "/root/.cache/cargo-target"
-        conf.require_locked(rust_cfg)?
 
         let go_path = std.path.join(work_proj, "go.conf")
         let init_go = run_bin(
@@ -1020,13 +1034,12 @@ test "live e2e full suite against release binary" {
             env,
         )
         assert_cmd_ok("init -t go", init_go)
-        assert init_go.stdout.contains("template=go")
+        assert init_go.stdout.contains("go.lock")
         let go_cfg = conf.parse(read_file_str(go_path))?
         assert go_cfg.name == "gtest"
-        assert go_cfg.devtools.contains("go")
-        assert go_cfg.devtools.contains("golangci-lint")
+        assert go_cfg.apps.contains("go")
+        assert go_cfg.apps.contains("golangci-lint")
         assert go_cfg.caches.len() == 2
-        conf.require_locked(go_cfg)?
 
         // =========================================================================
         // 10. Instant CoW session snapshots and rollback (`snapshot` / `reset`)
@@ -1252,8 +1265,7 @@ test "live E2E network allowlist proxy enforces isolation, HTTP/CONNECT allow/de
         assert_cmd_ok("init netallow", init_res)
         let conf_path = std.path.join(work_proj, "system.conf")
         let base_conf = read_file_str(conf_path)
-        let allow_conf = base_conf.replace("network = true", "network = \"allowlist\"")
-        allow_conf.push("\n[network]\nallow = [\"127.0.0.1:$port_a\"]\n")
+        let allow_conf = "network = \"allowlist\"\nallow_hosts = [\"127.0.0.1:$port_a\"]\n\n$base_conf"
         write_file_str(conf_path, allow_conf)
 
         let up_res = run_bin(bin, ["up", "--name", "sess_allow"], work_proj, env)
@@ -1405,7 +1417,7 @@ test "E2E mock-shim nspawn backend: run, up, ls --json, down, and session wipe" 
 
         let logged = read_file_str(argv_log)
         assert logged.contains("--overlay=")
-        assert logged.contains("--bind-ro=/nix/store:/nix/store")
+        assert logged.contains("/store:/nix/store")
         assert logged.contains(":/work")
         assert logged.contains("--hostname=nspt")
         assert logged.contains("--machine=venesection-nrun1")
@@ -1649,7 +1661,7 @@ test "e2e live mcp server stdio lifecycle" {
             let .Some(_) = next else { break }
             count += 1
         }
-        assert count == 12
+        assert count == 16
 
         // 4. venesection_up
         let b4 = std.bytes.of_str(resp_lines[3])
@@ -1689,5 +1701,114 @@ test "e2e live mcp server stdio lifecycle" {
         // Session directory must be completely wiped.
         let sdir = std.path.join(state_dir, "sessions/mcp-sess")
         assert !(std.sys.Fs.exists(sdir) catch { std.sys.IoError { .. } => true })
+    }
+}
+
+test "e2e worktree round-trip commits back to host repo without cloning or pushing" {
+    assert version_text().starts_with("venesection ")
+    provide { std.sys.Host } {
+        let .Some(bin) = find_release_binary() else {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("venesection-e2e-wt-")?
+        defer { let _ = try tmp.close() }
+        let base = tmp.path()
+        let state_dir = std.path.join(base, "state")
+        let cache_dir = std.path.join(base, "cache")
+        let home_dir = std.path.join(base, "home")
+        let repo_dir = std.path.join(base, "repo")
+        std.sys.Fs.make_dir_all(state_dir)?
+        std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.Fs.make_dir_all(home_dir)?
+        std.sys.Fs.make_dir_all(repo_dir)?
+
+        let env = build_test_env(state_dir, cache_dir, home_dir)
+
+        let init_repo = run_bin(
+            "sh",
+            [
+                "-c",
+                "git init -b main && echo hello > README.md && git add README.md && git -c user.name=t -c user.email=t@e commit -m init",
+            ],
+            repo_dir,
+            env,
+        )
+        assert_cmd_ok("init host repo", init_repo)
+
+        let up_wt = run_bin(
+            bin,
+            ["up", "--worktree", repo_dir.clone(), "--branch", "feat/from-sandbox", "--name", "wt_sess"],
+            repo_dir,
+            env,
+        )
+        assert_cmd_ok("up --worktree", up_wt)
+
+        let commit_guest = run_bin(
+            bin,
+            [
+                "exec",
+                "wt_sess",
+                "--",
+                "sh",
+                "-c",
+                "printf wt-ok > /work/from-wt.txt && git add from-wt.txt && git -c user.name=t -c user.email=t@e commit -m wt-commit",
+            ],
+            repo_dir,
+            env,
+        )
+        assert_cmd_ok("exec git commit in worktree", commit_guest)
+
+        let down_wt = run_bin(bin, ["down", "wt_sess"], repo_dir, env)
+        assert_cmd_ok("down wt_sess", down_wt)
+
+        let sdir = std.path.join(state_dir, "sessions/wt_sess")
+        assert !(std.sys.Fs.exists(sdir) catch { std.sys.IoError { .. } => true })
+
+        let wt_list = run_bin("git", ["-C", repo_dir.clone(), "worktree", "list"], repo_dir, env)
+        assert_cmd_ok("git worktree list", wt_list)
+        assert !wt_list.stdout.contains("wt_sess")
+
+        let show_out = run_bin("git", ["-C", repo_dir.clone(), "show", "feat/from-sandbox:from-wt.txt"], repo_dir, env)
+        assert_cmd_ok("git show feat/from-sandbox:from-wt.txt", show_out)
+        assert show_out.stdout == "wt-ok"
+    }
+}
+
+test "e2e zero-nix remote cache.nixos.org fetch with VENESECTION_NO_HOST_STORE=1" {
+    assert version_text().starts_with("venesection ")
+    provide { std.sys.Host } {
+        let .Some(bin) = find_release_binary() else {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("venesection-e2e-remote-")?
+        defer { let _ = try tmp.close() }
+        let base = tmp.path()
+        let state_dir = std.path.join(base, "state")
+        let cache_dir = std.path.join(base, "cache")
+        let home_dir = std.path.join(base, "home")
+        let nonix_bin = std.path.join(base, "nonix-bin")
+        std.sys.Fs.make_dir_all(state_dir)?
+        std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.Fs.make_dir_all(home_dir)?
+        std.sys.Fs.make_dir_all(nonix_bin)?
+
+        // Construct a Nix-free PATH containing ONLY curl, xz, bzip2, git, script, sh, bash, env.
+        let env = build_test_env(state_dir, cache_dir, home_dir)
+        let link_script = "for t in curl xz bzip2 git script sh bash env; do p=$$(command -v \"$$t\" 2>/dev/null || true); if [ -n \"$$p\" ]; then ln -sf \"$$p\" \"$$1/$$t\"; fi; done"
+        let mk_bin = run_bin("sh", ["-c", link_script, "sh", nonix_bin.clone()], base, env)
+        assert_cmd_ok("create nix-free PATH dir", mk_bin)
+
+        let filtered: Vec<str> = []
+        for entry in env {
+            if !entry.starts_with("PATH=") {
+                filtered.push(entry.clone())
+            }
+        }
+        filtered.push("PATH=$nonix_bin")
+        filtered.push("VENESECTION_NO_HOST_STORE=1")
+
+        let out = run_bin(bin, ["run", "--with", "jq", "--", "sh", "-c", "jq -n 21*2"], base, filtered)
+        assert_cmd_ok("run --with jq (no host store, no nix binary)", out)
+        assert out.stdout.trim() == "42"
     }
 }

@@ -48,6 +48,8 @@ pub struct SessionRecord {
     pub helper_start_ticks: Vec<u64>
     @std.Json(omit_empty)
     pub vm_qmp_sock: str
+    @std.Json(omit_empty)
+    pub worktree_repo: str
 }
 
 pub fn effective_mode(rec: SessionRecord) -> str {
@@ -205,6 +207,43 @@ pub fn build_dir(layout: Layout, env_id: str) -> str {
 
 pub fn gc_root_path(layout: Layout, env_id: str) -> str {
     std.path.join(std.path.join(layout.cache_dir, "gc-roots"), env_id)
+}
+
+pub fn store_dir(layout: Layout) -> str {
+    std.path.join(layout.cache_dir, "store")
+}
+
+pub fn store_item_path(layout: Layout, basename: str) -> str {
+    std.path.join(store_dir(layout), basename)
+}
+
+pub fn rootfs_root_dir(layout: Layout) -> str {
+    std.path.join(layout.cache_dir, "rootfs")
+}
+
+pub fn rootfs_dir(layout: Layout, env_id: str) -> str {
+    std.path.join(rootfs_root_dir(layout), env_id)
+}
+
+pub fn rootfs_meta_path(layout: Layout, env_id: str) -> str {
+    let base = rootfs_dir(layout, env_id)
+    "$base.meta.json"
+}
+
+pub fn hydra_cache_dir(layout: Layout, channel: str, system: str) -> str {
+    std.path.join(std.path.join(std.path.join(layout.cache_dir, "hydra"), channel), system)
+}
+
+pub fn hydra_cache_path(layout: Layout, channel: str, system: str, attr: str) -> str {
+    std.path.join(hydra_cache_dir(layout, channel, system), "$attr.json")
+}
+
+pub fn narinfo_cache_dir(layout: Layout) -> str {
+    std.path.join(layout.cache_dir, "narinfo")
+}
+
+pub fn narinfo_cache_path(layout: Layout, hash: str) -> str {
+    std.path.join(narinfo_cache_dir(layout), "$hash.narinfo")
 }
 
 pub fn cache_key(project: str, scope: str, name: str) -> str {

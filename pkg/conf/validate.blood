@@ -223,46 +223,6 @@ priv fn check_target_overlaps(targets: Vec<str>) fails { Error } {
     }
 }
 
-priv fn is_valid_rev(rev: str) -> bool {
-    rev.len() == 40 && std.enc.is_lower_hex(rev)
-}
-
-priv fn is_valid_nar_hash(h: str) -> bool {
-    if !h.starts_with("sha256-") || h.len() <= 7 {
-        return false
-    }
-    for i in 7..h.len() {
-        let b = h.byte(i)
-        let ok = (b >= 'a' && b <= 'z')
-            || (b >= 'A' && b <= 'Z')
-            || (b >= '0' && b <= '9')
-            || b == '+'
-            || b == '/'
-            || b == '='
-        if !ok {
-            return false
-        }
-    }
-    true
-}
-
-pub fn require_locked(config: SystemConf) fails { Error } {
-    if !is_valid_rev(config.nix.rev) {
-        fail v_err("[nix].rev must be a 40-character lowercase hex SHA; run `venesection lock`")
-    }
-    if !is_valid_nar_hash(config.nix.nar_hash) {
-        fail v_err("[nix].nar_hash must be a valid 'sha256-...' SRI hash; run `venesection lock`")
-    }
-    for f in config.flakes {
-        if !is_valid_rev(f.rev) {
-            fail v_err("[[flake]] '${f.name}' rev must be a 40-character lowercase hex SHA; run `venesection lock`")
-        }
-        if !is_valid_nar_hash(f.nar_hash) {
-            fail v_err("[[flake]] '${f.name}' nar_hash must be a valid 'sha256-...' SRI hash; run `venesection lock`")
-        }
-    }
-}
-
 pub fn parse_duration_ttl(s: str) -> CacheTtl fails { Error } {
     if s == "forever" {
         return .Forever

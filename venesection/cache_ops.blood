@@ -136,19 +136,19 @@ pub fn list_all_caches(layout: state.Layout) -> Vec<state.CacheMeta> needs { std
 
 pub fn list_all_gc_roots(layout: state.Layout) -> Vec<state.GcRootMeta> needs { std.sys.Fs } {
     let out: Vec<state.GcRootMeta> = []
-    let gc_dir = std.path.join(layout.cache_dir, "gc-roots")
-    let exists = std.sys.Fs.exists(gc_dir) catch {
+    let rootfs_dir = state.rootfs_root_dir(layout)
+    let exists = std.sys.Fs.exists(rootfs_dir) catch {
         std.sys.IoError { .. } => false
     }
     if !exists {
         return out
     }
-    let entries = std.sys.Fs.list(gc_dir) catch {
+    let entries = std.sys.Fs.list(rootfs_dir) catch {
         std.sys.IoError { .. } => return out
     }
     for entry in entries {
         if entry.name.ends_with(".meta.json") {
-            let p = std.path.join(gc_dir, entry.name)
+            let p = std.path.join(rootfs_dir, entry.name)
             let raw_opt: Option<str> = try std.sys.Fs.read_text(p)
             if raw_opt is .Some(raw) {
                 let dec_res = try state.decode_gc_meta(raw)
@@ -232,14 +232,17 @@ pub fn prune_caches(
             }
             report.pruned_gc_roots.push(g.env_id.clone())
             if !dry_run {
-                let gc_path = state.gc_root_path(layout, g.env_id)
-                let meta_path = gc_meta_path(layout, g.env_id)
-                let bdir = state.build_dir(layout, g.env_id)
-                remove_if_present(gc_path)
-                remove_if_present(meta_path)
-                linux_ns.wipe_dir_safe(bdir) catch {
-                    e => fail cli_err("failed to wipe build dir '${g.env_id}': ${e.msg}")
+                let rdir = state.rootfs_dir(layout, g.env_id)
+                let meta_path = rootfs_meta_path(layout, g.env_id)
+                let r_kind = linux_ns.stat_path_kind(rdir) catch { linux_ns.Error { .. } => 0u8 }
+                if r_kind == 1 {
+                    linux_ns.wipe_dir_safe(rdir) catch {
+                        e => fail cli_err("failed to wipe rootfs dir '${g.env_id}': ${e.msg}")
+                    }
+                } else if r_kind != 0 {
+                    remove_if_present(rdir)
                 }
+                remove_if_present(meta_path)
             }
         }
     }

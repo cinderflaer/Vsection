@@ -655,3 +655,63 @@ pub fn copy_tree_snapshot(src: str, dst: str) needs { Linux } fails { Error } {
         }
     }
 }
+
+/// Creates a directory (and any missing parents) with the given permission mode.
+pub fn mkdir_mode(path: str, mode: u32) needs { Linux } fails { Error } {
+    mkdir_p(path, mode)?
+}
+
+/// Creates a symlink `linkpath -> target` without following symlinks at `linkpath`.
+pub fn symlink_path(target: str, linkpath: str) needs { Linux } fails { Error } {
+    provide { std.mem.Arena } {
+        let ctgt = cstr_or_err(target)?
+        let clink = cstr_or_err(linkpath)?
+        let _ = Linux.symlink(ctgt, clink) catch {
+            e => fail errno_error("symlink($linkpath -> $target)", e)
+        }
+    }
+}
+
+/// Creates a new regular file strictly with `O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`,
+/// writes `data`, and sets exact `mode` bits regardless of umask.
+pub fn write_file_mode(path: str, data: [u8], mode: u32) needs { Linux } fails { Error } {
+    let abi = host_abi()?
+    provide { std.mem.Arena } {
+        let cpath = cstr_or_err(path)?
+        let fd = Linux.open(cpath, O_WRONLY | O_CREAT | O_EXCL | abi.o_nofollow | O_CLOEXEC, mode) catch {
+            e => fail errno_error("open(create, $path)", e)
+        }
+        let wres = try write_all_fd(fd, data)
+        let _ = Linux.fchmod(fd, mode) catch { std.os.Errno { .. } => 0i32 }
+        close_quiet(fd)
+        if wres is .Err(err) {
+            fail err
+        }
+    }
+}
+
+/// Reads the raw symlink target of `path` using `readlinkat` without following it.
+pub fn readlink_path(path: str) -> str needs { Linux } fails { Error } {
+    let abi = host_abi()?
+    let (dir, name) = split_dir_and_name(path)?
+    provide { std.mem.Arena } {
+        let cdir = cstr_or_err(dir)?
+        let cname = cstr_or_err(name)?
+        let dfd = Linux.open(cdir, O_RDONLY | abi.o_directory | abi.o_nofollow | O_CLOEXEC, 0) catch {
+            e => fail errno_error("open($dir)", e)
+        }
+        defer close_quiet(dfd)
+        let buf = Vec.filled<u8>(4096, 0u8)
+        let buf_len = buf.len()
+        let n_sz = Linux.readlinkat(dfd, cname, mut buf, std.ffi.CSize.from_u64(buf_len)) catch {
+            e => fail errno_error("readlinkat($path)", e)
+        }
+        let got = std.ffi.CSsize.to_i64(n_sz)
+        if got < 0 || got.to_u64() >= buf_len {
+            fail Error { code: -1, msg: "symlink target too long: $path" }
+        }
+        std.text.from_utf8_slice(buf[0..got.to_u64()]) catch {
+            std.Malformed { .. } => fail Error { code: -1, msg: "non-UTF-8 symlink target: $path" }
+        }
+    }
+}

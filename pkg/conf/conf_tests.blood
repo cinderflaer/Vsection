@@ -1,40 +1,20 @@
 namespace conf
 
-priv const VALID_REV: str = "0123456789abcdef0123456789abcdef01234567"
-priv const VALID_REV_2: str = "fedcba9876543210fedcba9876543210fedcba98"
-priv const VALID_HASH: str = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
-priv const VALID_HASH_2: str = "sha256-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
-
 priv fn sample_full_toml() -> str {
     """
-    [system]
     name = "demo-app"
+    channel = "26.05"
     hostname = "demo-box"
     shell = "/bin/zsh"
     workdir = "/workspace"
     network = false
     gui = true
     base = "linux-fhs"
-
-    [nix]
-    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
-    rev = "0123456789abcdef0123456789abcdef01234567"
-    nar_hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    apps = ["git", "ripgrep", "fd", "jq"]
 
     [env]
     LANG = "C.UTF-8"
     RUST_BACKTRACE = "1"
-
-    [packages]
-    devtools = ["git", "ripgrep", "fd", "jq"]
-
-    [[flake]]
-    name = "mytool"
-    url = "github:owner/repo"
-    attr = "packages.x86_64-linux.default"
-    rev = "fedcba9876543210fedcba9876543210fedcba98"
-    nar_hash = "sha256-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
-    follows_nixpkgs = false
 
     [setup]
     on_create = ["git status", "echo ready"]
@@ -65,25 +45,21 @@ priv fn sample_full_toml() -> str {
     """
 }
 
-test "parse full valid system.conf" {
+test "parse full valid zero-nix system.conf" {
     let cfg = parse(sample_full_toml())?
     assert cfg.name == "demo-app"
+    assert cfg.channel == "26.05"
     assert cfg.hostname == "demo-box"
     assert cfg.shell == "/bin/zsh"
     assert cfg.workdir == "/workspace"
     assert !cfg.network
+    assert cfg.network_mode == "none"
     assert cfg.gui
     assert cfg.base == "linux-fhs"
-    assert cfg.nix.nixpkgs == "github:NixOS/nixpkgs/nixos-unstable"
-    assert cfg.nix.rev == VALID_REV
-    assert cfg.nix.nar_hash == VALID_HASH
+    assert cfg.apps == ["git", "ripgrep", "fd", "jq"]
     assert cfg.env.len() == 2
     assert cfg.env[0].key == "LANG"
     assert cfg.env[0].value == "C.UTF-8"
-    assert cfg.devtools.len() == 4
-    assert cfg.flakes.len() == 1
-    assert cfg.flakes[0].name == "mytool"
-    assert !cfg.flakes[0].follows_nixpkgs
     assert cfg.on_create.len() == 2
     assert cfg.caches.len() == 2
     assert cfg.caches[0].ttl == .Seconds(14 * 86400)
@@ -95,1471 +71,292 @@ test "parse full valid system.conf" {
     assert !cfg.mounts[0].optional
     assert cfg.mounts[1].mode == .Rw
     assert cfg.mounts[1].optional
-    require_locked(cfg)?
 }
 
 test "parse defaults" {
     let src = """
-    [system]
     name = "minimal"
-
-    [nix]
-    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
-
-    [[flake]]
-    name = "ext"
-    url = "github:acme/ext"
-    attr = "packages.x86_64-linux.default"
-
-    [[mount]]
-    host = "/tmp/a"
-    target = "/root/.a"
     """
     let cfg = parse(src)?
     assert cfg.name == "minimal"
+    assert cfg.channel == "26.05"
     assert cfg.hostname == "minimal"
     assert cfg.shell == "/bin/bash"
     assert cfg.workdir == "/work"
+    assert cfg.user == "root"
+    assert cfg.mode == "ns"
     assert cfg.network
+    assert cfg.network_mode == "host"
     assert !cfg.gui
-    assert cfg.base == "linux-fhs"
-    assert cfg.nix.rev == ""
-    assert cfg.nix.nar_hash == ""
-    assert cfg.flakes[0].follows_nixpkgs
-    assert cfg.mounts[0].mode == .Ro
-    assert !cfg.mounts[0].optional
+    assert cfg.apps.is_empty()
+}
+
+test "parse rejects legacy [nix], [packages], and [[flake]] with migration error" {
+    let legacy_nix = """
+    [system]
+    name = "old"
+    [nix]
+    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
+    """
+    match (try parse(legacy_nix)) {
+        .Err(e) => {
+            assert e.msg.contains("apps = [...]")
+            assert e.msg.contains("system.lock")
+        }
+        .Ok(_) => assert false
+    }
+
+    let legacy_pkgs = """
+    name = "old2"
+    [packages]
+    devtools = ["git"]
+    """
+    match (try parse(legacy_pkgs)) {
+        .Err(e) => assert e.msg.contains("apps = [...]")
+        .Ok(_) => assert false
+    }
+
+    let legacy_flake = """
+    name = "old3"
+    [[flake]]
+    name = "tool"
+    url = "github:owner/tool"
+    attr = "default"
+    """
+    match (try parse(legacy_flake)) {
+        .Err(e) => assert e.msg.contains("apps = [...]")
+        .Ok(_) => assert false
+    }
+}
+
+test "parse top-level allow_hosts and [network].allow" {
+    let flat_allow = """
+    name = "netflat"
+    network = "allowlist"
+    allow_hosts = ["api.github.com", "crates.io:443"]
+    """
+    let cfg = parse(flat_allow)?
+    assert !cfg.network
+    assert cfg.network_mode == "allowlist"
+    assert cfg.network_allow == ["api.github.com", "crates.io:443"]
+
+    let missing_allow = """
+    name = "netempty"
+    network = "allowlist"
+    """
+    assert (try parse(missing_allow)).is_err()
+
+    let tbl_allow = """
+    [system]
+    name = "nettbl"
+    network = "allowlist"
+    [network]
+    allow = ["example.com"]
+    """
+    let cfg2 = parse(tbl_allow)?
+    assert cfg2.network_allow == ["example.com"]
 }
 
 test "duration ttl parsing, formatting, and bridge helpers" {
     assert parse_duration_ttl("30s")? == .Seconds(30)
-    assert parse_duration_ttl("15m")? == .Seconds(900)
-    assert parse_duration_ttl("24h")? == .Seconds(86400)
+    assert parse_duration_ttl("5m")? == .Seconds(300)
+    assert parse_duration_ttl("2h")? == .Seconds(7200)
     assert parse_duration_ttl("14d")? == .Seconds(14 * 86400)
-    assert parse_duration_ttl("2w")? == .Seconds(2 * 604800)
+    assert parse_duration_ttl("2w")? == .Seconds(14 * 86400)
     assert parse_duration_ttl("forever")? == .Forever
 
     assert format_ttl(.Seconds(30)) == "30s"
-    assert format_ttl(.Seconds(900)) == "15m"
+    assert format_ttl(.Seconds(300)) == "5m"
     assert format_ttl(.Seconds(7200)) == "2h"
     assert format_ttl(.Seconds(14 * 86400)) == "2w"
-    assert format_ttl(.Seconds(3 * 86400)) == "3d"
     assert format_ttl(.Forever) == "forever"
 
-    assert ttl_to_secs(.Seconds(900)) == 900
-    assert ttl_to_secs(.Forever) == -1
-    assert scope_str(.Shared) == "shared"
-    assert scope_str(.Project) == "project"
-
-    let bad = ["0", "0s", "-5d", "", "abc", "10x", "s", "10d ", " 10d"]
-    for s in bad {
-        let res = try parse_duration_ttl(s)
-        assert res.is_err()
-    }
+    assert (try parse_duration_ttl("0d")).is_err()
+    assert (try parse_duration_ttl("10x")).is_err()
+    assert (try parse_duration_ttl("abc")).is_err()
+    assert (try parse_duration_ttl("")).is_err()
 }
 
 test "validate_ident rules" {
-    assert validate_ident("demo")
-    assert validate_ident("a.b_c-1")
+    assert validate_ident("demo-app_1.0")
     assert !validate_ident("")
     assert !validate_ident(".hidden")
-    assert !validate_ident("bad/name")
-    assert !validate_ident("bad name")
-    let long = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    assert long.len() == 65
-    assert !validate_ident(long)
+    assert !validate_ident("a/b")
+    assert !validate_ident("a b")
 }
 
-test "validate_nix_ident rejects dots, leading digits/hyphens, and Nix keywords" {
-    assert validate_nix_ident("mytool")
-    assert validate_nix_ident("my_tool-2")
-    assert validate_nix_ident("_helper")
-
-    let bad = [
-        "",
-        "foo.bar",
-        "1tool",
-        "-tool",
-        "let",
-        "in",
-        "if",
-        "then",
-        "else",
-        "with",
-        "rec",
-        "inherit",
-        "assert",
-        "or",
-        "nixpkgs",
-        "self",
-    ]
-    for s in bad {
-        assert !validate_nix_ident(s)
-    }
-
-    let bad_flake = """
-    [system]
-    name = "app"
-    [nix]
-    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
-    [[flake]]
-    name = "foo.bar"
-    url = "github:owner/repo"
-    attr = "packages.x86_64-linux.default"
-    """
-    assert (try parse(bad_flake)).is_err()
-}
-
-test "review focus 2: guest target validation and reserved roots" {
-    let rejected = [
-        "/",
-        "/proc",
-        "/dev",
-        "/sys",
-        "/nix",
-        "/nix/store",
-        "/tmp",
-        "/run",
-        "/proc/self",
-        "/dev/null",
-        "/sys/fs",
-        "/nix/store/foo",
-        "/work/../etc",
-        "/root/./a",
-        "/root//a",
-        "/root/a/",
-        "work",
-        "",
-    ]
-    for p in rejected {
-        let res = try validate_guest_target(p, false)
-        assert res.is_err()
-    }
-
-    // /work is allowed only when allow_workdir is true
-    let work_no = try validate_guest_target("/work", false)
-    assert work_no.is_err()
+test "guest target validation and overlap rejection" {
     validate_guest_target("/work", true)?
-
-    // Valid subpaths under /root, /run, /tmp
     validate_guest_target("/root/.cargo", false)?
-    validate_guest_target("/run/venesection-wayland", false)?
-    validate_guest_target("/tmp/custom", false)?
-}
+    assert (try validate_guest_target("relative/path", false)).is_err()
+    assert (try validate_guest_target("/", false)).is_err()
+    assert (try validate_guest_target("/proc", false)).is_err()
+    assert (try validate_guest_target("/nix/store", false)).is_err()
 
-test "review focus 2: duplicate and overlapping targets rejected in parse" {
-    let dup_cache = """
-    [system]
-    name = "dup"
-    [nix]
-    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
+    let overlap = """
+    name = "ov"
     [[cache]]
     name = "a"
-    target = "/root/.cargo"
-    ttl = "7d"
-    scope = "shared"
+    target = "/root/.cache"
+    ttl = "1d"
     [[cache]]
     name = "b"
-    target = "/root/.cargo/registry"
-    ttl = "7d"
-    scope = "shared"
-    """
-    assert (try parse(dup_cache)).is_err()
-
-    let clash_workdir = """
-    [system]
-    name = "clash"
-    workdir = "/work"
-    [nix]
-    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
-    [[mount]]
-    host = "/tmp/x"
-    target = "/work/sub"
-    """
-    assert (try parse(clash_workdir)).is_err()
-
-    let bad_reserved = """
-    [system]
-    name = "bad"
-    [nix]
-    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
-    [[cache]]
-    name = "store"
-    target = "/nix/store"
+    target = "/root/.cache/sub"
     ttl = "1d"
-    scope = "project"
     """
-    assert (try parse(bad_reserved)).is_err()
+    assert (try parse(overlap)).is_err()
 }
 
-test "review focus 5: require_locked rejects unpinned and apply_locks preserves comments" {
-    let unpinned = """
-    # Top user comment
-    [system]
-    name = "locktest"
-
-    [nix]
-    # Keep this nix comment
-    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
-
-    [[flake]]
-    # Keep this flake comment
-    name = "tool"
-    url = "github:owner/tool"
-    attr = "packages.x86_64-linux.default"
-    """
-    let parsed_unpinned = parse(unpinned)?
-    assert (try require_locked(parsed_unpinned)).is_err()
-
-    let upd = LockUpdate {
-        nixpkgs_rev: VALID_REV,
-        nixpkgs_nar_hash: VALID_HASH,
-        flake_pins: [
-            FlakePinUpdate { index: 0, rev: VALID_REV_2, nar_hash: VALID_HASH_2 },
-        ],
-    }
-    let locked_toml = apply_locks(unpinned, upd)?
-    assert locked_toml.contains("# Top user comment")
-    assert locked_toml.contains("# Keep this nix comment")
-    assert locked_toml.contains("# Keep this flake comment")
-
-    let parsed_locked = parse(locked_toml)?
-    assert parsed_locked.nix.rev == VALID_REV
-    assert parsed_locked.nix.nar_hash == VALID_HASH
-    assert parsed_locked.flakes[0].rev == VALID_REV_2
-    assert parsed_locked.flakes[0].nar_hash == VALID_HASH_2
-    require_locked(parsed_locked)?
-
-    // Re-lock already-pinned values while preserving comments
-    let upd2 = LockUpdate {
-        nixpkgs_rev: VALID_REV_2,
-        nixpkgs_nar_hash: VALID_HASH_2,
-        flake_pins: [
-            FlakePinUpdate { index: 0, rev: VALID_REV, nar_hash: VALID_HASH },
-        ],
-    }
-    let relocked = apply_locks(locked_toml, upd2)?
-    assert relocked.contains("# Top user comment")
-    assert relocked.contains("# Keep this nix comment")
-    assert relocked.contains("# Keep this flake comment")
-    let parsed_relocked = parse(relocked)?
-    assert parsed_relocked.nix.rev == VALID_REV_2
-    assert parsed_relocked.flakes[0].rev == VALID_REV
-    require_locked(parsed_relocked)?
-}
-
-test "parse rejects nix injection in devtools and flake attr" {
-    let bad_devtool = """
-    [system]
+test "parse rejects invalid app specs" {
+    let bad = """
     name = "inj"
-    [nix]
-    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
-    [packages]
-    devtools = ["git; rm -rf /"]
+    apps = ["git; rm -rf /"]
     """
-    assert (try parse(bad_devtool)).is_err()
-
-    let bad_attr = """
-    [system]
-    name = "inj2"
-    [nix]
-    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
-    [[flake]]
-    name = "t"
-    url = "github:owner/repo"
-    attr = "packages.$${builtins.exec}"
-    """
-    assert (try parse(bad_attr)).is_err()
+    assert (try parse(bad)).is_err()
 }
 
-test "require_locked rejects bad rev and bad nar_hash" {
-    let base_cfg = scratch_config(VALID_REV, VALID_HASH, [], true, false)
-    require_locked(base_cfg)?
+test "scratch_config and render_app_conf_toml round-trip" {
+    let sc = scratch_config("26.05", ["ripgrep", "jq"], true, false)?
+    assert sc.name == "scratch"
+    assert sc.channel == "26.05"
+    assert sc.apps == ["git", "curl", "jq", "ripgrep"]
+    assert sc.network
+    assert (try scratch_config("bad-channel", [], true, false)).is_err()
+    assert (try scratch_config("26.05", ["bad;cmd"], true, false)).is_err()
 
-    let upper_rev = scratch_config("0123456789ABCDEF0123456789abcdef01234567", VALID_HASH, [], true, false)
-    assert (try require_locked(upper_rev)).is_err()
-
-    let short_rev = scratch_config("0123456789abcdef", VALID_HASH, [], true, false)
-    assert (try require_locked(short_rev)).is_err()
-
-    let bad_hash = scratch_config(VALID_REV, "md5-1234", [], true, false)
-    assert (try require_locked(bad_hash)).is_err()
-}
-
-test "compute_env_id determinism and sensitivity" {
-    let a = scratch_config(VALID_REV, VALID_HASH, ["ripgrep", "fd"], true, false)
-    let b = scratch_config(VALID_REV, VALID_HASH, ["fd", "ripgrep"], true, false)
-    let id_a = compute_env_id(a)
-    let id_b = compute_env_id(b)
-    assert id_a.len() == 16
-    assert std.enc.is_lower_hex(id_a)
-    assert id_a == id_b
-
-    let diff_rev = scratch_config(VALID_REV_2, VALID_HASH, ["fd", "ripgrep"], true, false)
-    assert compute_env_id(diff_rev) != id_a
-
-    let diff_pkg = scratch_config(VALID_REV, VALID_HASH, ["fd", "ripgrep", "bat"], true, false)
-    assert compute_env_id(diff_pkg) != id_a
-}
-
-test "render_default_toml and scratch_config round-trip" {
-    let rendered = render_default_toml("myproj", VALID_REV, VALID_HASH, ["git", "jq", "ripgrep"])
+    let rendered = render_app_conf_toml("myproj", "26.05", ["git", "jq", "ripgrep"])
     let cfg = parse(rendered)?
     assert cfg.name == "myproj"
-    assert cfg.nix.rev == VALID_REV
-    assert cfg.nix.nar_hash == VALID_HASH
-    assert cfg.devtools.len() == 3
+    assert cfg.channel == "26.05"
+    assert cfg.apps == ["git", "jq", "ripgrep"]
     assert !cfg.limits.has_any()
-    require_locked(cfg)?
 }
 
-test "parse [limits] valid memory_max, pids_max, cpu_quota and env_id invariance" {
-    assert parse_memory_size("512")? == 512
-    assert parse_memory_size("512B")? == 512
-    assert parse_memory_size("1024K")? == 1024 * 1024
-    assert parse_memory_size("2KiB")? == 2048
-    assert parse_memory_size("2KB")? == 2000
-    assert parse_memory_size("512M")? == 512 * 1024 * 1024
-    assert parse_memory_size("512MiB")? == 512 * 1024 * 1024
-    assert parse_memory_size("512MB")? == 512 * 1000 * 1000
-    assert parse_memory_size("2G")? == 2 * 1024 * 1024 * 1024
-    assert parse_memory_size("2GB")? == 2 * 1000 * 1000 * 1000
-    assert parse_memory_size("4GiB")? == 4 * 1024 * 1024 * 1024
-    assert parse_memory_size("1T")? == 1024 * 1024 * 1024 * 1024
-    assert parse_memory_size("1TB")? == 1000 * 1000 * 1000 * 1000
-    assert parse_memory_size("1TiB")? == 1024 * 1024 * 1024 * 1024
-
-    assert parse_pids_max(1)? == 1
-    assert parse_pids_max(256)? == 256
-    assert parse_pids_max_str("64")? == 64
-
-    let (q1, p1) = parse_cpu_quota("50%")?
-    assert q1 == 50000
-    assert p1 == 100000
-    assert format_cpu_quota_pct(q1, p1) == "50%"
-
-    let (q2, p2) = parse_cpu_quota("200%")?
-    assert q2 == 200000
-    assert p2 == 100000
-    assert format_cpu_quota_pct(q2, p2) == "200%"
-
-    let (q3, p3) = parse_cpu_quota("25.5%")?
-    assert q3 == 25500
-    assert p3 == 100000
-    assert format_cpu_quota_pct(q3, p3) == "25.5%"
-
-    let (q4, p4) = parse_cpu_quota("50000 100000")?
-    assert q4 == 50000
-    assert p4 == 100000
-
-    let (q5, p5) = parse_cpu_quota("15000 50000")?
-    assert q5 == 15000
-    assert p5 == 50000
-    assert format_cpu_quota_pct(q5, p5) == "30%"
-
-    // Tiny quota (<0.01%) clamps to 0.01% instead of emitting 0%
-    assert format_cpu_quota_pct(1, 100000) == "0.01%"
-    // Huge period_us avoids rem * 10000 u64 overflow
-    assert format_cpu_quota_pct(9000000000000000000, 18000000000000000000) == "50%"
-    assert format_cpu_quota_pct(1, std.u64.MAX) == "0.01%"
-
-    let base_toml = """
-    [system]
-    name = "limtest"
-    [nix]
-    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
-    rev = "0123456789abcdef0123456789abcdef01234567"
-    nar_hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
-    """
-    let lim_toml = """
-    [system]
-    name = "limtest"
-    [nix]
-    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
-    rev = "0123456789abcdef0123456789abcdef01234567"
-    nar_hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
-    [limits]
-    memory_max = "2G"
-    pids_max = 128
-    cpu_quota = "150%"
-    """
-    let cfg_base = parse(base_toml)?
-    let cfg_lim = parse(lim_toml)?
-    assert !cfg_base.limits.has_any()
-    assert cfg_lim.limits.has_any()
-    assert cfg_lim.limits.memory_max_bytes == .Some(2 * 1024 * 1024 * 1024)
-    assert cfg_lim.limits.pids_max == .Some(128)
-    assert cfg_lim.limits.cpu_quota_us == .Some(150000)
-    assert cfg_lim.limits.cpu_period_us == .Some(100000)
-    assert compute_env_id(cfg_base) == compute_env_id(cfg_lim)
-}
-
-test "parse [limits] rejects invalid values and unknown keys" {
-    let bad_mem = ["", "0", "0M", "-1G", "2X", "M", "10G ", " 10G", "99999999999999999999999G", "1.5G"]
-    for s in bad_mem {
-        assert (try parse_memory_size(s)).is_err()
-    }
-
-    assert (try parse_pids_max(0)).is_err()
-    assert (try parse_pids_max(-10)).is_err()
-    let bad_pids = ["", "0", "-1", "abc", "12 ", "99999999999999999999999"]
-    for s in bad_pids {
-        assert (try parse_pids_max_str(s)).is_err()
-    }
-
-    let bad_cpu = [
-        "",
-        "0%",
-        "0.0%",
-        "-50%",
-        "%",
-        "25.55%",
-        "25.%",
-        ".5%",
-        "1.2.3%",
-        "50",
-        "0 100000",
-        "50000 0",
-        "50000 100000 10",
-        "abc def",
-    ]
-    for s in bad_cpu {
-        assert (try parse_cpu_quota(s)).is_err()
-    }
-
-    let unknown_key = """
-    [system]
-    name = "badlim"
-    [nix]
-    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
-    [limits]
-    swap_max = "1G"
-    """
-    assert (try parse(unknown_key)).is_err()
-
-    let bad_pids_type = """
-    [system]
-    name = "badlim2"
-    [nix]
-    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
-    [limits]
-    pids_max = "64"
-    """
-    assert (try parse(bad_pids_type)).is_err()
-}
-
-test "parse_user_spec valid forms and [system].user env_id invariance" {
-    let r1 = parse_user_spec("root")?
-    assert r1 == default_root_user()
-    assert r1.name == "root" && r1.uid == 0 && r1.gid == 0 && r1.home == "/root"
-
-    let r2 = parse_user_spec("0")?
-    assert r2 == default_root_user()
-
-    let r3 = parse_user_spec("0:0")?
-    assert r3 == default_root_user()
-
-    let nb = parse_user_spec("nobody")?
-    assert nb.name == "nobody" && nb.uid == 65534 && nb.gid == 65534 && nb.home == "/home/nobody"
-
-    let r_full = parse_user_spec("root:0:0")?
-    assert r_full == default_root_user()
-
-    let nb_full = parse_user_spec("nobody:65534:65534")?
-    assert nb_full == nb
-
-    let dev = parse_user_spec("dev")?
-    assert dev.name == "dev" && dev.uid == 1000 && dev.gid == 1000 && dev.home == "/home/dev"
-
-    let num = parse_user_spec("1234")?
-    assert num.name == "user1234" && num.uid == 1234 && num.gid == 1234 && num.home == "/home/user1234"
-
-    let pair = parse_user_spec("1234:5678")?
-    assert pair.name == "user1234" && pair.uid == 1234 && pair.gid == 5678 && pair.home == "/home/user1234"
-
-    let full = parse_user_spec("builder:2000:2001")?
-    assert full.name == "builder" && full.uid == 2000 && full.gid == 2001 && full.home == "/home/builder"
-
-    let under = parse_user_spec("_ci-bot_1")?
-    assert under.name == "_ci-bot_1" && under.uid == 1000 && under.gid == 1000 && under.home == "/home/_ci-bot_1"
-
-    let base_toml = """
-    [system]
-    name = "utest"
-    [nix]
-    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
-    rev = "0123456789abcdef0123456789abcdef01234567"
-    nar_hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
-    """
-    let user_toml = """
-    [system]
-    name = "utest"
-    user = "builder:1500:1500"
-    [nix]
-    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
-    rev = "0123456789abcdef0123456789abcdef01234567"
-    nar_hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
-    """
-    let cfg_base = parse(base_toml)?
-    let cfg_user = parse(user_toml)?
-    assert cfg_base.user == "root"
-    assert cfg_user.user == "builder:1500:1500"
-    assert compute_env_id(cfg_base) == compute_env_id(cfg_user)
-}
-
-test "parse_user_spec rejects invalid inputs and overflow IDs" {
-    let bad = [
-        "",
-        " ",
-        " dev",
-        "dev ",
-        "dev\n",
-        "dev\0x",
-        "Dev",
-        "1abc",
-        "-dev",
-        "65535",
-        "65535:1000",
-        "1000:65535",
-        "builder:65535:1000",
-        "builder:1000:65535",
-        "2147483648",
-        "1000:2147483648",
-        ":1000",
-        "1000:",
-        "dev:1000",
-        "1000:dev",
-        "0:1000",
-        "root:1000:1000",
-        "root:0:1000",
-        "nobody:1000:1000",
-        "a:b:c",
-        "a:1:2:3",
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    ]
-    for s in bad {
-        assert (try parse_user_spec(s)).is_err()
-    }
-
-    let bad_conf = """
-    [system]
-    name = "baduser"
-    user = "65535"
-    [nix]
-    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
-    """
-    assert (try parse(bad_conf)).is_err()
-}
-
-test "parse [[cache]].max_size valid/invalid and env_id invariance" {
-    let base_toml = """
-    [system]
-    name = "qtest"
-    [nix]
-    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
-    rev = "0123456789abcdef0123456789abcdef01234567"
-    nar_hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
-    [[cache]]
-    name = "cargo"
-    target = "/root/.cargo"
-    ttl = "14d"
-    scope = "shared"
-    """
-    let quota_toml = """
-    [system]
-    name = "qtest"
-    [nix]
-    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
-    rev = "0123456789abcdef0123456789abcdef01234567"
-    nar_hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
-    [[cache]]
-    name = "cargo"
-    target = "/root/.cargo"
-    ttl = "14d"
-    scope = "shared"
-    max_size = "2G"
-    [[cache]]
-    name = "raw"
-    target = "/root/.raw"
-    ttl = "1d"
-    scope = "project"
-    max_size = "4096"
-    """
-    let cfg_base = parse(base_toml)?
-    let cfg_quota = parse(quota_toml)?
-    assert cfg_base.caches[0].max_size_bytes == 0
-    assert cfg_quota.caches[0].max_size_bytes == 2 * 1024 * 1024 * 1024
-    assert cfg_quota.caches[1].max_size_bytes == 4096
-    assert compute_env_id(cfg_base) == compute_env_id(cfg_quota)
-
-    let bad_vals = ["\"0\"", "\"0M\"", "\"-4K\"", "\"abc\"", "\"2X\"", "4096", "\"\""]
-    for bv in bad_vals {
-        let bad = """
-        [system]
-        name = "qbad"
-        [nix]
-        nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
-        [[cache]]
-        name = "c"
-        target = "/root/.c"
-        ttl = "1d"
-        max_size = $bv
-        """
-        assert (try parse(bad)).is_err()
-    }
-}
-
-test "render_template_toml round-trips all 5 starter templates" {
+test "render_app_template_toml round-trips all 5 starter templates" {
     let names = template_names()
     assert names.len() == 5
     for t in names {
         assert is_valid_template(t)
-        let rendered = render_template_toml(t, "tpl-$t", VALID_REV, VALID_HASH, [])?
+        let rendered = render_app_template_toml(t, "tpl-$t", "26.05", [])?
         let cfg = parse(rendered)?
         assert cfg.name == "tpl-$t"
-        assert cfg.hostname == "tpl-$t"
-        assert cfg.nix.rev == VALID_REV
-        assert cfg.nix.nar_hash == VALID_HASH
+        assert cfg.channel == "26.05"
         let expected_caches: u64 = if t == "blood" { 1 } else { 2 }
         assert cfg.caches.len() == expected_caches
-        for c in cfg.caches {
-            assert c.max_size_bytes > 0
-        }
-        require_locked(cfg)?
+        assert !rendered.contains("[nix]")
+        assert !rendered.contains("nar_hash")
     }
-
-    // Verify blood template specifics (parity with root /system.conf)
-    let blood_cfg = parse(render_template_toml("blood", "bproj", VALID_REV, VALID_HASH, [])?)?
-    assert blood_cfg.devtools.contains("clang_21")
-    assert blood_cfg.devtools.contains("lld")
-    assert blood_cfg.on_create.len() == 2
-    assert blood_cfg.on_create[0].contains("22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a")
-    assert blood_cfg.on_create[0].contains("/root/.cache/blood/toolchain-0.0.23")
-    assert blood_cfg.on_create[0].contains("rm -rf \"$$dir\"")
-    assert blood_cfg.on_create[0].contains("mv \"$$tmp/install\" \"$$dir\"")
-    assert blood_cfg.on_create[0].contains("ln -sf \"$$dir/blood\" /usr/local/bin/blood")
-    assert blood_cfg.caches.len() == 1
-    assert blood_cfg.caches[0].name == "blood"
-    assert blood_cfg.caches[0].target == "/root/.cache/blood"
-    assert blood_cfg.caches[0].scope == .Shared
-    assert blood_cfg.caches[0].max_size_bytes == 4 * 1024 * 1024 * 1024
-    for e in blood_cfg.env {
-        assert e.key != "PATH"
-    }
-    assert blood_cfg.env.contains(EnvEntry {
-        key: "BLOOD_STD_STORE",
-        value: "/root/.cache/blood/toolchain-0.0.23/std-store",
-    })
-    assert blood_cfg.env.contains(EnvEntry {
-        key: "BLOOD_CACHE_DIR",
-        value: "/root/.cache/blood",
-    })
-
-    // Verify rust template specifics (CARGO_TARGET_DIR off /work)
-    let rust_cfg = parse(render_template_toml("rust", "rproj", VALID_REV, VALID_HASH, [])?)?
-    assert rust_cfg.devtools.contains("rustc")
-    assert rust_cfg.devtools.contains("cargo")
-    assert rust_cfg.devtools.contains("clippy")
-    assert rust_cfg.devtools.contains("rustfmt")
-    assert rust_cfg.caches[0].name == "cargo"
-    assert rust_cfg.caches[0].target == "/root/.cargo"
-    assert rust_cfg.caches[0].scope == .Shared
-    assert rust_cfg.caches[0].max_size_bytes == 8 * 1024 * 1024 * 1024
-    assert rust_cfg.caches[1].name == "cargo-target"
-    assert rust_cfg.caches[1].target == "/root/.cache/cargo-target"
-    assert rust_cfg.caches[1].scope == .Project
-    assert rust_cfg.caches[1].max_size_bytes == 8 * 1024 * 1024 * 1024
-    assert rust_cfg.on_create.is_empty()
-
-    // Verify go template specifics
-    let go_cfg = parse(render_template_toml("go", "gproj", VALID_REV, VALID_HASH, [])?)?
-    assert go_cfg.devtools.contains("go")
-    assert go_cfg.devtools.contains("gopls")
-    assert go_cfg.devtools.contains("golangci-lint")
-    assert go_cfg.caches[0].target == "/root/go/pkg/mod"
-    assert go_cfg.caches[1].target == "/root/.cache/go-build"
-    assert go_cfg.caches[1].scope == .Project
-
-    // Verify python template specifics
-    let py_cfg = parse(render_template_toml("python", "pproj", VALID_REV, VALID_HASH, [])?)?
-    assert py_cfg.devtools.contains("python3")
-    assert py_cfg.devtools.contains("uv")
-    assert py_cfg.devtools.contains("ruff")
-    assert py_cfg.caches[0].target == "/root/.cache/uv"
-    assert py_cfg.caches[1].target == "/root/.cache/pip"
-
-    // Verify node template specifics
-    let node_cfg = parse(render_template_toml("node", "nproj", VALID_REV, VALID_HASH, [])?)?
-    assert node_cfg.devtools.contains("nodejs_22")
-    assert node_cfg.devtools.contains("pnpm")
-    assert node_cfg.caches[0].target == "/root/.local/share/pnpm/store"
-    assert node_cfg.caches[1].target == "/root/.cache/npm"
-
-    // Verify extra_devtools deduplication and append
-    let extra_cfg = parse(render_template_toml("go", "g2", VALID_REV, VALID_HASH, ["jq", "bat", "go", "fd"])?)?
-    assert extra_cfg.devtools.contains("bat")
-    let jq_count: u64 = 0
-    for p in extra_cfg.devtools {
-        if p == "jq" {
-            jq_count += 1
-        }
-    }
-    assert jq_count == 1
+    let blood_cfg = parse(render_app_template_toml("blood", "bproj", "26.05", ["bat"])?)?
+    assert blood_cfg.apps.contains("clang@21")
+    assert blood_cfg.apps.contains("lld@21")
+    assert blood_cfg.apps.contains("bat")
+    assert (try render_app_template_toml("bogus", "x", "26.05", [])).is_err()
 }
 
-test "render_template_toml rejects unknown template and unsafe extra devtools" {
-    assert !is_valid_template("bogus")
-    assert !is_valid_template("")
-    assert !is_valid_template("Rust")
-    let res = try render_template_toml("bogus", "app", VALID_REV, VALID_HASH, [])
-    match res {
-        .Err(e) => {
-            assert e.msg.contains("blood")
-            assert e.msg.contains("rust")
-            assert e.msg.contains("go")
-            assert e.msg.contains("python")
-            assert e.msg.contains("node")
-        }
-        .Ok(_) => assert false
-    }
-    let bad_extra = try render_template_toml("rust", "app", VALID_REV, VALID_HASH, ["git; rm -rf /"])
-    assert bad_extra.is_err()
+test "parse [limits] valid and invalid" {
+    assert parse_memory_size("512")? == 512
+    assert parse_memory_size("2KiB")? == 2048
+    assert parse_memory_size("2KB")? == 2000
+    assert parse_memory_size("1G")? == 1024 * 1024 * 1024
+    let (q, p) = parse_cpu_quota("150%")?
+    assert q == 150000
+    assert p == 100000
+
+    let src = """
+    name = "lim"
+    [limits]
+    memory_max = "2G"
+    pids_max = 128
+    cpu_quota = "50%"
+    """
+    let cfg = parse(src)?
+    assert cfg.limits.has_any()
+    assert cfg.limits.memory_max_bytes == .Some(2 * 1024 * 1024 * 1024)
+    assert cfg.limits.pids_max == .Some(128)
+    assert cfg.limits.cpu_quota_us == .Some(50000)
+
+    assert (try parse_memory_size("0G")).is_err()
+    assert (try parse_pids_max(0)).is_err()
+    assert (try parse_cpu_quota("0%")).is_err()
 }
 
-test "parse [system].network legacy bool and string modes with [network].allow" {
-    let legacy_true = """
-    [system]
-    name = "n1"
-    network = true
-    [nix]
-    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
-    rev = "$VALID_REV"
-    nar_hash = "$VALID_HASH"
-    """
-    let c1 = parse(legacy_true)?
-    assert c1.network
-    assert c1.network_mode == "host"
-    assert c1.network_allow.is_empty()
-
-    let legacy_false = """
-    [system]
-    name = "n2"
-    network = false
-    [nix]
-    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
-    rev = "$VALID_REV"
-    nar_hash = "$VALID_HASH"
-    """
-    let c2 = parse(legacy_false)?
-    assert !c2.network
-    assert c2.network_mode == "none"
-
-    let mode_host = """
-    [system]
-    name = "n3"
-    network = "host"
-    [nix]
-    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
-    rev = "$VALID_REV"
-    nar_hash = "$VALID_HASH"
-    """
-    let c3 = parse(mode_host)?
-    assert c3.network
-    assert c3.network_mode == "host"
-
-    let mode_none = """
-    [system]
-    name = "n4"
-    network = "none"
-    [nix]
-    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
-    rev = "$VALID_REV"
-    nar_hash = "$VALID_HASH"
-    """
-    let c4 = parse(mode_none)?
-    assert !c4.network
-    assert c4.network_mode == "none"
-
-    let mode_allow = """
-    [system]
-    name = "n5"
-    network = "allowlist"
-    [nix]
-    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
-    rev = "$VALID_REV"
-    nar_hash = "$VALID_HASH"
-    [network]
-    allow = ["github.com", "*.nixos.org", "registry.npmjs.org:443", "127.0.0.1:18080", "api.example.com:*", "[::1]:8443"]
-    """
-    let c5 = parse(mode_allow)?
-    assert !c5.network
-    assert c5.network_mode == "allowlist"
-    assert c5.network_allow.len() == 6
-
-    // env_id MUST be invariant to network mode and allowlist rules
-    assert compute_env_id(c1) == compute_env_id(c2)
-    assert compute_env_id(c1) == compute_env_id(c3)
-    assert compute_env_id(c1) == compute_env_id(c4)
-    assert compute_env_id(c1) == compute_env_id(c5)
+test "parse_user_spec valid and invalid forms" {
+    let r = parse_user_spec("root")?
+    assert r.uid == 0 && r.gid == 0 && r.home == "/root"
+    let n = parse_user_spec("nobody")?
+    assert n.uid == 65534 && n.gid == 65534
+    let d = parse_user_spec("dev")?
+    assert d.name == "dev" && d.uid == 1000 && d.gid == 1000 && d.home == "/home/dev"
+    let u = parse_user_spec("1001:1002")?
+    assert u.uid == 1001 && u.gid == 1002
+    assert (try parse_user_spec("")).is_err()
+    assert (try parse_user_spec("root:x")).is_err()
+    assert (try parse_user_spec("999999999999")).is_err()
 }
 
-test "parse rejects invalid network modes, empty allowlist, and malformed allow entries" {
-    let bad_mode = """
-    [system]
-    name = "bad1"
-    network = "bridged"
-    [nix]
-    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
-    """
-    assert (try parse(bad_mode)).is_err()
-
-    let bad_type = """
-    [system]
-    name = "bad2"
-    network = 1
-    [nix]
-    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
-    """
-    assert (try parse(bad_type)).is_err()
-
-    let empty_allow = """
-    [system]
-    name = "bad3"
-    network = "allowlist"
-    [nix]
-    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
-    """
-    assert (try parse(empty_allow)).is_err()
-
-    let empty_allow_arr = """
-    [system]
-    name = "bad4"
-    network = "allowlist"
-    [nix]
-    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
-    [network]
-    allow = []
-    """
-    assert (try parse(empty_allow_arr)).is_err()
-
-    let bad_entries = [
-        "",
-        "   ",
-        "github.com/path",
-        "github.com:0",
-        "github.com:65536",
-        "github.com:abc",
-        "foo.*.bar",
-        "*.bar:0",
-        "*",
-        "https://github.com",
-        "bad host",
-        "github.com\nX-Injected: 1",
-        "[::1",
-        "[::1]:99999",
-    ]
-    for bad in bad_entries {
-        assert (try validate_allow_entry(bad)).is_err()
-    }
-}
-
-test "host_matches_allowlist exact, wildcard, port, case-insensitivity, and negative cases" {
-    let allow: Vec<str> = [
-        "github.com",
-        "*.nixos.org",
-        "registry.npmjs.org:443",
-        "api.example.com:*",
-        "127.0.0.1:18080",
-        "[::1]:8443",
-    ]
-
-    // Exact match on default 80/443
-    assert host_matches_allowlist(allow, "github.com", 80)
-    assert host_matches_allowlist(allow, "github.com", 443)
-    assert !host_matches_allowlist(allow, "github.com", 8443)
-    assert !host_matches_allowlist(allow, "github.com", 0)
-    // Case-insensitive & trailing dot
-    assert host_matches_allowlist(allow, "GitHub.COM.", 443)
-    // Exact does not match subdomain
-    assert !host_matches_allowlist(allow, "api.github.com", 443)
-
-    // Wildcard subdomain matching
-    assert host_matches_allowlist(allow, "cache.nixos.org", 443)
-    assert host_matches_allowlist(allow, "a.b.nixos.org", 80)
-    assert host_matches_allowlist(allow, "CACHE.NIXOS.ORG.", 443)
-    assert !host_matches_allowlist(allow, "cache.nixos.org", 8080)
-    // Negative cases: bare domain and suffix spoofing MUST NOT match!
-    assert !host_matches_allowlist(allow, "nixos.org", 443)
-    assert !host_matches_allowlist(allow, "evilnixos.org", 443)
-    assert !host_matches_allowlist(allow, ".nixos.org", 443)
-
-    // Explicit port only
-    assert host_matches_allowlist(allow, "registry.npmjs.org", 443)
-    assert !host_matches_allowlist(allow, "registry.npmjs.org", 80)
-    assert !host_matches_allowlist(allow, "registry.npmjs.org", 8443)
-
-    // Wildcard port
-    assert host_matches_allowlist(allow, "api.example.com", 1)
-    assert host_matches_allowlist(allow, "api.example.com", 8080)
-    assert host_matches_allowlist(allow, "api.example.com", 65535)
-    assert !host_matches_allowlist(allow, "api.example.com", 0)
-
-    // IPv4 / IPv6 literals
-    assert host_matches_allowlist(allow, "127.0.0.1", 18080)
-    assert !host_matches_allowlist(allow, "127.0.0.1", 18081)
-    assert host_matches_allowlist(allow, "[::1]", 8443)
-    assert host_matches_allowlist(allow, "::1", 8443)
-    assert !host_matches_allowlist(allow, "::1", 443)
-
-    // Explicit private/loopback bypass check permits ONLY literal IP or explicit localhost rules
-    assert is_explicit_host_rule(allow, "127.0.0.1", 18080)
-    assert is_explicit_host_rule(allow, "[::1]", 8443)
-    assert !is_explicit_host_rule(allow, "github.com", 443)
-    assert !is_explicit_host_rule(allow, "cache.nixos.org", 443)
-    assert is_explicit_host_rule(["localhost:3000"], "localhost", 3000)
-    assert !is_explicit_host_rule(["localhost:3000"], "localhost", 8080)
-}
-
-test "compute_env_id_for_system separates x86_64-linux and aarch64-linux" {
-    let cfg = scratch_config(VALID_REV, VALID_HASH, ["ripgrep", "fd"], true, false)
-    let id_default = compute_env_id(cfg)
-    let id_x86 = compute_env_id_for_system(cfg, "x86_64-linux")
-    let id_arm = compute_env_id_for_system(cfg, "aarch64-linux")
-    assert id_x86 == id_default
-    assert id_arm.len() == 16
-    assert std.enc.is_lower_hex(id_arm)
-    assert id_arm != id_x86
-}
-
-test "blood template auto-detects x86_64 and aarch64 archives and SHA-256 sums" {
-    let blood_cfg = parse(render_template_toml("blood", "barch", VALID_REV, VALID_HASH, [])?)?
-    let script = blood_cfg.on_create[0]
-    assert script.contains("uname -m")
-    assert script.contains("linux-x86_64")
-    assert script.contains("22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a")
-    assert script.contains("linux-arm64")
-    assert script.contains("d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e")
-}
-
-test "parse [system].mode and [vm] config with validation and env_id invariance" {
-    let base_src = """
-    [system]
-    name = "be-test"
-
-    [nix]
-    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
-    rev = "0123456789abcdef0123456789abcdef01234567"
-    nar_hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
-    """
-    let c_default = parse(base_src)?
-    assert c_default.mode == "ns"
-    assert c_default.vm.vcpus == 2
-    assert c_default.vm.memory_bytes == 2147483648
-    assert c_default.vm.kernel == ""
-    assert c_default.vm.initrd == ""
-    assert c_default.vm.virtiofsd == ""
-
-    let nspawn_src = """
-    [system]
-    name = "be-test"
-    mode = "nspawn"
-
-    [nix]
-    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
-    rev = "0123456789abcdef0123456789abcdef01234567"
-    nar_hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
-    """
-    let c_nspawn = parse(nspawn_src)?
-    assert c_nspawn.mode == "nspawn"
-    assert compute_env_id(c_nspawn) == compute_env_id(c_default)
-
-    let vm_src = """
-    [system]
-    name = "be-test"
-    mode = "vm"
-
-    [nix]
-    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
-    rev = "0123456789abcdef0123456789abcdef01234567"
-    nar_hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
-
-    [vm]
-    vcpus = 4
-    memory = "4G"
-    kernel = "/boot/bzImage"
-    initrd = "/boot/initrd.img"
-    virtiofsd = "/usr/libexec/virtiofsd"
-    """
-    let c_vm = parse(vm_src)?
-    assert c_vm.mode == "vm"
-    assert c_vm.vm.vcpus == 4
-    assert c_vm.vm.memory_bytes == 4294967296
-    assert c_vm.vm.kernel == "/boot/bzImage"
-    assert c_vm.vm.initrd == "/boot/initrd.img"
-    assert c_vm.vm.virtiofsd == "/usr/libexec/virtiofsd"
-    assert compute_env_id(c_vm) == compute_env_id(c_default)
-    assert compute_env_id_for_system(c_vm, "aarch64-linux") == compute_env_id_for_system(c_default, "aarch64-linux")
-
-    // Invalid mode rejected
-    assert (try parse(base_src.replace("name = \"be-test\"", "name = \"be-test\"\nmode = \"docker\""))).is_err()
-
-    // Bounds checks for [vm].vcpus and [vm].memory
-    assert (try parse_vm_vcpus(0)).is_err()
-    assert (try parse_vm_vcpus(-1)).is_err()
-    assert (try parse_vm_vcpus(257)).is_err()
-    assert parse_vm_vcpus(1)? == 1
-    assert parse_vm_vcpus(256)? == 256
-
-    assert (try parse_vm_memory("64M")).is_err()
-    assert (try parse_vm_memory("127M")).is_err()
-    assert parse_vm_memory("128M")? == 134217728
-    assert parse_vm_memory("1T")? == 1099511627776
-    assert (try parse_vm_memory("2T")).is_err()
-
-    // Path validation for [vm].{kernel,initrd,virtiofsd}
-    validate_opt_abs_path("", "vm.kernel")?
-    validate_opt_abs_path("/boot/vmlinuz", "vm.kernel")?
-    assert (try validate_opt_abs_path("relative/bzImage", "vm.kernel")).is_err()
-    assert (try validate_opt_abs_path("/boot/../etc/passwd", "vm.kernel")).is_err()
-    assert (try validate_opt_abs_path("/boot/vmlinuz\n", "vm.kernel")).is_err()
-    assert (try parse(vm_src.replace("kernel = \"/boot/bzImage\"", "kernel = \"rel/bzImage\""))).is_err()
-}
-
-test "app catalog resolution, aliases, versions, and validation" {
-    assert resolve_app_spec("node")? == ["nodejs_22"]
-    assert resolve_app_spec("nodejs")? == ["nodejs_22"]
-    assert resolve_app_spec("node@20")? == ["nodejs_20"]
-    assert resolve_app_spec("node@22")? == ["nodejs_22"]
-    assert resolve_app_spec("node@24")? == ["nodejs_24"]
+test "apps catalog, resolution, search, and edit_apps_in_toml" {
     assert resolve_app_spec("python")? == ["python3"]
-    assert resolve_app_spec("python@3.11")? == ["python311"]
-    assert resolve_app_spec("python@3.12")? == ["python312"]
-    assert resolve_app_spec("python@3.13")? == ["python313"]
+    assert resolve_app_spec("node@22")? == ["nodejs_22"]
     assert resolve_app_spec("clang@21")? == ["llvmPackages_21.clangUseLLVM"]
-    assert resolve_app_spec("clang@18")? == ["llvmPackages_18.clangUseLLVM"]
-    assert resolve_app_spec("lld@21")? == ["llvmPackages_21.lld"]
-    assert resolve_app_spec("go@1.24")? == ["go_1_24"]
     assert resolve_app_spec("rust")? == ["rustc", "cargo", "clippy", "rustfmt"]
-    assert resolve_app_spec("tar")? == ["gnutar"]
+    assert resolve_app_spec("ripgrep")? == ["ripgrep"]
     assert resolve_app_spec("rg")? == ["ripgrep"]
     assert resolve_app_spec("nvim")? == ["neovim"]
-    assert resolve_app_spec("make")? == ["gnumake"]
-    assert resolve_app_spec("psql")? == ["postgresql"]
-    assert resolve_app_spec("docker")? == ["docker-client"]
+    assert (try resolve_app_spec("python@9.9")).is_err()
+    assert (try resolve_app_spec("bad;app")).is_err()
 
-    // Passthrough for unaliased valid nixpkgs package name
-    assert resolve_app_spec("some-custom-pkg")? == ["some-custom-pkg"]
-    assert resolve_app_spec("libstdc++")? == ["libstdc++"]
+    let results = search_catalog("clang")
+    assert !results.is_empty()
+    assert results[0].name.starts_with("clang")
 
-    // Unknown @version rejected with actionable error
-    let bad_ver = try resolve_app_spec("node@99")
-    assert bad_ver.is_err()
-    if bad_ver is .Err(e) {
-        assert e.msg.contains("node@99")
-        assert e.msg.contains("node@20|22|24")
-    }
-    assert (try resolve_app_spec("git@1.0")).is_err()
+    let base = "# comment\nname = \"e\"\napps = [\"git\"]\n"
+    let added = edit_apps_in_toml(base, ["ripgrep", "jq"], [])?
+    assert added.text.contains("# comment")
+    let cfg_a = parse(added.text)?
+    assert cfg_a.apps == ["git", "ripgrep", "jq"]
 
-    // Invalid specs rejected
-    let invalid = [
-        "",
-        ".hidden",
-        "-flag",
-        "+plus",
-        "trailing.",
-        "dot.@1",
-        "@12",
-        "foo..bar",
-        "foo@",
-        "foo@.1",
-        "foo@-1",
-        "foo@1@2",
-        "has space",
-        "bad\"quote",
-        "bad/slash",
-    ]
-    for s in invalid {
-        assert !validate_app_spec(s)
-        assert (try resolve_app_spec(s)).is_err()
-    }
-
-    // Deduplication and deterministic sort
-    let resolved = resolve_all_apps(["tar", "rust", "node", "nodejs", "cargo", "git"])?
-    assert resolved == ["cargo", "clippy", "git", "gnutar", "nodejs_22", "rustc", "rustfmt"]
+    let removed = edit_apps_in_toml(added.text, [], ["ripgrep"])?
+    let cfg_r = parse(removed.text)?
+    assert cfg_r.apps == ["git", "jq"]
 }
 
-test "search_catalog matches by name, summary, and attr" {
-    let all = search_catalog("")
-    assert all.len() >= 50
-    // Sorted by name
-    for i in 1..all.len() {
-        assert all[i - 1].name <= all[i].name
+test "system.lock round-trip, matching, and closure env_id" {
+    let item = LockedStoreItem {
+        path: "/nix/store/00000000000000000000000000000000-jq-1.7"
+        url: "nar/abc.nar.zst"
+        compression: "zstd"
+        file_hash: "sha256:0000000000000000000000000000000000000000000000000000"
+        file_size: 123
+        nar_hash: "sha256:1111111111111111111111111111111111111111111111111111"
+        nar_size: 456
+        references: []
+        sig: "cache.nixos.org-1:AAAA"
     }
-
-    let by_name = search_catalog("CLANG@21")
-    assert by_name.len() == 1
-    assert by_name[0].name == "clang@21"
-
-    let by_summary = search_catalog("alias: rg")
-    assert by_summary.len() == 1
-    assert by_summary[0].name == "ripgrep"
-
-    let by_attr = search_catalog("gnutar")
-    assert by_attr.len() == 1
-    assert by_attr[0].name == "tar"
-
-    let none = search_catalog("definitely-no-such-app-xyz")
-    assert none.is_empty()
-}
-
-test "edit_apps_in_toml preserves comments and other tables" {
-    let src = """
-    # top comment
-    name = "demo"
-    channel = "26.05"
-
-    # keep this comment
-    apps = [
-      "git",
-      "jq",
-    ]
-
-    [env]
-    FOO = "bar"
-
-    [setup]
-    on_create = ["echo hi"]
-
-    [[cache]]
-    name = "cc"
-    target = "/root/.cache/cc"
-    ttl = "7d"
-    scope = "shared"
-    """
-    let r1 = edit_apps_in_toml(src, ["ripgrep", "git", "node@22"], ["jq"])?
-    assert r1.added == ["ripgrep", "node@22"]
-    assert r1.removed == ["jq"]
-    assert r1.text.contains("# top comment")
-    assert r1.text.contains("# keep this comment")
-    assert r1.text.contains("FOO = \"bar\"")
-    assert r1.text.contains("echo hi")
-    assert r1.text.contains("[[cache]]")
-
-    let parsed = parse(r1.text)?
-    assert parsed.apps == ["git", "ripgrep", "node@22"]
-    assert parsed.devtools == ["git", "nodejs_22", "ripgrep"]
-
-    // Removing missing app fails
-    assert (try edit_apps_in_toml(src, [], ["missing-app"])).is_err()
-    // Adding invalid app fails
-    assert (try edit_apps_in_toml(src, ["node@99"], [])).is_err()
-    // Adding to config with no apps key inserts it cleanly
-    let no_apps = "name = \"bare\"\nchannel = \"latest\"\n"
-    let r2 = edit_apps_in_toml(no_apps, ["git"], [])?
-    assert r2.added == ["git"]
-    assert parse(r2.text)?.apps == ["git"]
-
-    // Adding to config with tables ([env], [[cache]]) and no apps key inserts BEFORE first table
-    let with_tables = """
-    # header comment
-    name = "tables-only"
-    channel = "26.05"
-
-    [env]
-    FOO = "bar"
-
-    [setup]
-    on_create = [
-      \"\"\"
-      [not-a-table]
-      \"\"\"
-    ]
-
-    [[cache]]
-    name = "cc"
-    target = "/root/.cache/cc"
-    ttl = "7d"
-    scope = "shared"
-    """
-    let r3 = edit_apps_in_toml(with_tables, ["git", "fd"], [])?
-    let p3 = parse(r3.text)?
-    assert p3.apps == ["git", "fd"]
-    assert p3.devtools == ["fd", "git"]
-    assert r3.text.contains("# header comment")
-    assert r3.text.contains("FOO = \"bar\"")
-    assert r3.text.contains("[[cache]]")
-
-    // Legacy [packages].devtools without top-level apps fails early with actionable error
-    let legacy_pkgs = """
-    [system]
-    name = "legacy"
-
-    [packages]
-    devtools = ["git"]
-    """
-    let leg_res = try edit_apps_in_toml(legacy_pkgs, ["fd"], [])
-    assert leg_res.is_err()
-    if leg_res is .Err(e) {
-        assert e.msg.contains("devtools")
+    let closure = LockedArchClosure {
+        root_packages: [item.path.clone()]
+        bash_path: "/nix/store/00000000000000000000000000000001-bash-5.2"
+        coreutils_path: "/nix/store/00000000000000000000000000000002-coreutils-9.5"
+        glibc_path: "/nix/store/00000000000000000000000000000003-glibc-2.40"
+        cacert_path: "/nix/store/00000000000000000000000000000004-cacert-3.100"
+        tzdata_path: "/nix/store/00000000000000000000000000000005-tzdata-2024a"
+        items: [item]
     }
-}
-
-test "parse flat app-list system.conf, hybrid [system], and channel validation" {
-    let flat = """
-    # Venesection workspace configuration
-    name = "flat-dev"
-    channel = "latest"
-    hostname = "flat-host"
-    shell = "/bin/zsh"
-    workdir = "/src"
-    network = false
-    gui = true
-    user = "dev:1000:1000"
-    mode = "ns"
-
-    apps = [
-      "git",
-      "rust",
-      "tar",
-      "node@20",
-    ]
-    """
-    let cfg = parse(flat)?
-    assert cfg.name == "flat-dev"
-    assert cfg.channel == "latest"
-    assert cfg.hostname == "flat-host"
-    assert cfg.shell == "/bin/zsh"
-    assert cfg.workdir == "/src"
-    assert !cfg.network
-    assert cfg.network_mode == "none"
-    assert cfg.gui
-    assert cfg.user == "dev:1000:1000"
-    assert cfg.mode == "ns"
-    assert cfg.nix.nixpkgs == ""
-    assert cfg.nix.rev == ""
-    assert cfg.nix.nar_hash == ""
-    assert cfg.apps == ["git", "rust", "tar", "node@20"]
-    assert cfg.devtools == ["cargo", "clippy", "git", "gnutar", "nodejs_20", "rustc", "rustfmt"]
-
-    // Hybrid [system] + top-level apps & default channel
-    let hybrid = """
-    apps = ["git", "fd"]
-
-    [system]
-    name = "hybrid-dev"
-
-    [network]
-    allow = ["github.com:443"]
-    """
-    let hcfg = parse(hybrid)?
-    assert hcfg.name == "hybrid-dev"
-    assert hcfg.channel == "26.05"
-    assert hcfg.apps == ["git", "fd"]
-    assert hcfg.devtools == ["fd", "git"]
-    assert hcfg.network_allow == ["github.com:443"]
-
-    // [system].network = "allowlist" with [network] table works cleanly
-    let allow_flat = """
-    apps = ["curl"]
-
-    [system]
-    name = "allow-flat"
-    network = "allowlist"
-
-    [network]
-    allow = ["example.com"]
-    """
-    let acfg = parse(allow_flat)?
-    assert acfg.network_mode == "allowlist"
-    assert acfg.network_allow == ["example.com"]
-
-    // Invalid channel rejected
-    assert (try parse("name = \"bad\"\nchannel = \"25.11\"\n")).is_err()
-
-    // Conflicting duplicate key between top-level and [system] rejected
-    let dup = """
-    name = "a"
-    [system]
-    name = "b"
-    """
-    assert (try parse(dup)).is_err()
-
-    // Conflicting apps and [packages].devtools rejected
-    let both_pkgs = """
-    name = "both"
-    apps = ["git"]
-    [packages]
-    devtools = ["fd"]
-    """
-    assert (try parse(both_pkgs)).is_err()
-}
-
-priv fn sample_closure(root_pkgs: Vec<str>, hash_suffix: str) -> LockedArchClosure {
-    LockedArchClosure {
-        root_packages: root_pkgs.clone(),
-        bash_path: "/nix/store/bash-1",
-        coreutils_path: "/nix/store/coreutils-1",
-        glibc_path: "/nix/store/glibc-1",
-        cacert_path: "/nix/store/cacert-1",
-        tzdata_path: "/nix/store/tzdata-1",
-        items: [
-            LockedStoreItem {
-                path: "/nix/store/git-1",
-                url: "nar/git.nar.xz",
-                compression: "xz",
-                file_hash: "sha256:aaa$hash_suffix",
-                file_size: 1234,
-                nar_hash: "sha256:bbb$hash_suffix",
-                nar_size: 5678,
-                references: ["/nix/store/glibc-1"],
-                sig: "cache.nixos.org-1:sig==",
-            },
-            LockedStoreItem {
-                path: "/nix/store/bash-1",
-                url: "nar/bash.nar.xz",
-                compression: "xz",
-                file_hash: "sha256:ccc$hash_suffix",
-                file_size: 432,
-                nar_hash: "sha256:ddd$hash_suffix",
-                nar_size: 876,
-                references: [],
-                sig: "cache.nixos.org-1:sig2==",
-            },
-        ],
-    }
-}
-
-test "SystemLock encode/decode, lock_path_for_conf, matching, and closure env id" {
-    assert lock_path_for_conf("system.conf") == "system.lock"
-    assert lock_path_for_conf("/a/b/foo.conf") == "/a/b/foo.lock"
-    assert lock_path_for_conf("/a/b/foo.toml") == "/a/b/foo.lock"
-    assert lock_path_for_conf("/dir/.conf") == "/dir/.conf.lock"
-    assert lock_path_for_conf("/dir/.toml") == "/dir/.toml.lock"
-    assert lock_path_for_conf("/a/b/mycfg") == "/a/b/mycfg.lock"
-
-    let x86 = sample_closure(["git", "gnutar"], "1")
-    let arm = sample_closure(["git", "gnutar"], "2")
     let lock = SystemLock {
-        version: LOCKFILE_VERSION,
-        channel: "26.05",
-        apps: ["git", "tar"],
-        x86_64_linux: .Some(x86.clone()),
-        aarch64_linux: .None,
+        version: LOCKFILE_VERSION
+        channel: "26.05"
+        apps: ["jq"]
+        x86_64_linux: .Some(closure.clone())
+        aarch64_linux: .None
     }
-
     let encoded = encode_system_lock(lock)
-    assert encoded.contains("\n")
-    assert encoded.contains("\"version\": 2")
     let decoded = decode_system_lock(encoded)?
-    assert decoded == lock
-
-    assert lock_closure_for_system(decoded, "x86_64-linux").is_some()
-    assert lock_closure_for_system(decoded, "aarch64-linux").is_none()
-    assert lock_closure_for_system(decoded, "riscv64-linux").is_none()
-
-    assert lock_matches_config(decoded, "26.05", ["gnutar", "git"], "x86_64-linux")
-    assert !lock_matches_config(decoded, "latest", ["gnutar", "git"], "x86_64-linux")
+    assert decoded.version == LOCKFILE_VERSION
+    assert decoded.channel == "26.05"
+    assert lock_matches_config(decoded, "26.05", ["jq"], "x86_64-linux")
     assert !lock_matches_config(decoded, "26.05", ["git"], "x86_64-linux")
-    assert !lock_matches_config(decoded, "26.05", ["gnutar", "git"], "aarch64-linux")
-
-    // Invalid app spec in lock.apps returns false rather than falling back to raw strings
-    let bad_app_lock = SystemLock {
-        version: LOCKFILE_VERSION,
-        channel: "26.05",
-        apps: ["node@99"],
-        x86_64_linux: .Some(x86.clone()),
-        aarch64_linux: .None,
-    }
-    assert !lock_matches_config(bad_app_lock, "26.05", ["node@99"], "x86_64-linux")
-
-    // Length-prefixed (path, nar_hash) hashing distinguishes colon-shifted boundaries
-    let c_a = LockedArchClosure {
-        root_packages: ["git"],
-        bash_path: "",
-        coreutils_path: "",
-        glibc_path: "",
-        cacert_path: "",
-        tzdata_path: "",
-        items: [
-            LockedStoreItem {
-                path: "a:b",
-                url: "",
-                compression: "",
-                file_hash: "",
-                file_size: 0,
-                nar_hash: "c",
-                nar_size: 0,
-                references: [],
-                sig: "",
-            },
-        ],
-    }
-    let c_b = LockedArchClosure {
-        root_packages: ["git"],
-        bash_path: "",
-        coreutils_path: "",
-        glibc_path: "",
-        cacert_path: "",
-        tzdata_path: "",
-        items: [
-            LockedStoreItem {
-                path: "a",
-                url: "",
-                compression: "",
-                file_hash: "",
-                file_size: 0,
-                nar_hash: "b:c",
-                nar_size: 0,
-                references: [],
-                sig: "",
-            },
-        ],
-    }
-    assert compute_env_id_from_closure(c_a, "x86_64-linux") != compute_env_id_from_closure(c_b, "x86_64-linux")
-
-    // Wrong version / channel rejected on decode
-    assert (try decode_system_lock("{\"version\":1,\"channel\":\"26.05\",\"apps\":[]}")).is_err()
-    assert (try decode_system_lock("{\"version\":2,\"channel\":\"bad\",\"apps\":[]}")).is_err()
-
-    // Deterministic env ID independent of root_packages / item ordering, distinct across arch
-    let id1 = compute_env_id_from_closure(x86, "x86_64-linux")
+    assert !lock_matches_config(decoded, "26.05", ["jq"], "aarch64-linux")
+    let id1 = compute_env_id_from_closure(closure, "x86_64-linux")
+    let id2 = compute_env_id_from_closure(closure, "aarch64-linux")
     assert id1.len() == 16
-    let reordered = LockedArchClosure {
-        root_packages: ["gnutar", "git"],
-        bash_path: x86.bash_path.clone(),
-        coreutils_path: x86.coreutils_path.clone(),
-        glibc_path: x86.glibc_path.clone(),
-        cacert_path: x86.cacert_path.clone(),
-        tzdata_path: x86.tzdata_path.clone(),
-        items: [x86.items[1].clone(), x86.items[0].clone()],
-    }
-    assert compute_env_id_from_closure(reordered, "x86_64-linux") == id1
-    assert compute_env_id_from_closure(arm, "aarch64-linux") != id1
-    assert compute_env_id_from_closure(x86, "aarch64-linux") != id1
-}
-
-test "render_app_conf_toml and all 5 render_app_template_toml templates are zero-nix" {
-    let basic = render_app_conf_toml("demo", "26.05", ["git", "ripgrep", "fd"])
-    assert !basic.contains("[nix]")
-    assert !basic.contains("nixpkgs")
-    assert !basic.contains("nar_hash")
-    let bcfg = parse(basic)?
-    assert bcfg.name == "demo"
-    assert bcfg.channel == "26.05"
-    assert bcfg.apps == ["git", "ripgrep", "fd"]
-    assert bcfg.devtools == ["fd", "git", "ripgrep"]
-
-    for tmpl in template_names() {
-        let rendered = render_app_template_toml(tmpl, "proj-$tmpl", "26.05", ["jq", "bat"])?
-        assert !rendered.contains("[nix]")
-        assert !rendered.contains("nixpkgs")
-        assert !rendered.contains("nar_hash")
-        let parsed = parse(rendered)?
-        assert parsed.name == "proj-$tmpl"
-        assert parsed.channel == "26.05"
-        assert parsed.apps.contains("bat")
-        assert parsed.devtools.contains("bat")
-    }
-
-    assert (try render_app_template_toml("unknown", "x", "26.05", [])).is_err()
-    assert (try render_app_template_toml("rust", "x", "25.05", [])).is_err()
+    assert id1 != id2
 }

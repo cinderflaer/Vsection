@@ -29,11 +29,31 @@ priv fn dispatch(cmd: Command) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
             cmd_init(layout, opts, now_unix_secs())?
             0
         }
-        .Lock { conf_path } => {
-            cmd_lock(conf_path)?
+        .Add { conf_path, apps } => {
+            let layout = resolve_layout_from_env()?
+            cmd_add(layout, conf_path, apps, now_unix_secs())?
             0
         }
-        .Build { conf_path } => {
+        .Remove { conf_path, apps } => {
+            let layout = resolve_layout_from_env()?
+            cmd_remove(layout, conf_path, apps, now_unix_secs())?
+            0
+        }
+        .Search { query, as_json } => {
+            cmd_search(query, as_json)?
+            0
+        }
+        .Update { conf_path } => {
+            let layout = resolve_layout_from_env()?
+            cmd_lock(layout, conf_path, true, now_unix_secs())?
+            0
+        }
+        .Lock { conf_path } => {
+            let layout = resolve_layout_from_env()?
+            cmd_lock(layout, conf_path, false, now_unix_secs())?
+            0
+        }
+        .Build { conf_path, frozen } => {
             let layout = resolve_layout_from_env()?
             let raw = std.sys.Fs.read_text(conf_path) catch {
                 std.sys.IoError { kind, .. } => fail cli_err("failed to read '$conf_path': $kind")
@@ -42,7 +62,7 @@ priv fn dispatch(cmd: Command) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
             let cfg = conf.parse(raw) catch {
                 e => fail cli_err("invalid config '$conf_path' (line ${e.line}, col ${e.col}): ${e.msg}")
             }
-            let built = ensure_rootfs_built(layout, cfg, now_unix_secs())?
+            let built = ensure_rootfs_built(layout, cfg, conf_path, frozen, now_unix_secs())?
             write_stdout("env_id=${built.env_id}\nrootfs=${built.store_path}\n")?
             0
         }

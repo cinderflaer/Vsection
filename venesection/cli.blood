@@ -17,7 +17,9 @@ pub struct InitOptions {
     pub name: Option<str>
     pub template: Option<str>
     pub list_templates: bool
-    pub packages: Vec<str>
+    pub apps: Vec<str>
+    pub channel: str
+    pub no_lock: bool
     pub path: str
 }
 
@@ -27,6 +29,9 @@ pub struct UpOptions {
     pub extra_packages: Vec<str>
     pub clone_url: Option<str>
     pub copy_path: Option<str>
+    pub worktree_path: Option<str>
+    pub branch: Option<str>
+    pub frozen: bool
     pub no_net: bool
     pub network_mode: Option<str>
     pub allow_hosts: Vec<str>
@@ -97,8 +102,12 @@ pub enum Command {
     Help
     Version
     Init { opts: InitOptions }
+    Add { conf_path: str, apps: Vec<str> }
+    Remove { conf_path: str, apps: Vec<str> }
+    Search { query: str, as_json: bool }
+    Update { conf_path: str }
     Lock { conf_path: str }
-    Build { conf_path: str }
+    Build { conf_path: str, frozen: bool }
     Up { opts: UpOptions }
     Enter { session: Option<str>, user: Option<str> }
     Exec { opts: ExecOptions }
@@ -125,13 +134,18 @@ pub fn usage_text() -> str {
     out.push("USAGE:\n")
     out.push("  venesection <command> [options]\n\n")
     out.push("COMMANDS:\n")
-    out.push("  init [--name NAME] [--template T] [--packages a,b] [PATH]\n")
-    out.push("                                                 Scaffold a pinned system.conf\n")
+    out.push("  init [--name NAME] [--template T] [--apps a,b] [--channel C] [--no-lock] [PATH]\n")
+    out.push("                                                 Scaffold a zero-Nix system.conf (+ system.lock)\n")
     out.push("       (--template|-t: blood|rust|go|python|node; --list-templates)\n")
-    out.push("  lock [-c FILE]                                 Pin [nix] and [[flake]] revs/hashes inline\n")
-    out.push("  build [-c FILE]                                Build and cache reproducible FHS rootfs\n")
+    out.push("  add [-c FILE] <APP...>                         Add apps to system.conf and update system.lock\n")
+    out.push("  remove [-c FILE] <APP...>                      Remove apps from system.conf and update system.lock (alias: rm)\n")
+    out.push("  search [--json] [QUERY]                        Search curated app catalog\n")
+    out.push("  update [-c FILE]                               Refresh system.lock from Hydra + cache.nixos.org\n")
+    out.push("  lock [-c FILE]                                 Sync system.lock from system.conf\n")
+    out.push("  build [-c FILE] [--frozen]                     Build and cache reproducible FHS rootfs\n")
     out.push("  up [-c FILE] [--name NAME] [--with P]          Spawn disposable session (or scratch mode)\n")
-    out.push("     [--clone URL] [--copy PATH] [--no-net] [--mode ns|nspawn|vm]\n")
+    out.push("     [--clone URL] [--copy PATH] [--worktree REPO [--branch BR]]\n")
+    out.push("     [--frozen] [--no-net] [--mode ns|nspawn|vm]\n")
     out.push("     [--network host|none|allowlist] [--allow-host HOST[:PORT]]\n")
     out.push("     [--gui] [--user SPEC] [--keep-on-fail] [--print-path]\n")
     out.push("     [--memory-max SIZE] [--pids-max N] [--cpu-quota Q]\n")
@@ -143,13 +157,14 @@ pub fn usage_text() -> str {
     out.push("  export [SESSION] <SRC> <DEST> [--upper] [--force]\n")
     out.push("                                                 Copy file/dir out safely (no symlink follow)\n")
     out.push("  ls [--json]                                    List active and stale sessions (alias: status)\n")
-    out.push("  down [SESSION | --all]                         Terminate session and wipe overlay/work (aliases: destroy, rm)\n")
+    out.push("  down [SESSION | --all]                         Terminate session and wipe overlay/work (alias: destroy)\n")
     out.push("  snapshot [create] [SESSION] <NAME>             Create CoW snapshot of work/ and upper/\n")
     out.push("  snapshot ls [SESSION] [--json]                 List snapshots for a session\n")
     out.push("  snapshot rm [SESSION] <NAME>                   Remove a snapshot\n")
     out.push("  reset [SESSION] <NAME>                         Rollback session to snapshot (restarts anchor)\n")
     out.push("  run [-c FILE] [--with P] [--clone URL]         One-shot: up -> enter/exec -> guaranteed down\n")
-    out.push("      [--copy PATH] [--no-net] [--network MODE] [--allow-host H]\n")
+    out.push("      [--copy PATH] [--worktree REPO [--branch BR]] [--frozen]\n")
+    out.push("      [--no-net] [--network MODE] [--allow-host H]\n")
     out.push("      [--gui] [--user SPEC] [--mode ns|nspawn|vm]\n")
     out.push("      [--memory-max SIZE] [--pids-max N] [--cpu-quota Q] [-- <CMD...>]\n")
     out.push("  cache ls [--json]                              List persistent caches and build GC roots\n")
@@ -181,7 +196,9 @@ priv fn parse_init(args: Vec<str>) -> Command fails { CliError } {
     let name: Option<str> = .None
     let template: Option<str> = .None
     let list_templates = false
-    let packages: Vec<str> = []
+    let apps: Vec<str> = []
+    let channel = "26.05"
+    let no_lock = false
     let path = "system.conf"
     let has_path = false
     let i: u64 = 1
@@ -201,10 +218,19 @@ priv fn parse_init(args: Vec<str>) -> Command fails { CliError } {
             template = .Some(v)
         } else if a == "--list-templates" {
             list_templates = true
-        } else if a == "--packages" || a == "--with" {
+        } else if a == "--apps" || a == "--packages" || a == "--with" {
             i += 1
             let v = require_value(args, i, a)?
-            push_csv(mut packages, v)
+            push_csv(mut apps, v)
+        } else if a == "--channel" {
+            i += 1
+            let v = require_value(args, i, "--channel")?
+            conf.validate_channel(v) catch {
+                e => fail usage_err(e.msg)
+            }
+            channel = v
+        } else if a == "--no-lock" {
+            no_lock = true
         } else if a.starts_with("-") {
             fail usage_err("unknown flag for init: $a")
         } else {
@@ -221,10 +247,90 @@ priv fn parse_init(args: Vec<str>) -> Command fails { CliError } {
             name: name
             template: template
             list_templates: list_templates
-            packages: packages
+            apps: apps
+            channel: channel
+            no_lock: no_lock
             path: path
         }
     }
+}
+
+priv fn parse_apps_mutation(args: Vec<str>, is_add: bool) -> Command fails { CliError } {
+    let conf_path = "system.conf"
+    let apps: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            return .Help
+        } else if a == "-c" || a == "--config" {
+            i += 1
+            conf_path = require_value(args, i, a)?
+        } else if a.starts_with("-") {
+            let label = if is_add { "add" } else { "remove" }
+            fail usage_err("unknown flag for $label: $a")
+        } else {
+            push_csv(mut apps, a)
+        }
+        i += 1
+    }
+    if apps.is_empty() {
+        let label = if is_add { "add" } else { "remove" }
+        fail usage_err("venesection $label requires at least one app name")
+    }
+    if is_add {
+        .Add { conf_path: conf_path, apps: apps }
+    } else {
+        .Remove { conf_path: conf_path, apps: apps }
+    }
+}
+
+priv fn parse_search(args: Vec<str>) -> Command fails { CliError } {
+    let query = ""
+    let has_query = false
+    let as_json = false
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            return .Help
+        } else if a == "--json" {
+            as_json = true
+        } else if a.starts_with("-") {
+            fail usage_err("unknown flag for search: $a")
+        } else {
+            if has_query {
+                query.push(" ")
+                query.push(a)
+            } else {
+                query = a.clone()
+                has_query = true
+            }
+        }
+        i += 1
+    }
+    .Search { query: query, as_json: as_json }
+}
+
+priv fn parse_build(args: Vec<str>) -> Command fails { CliError } {
+    let conf_path = "system.conf"
+    let frozen = false
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            return .Help
+        } else if a == "-c" || a == "--config" {
+            i += 1
+            conf_path = require_value(args, i, a)?
+        } else if a == "--frozen" {
+            frozen = true
+        } else {
+            fail usage_err("unknown argument for build: $a")
+        }
+        i += 1
+    }
+    .Build { conf_path: conf_path, frozen: frozen }
 }
 
 priv fn parse_conf_only(args: Vec<str>, cmd_name: str) -> str fails { CliError } {
@@ -250,6 +356,9 @@ priv fn parse_up_or_run(args: Vec<str>, is_run: bool) -> Command fails { CliErro
         extra_packages: []
         clone_url: .None
         copy_path: .None
+        worktree_path: .None
+        branch: .None
+        frozen: false
         no_net: false
         network_mode: .None
         allow_hosts: []
@@ -295,6 +404,22 @@ priv fn parse_up_or_run(args: Vec<str>, is_run: bool) -> Command fails { CliErro
         } else if a == "--copy" {
             i += 1
             opts.copy_path = .Some(require_value(args, i, "--copy")?)
+        } else if a == "--worktree" {
+            i += 1
+            let v = require_value(args, i, "--worktree")?
+            if v.is_empty() || v.starts_with("-") {
+                fail usage_err("invalid --worktree path '$v': must be non-empty and not start with '-'")
+            }
+            opts.worktree_path = .Some(v)
+        } else if a == "--branch" {
+            i += 1
+            let v = require_value(args, i, "--branch")?
+            if v.is_empty() || v.starts_with("-") {
+                fail usage_err("invalid --branch name '$v': must be non-empty and not start with '-'")
+            }
+            opts.branch = .Some(v)
+        } else if a == "--frozen" {
+            opts.frozen = true
         } else if a == "--no-net" {
             opts.no_net = true
         } else if a == "--network" {
@@ -367,6 +492,15 @@ priv fn parse_up_or_run(args: Vec<str>, is_run: bool) -> Command fails { CliErro
             fail usage_err("unknown argument for $label: $a")
         }
         i += 1
+    }
+    if opts.worktree_path.is_some() && opts.copy_path.is_some() {
+        fail usage_err("cannot combine --worktree with --copy")
+    }
+    if opts.worktree_path.is_some() && opts.clone_url.is_some() {
+        fail usage_err("cannot combine --worktree with --clone")
+    }
+    if opts.branch.is_some() && opts.worktree_path.is_none() {
+        fail usage_err("--branch requires --worktree")
     }
     if opts.no_net {
         if opts.network_mode is .Some(m) {
@@ -827,6 +961,21 @@ pub fn parse_args(args: Vec<str>) -> Command fails { CliError } {
     if cmd == "init" {
         return parse_init(args)?
     }
+    if cmd == "add" {
+        return parse_apps_mutation(args, true)?
+    }
+    if cmd == "remove" || cmd == "rm" {
+        return parse_apps_mutation(args, false)?
+    }
+    if cmd == "search" {
+        return parse_search(args)?
+    }
+    if cmd == "update" {
+        if args.len() == 2 && (args[1] == "-h" || args[1] == "--help") {
+            return .Help
+        }
+        return .Update { conf_path: parse_conf_only(args, "update")? }
+    }
     if cmd == "lock" {
         if args.len() == 2 && (args[1] == "-h" || args[1] == "--help") {
             return .Help
@@ -834,10 +983,7 @@ pub fn parse_args(args: Vec<str>) -> Command fails { CliError } {
         return .Lock { conf_path: parse_conf_only(args, "lock")? }
     }
     if cmd == "build" {
-        if args.len() == 2 && (args[1] == "-h" || args[1] == "--help") {
-            return .Help
-        }
-        return .Build { conf_path: parse_conf_only(args, "build")? }
+        return parse_build(args)?
     }
     if cmd == "up" {
         return parse_up_or_run(args, false)?
@@ -866,7 +1012,7 @@ pub fn parse_args(args: Vec<str>) -> Command fails { CliError } {
     if cmd == "ls" || cmd == "status" {
         return parse_ls(args)?
     }
-    if cmd == "down" || cmd == "destroy" || cmd == "rm" {
+    if cmd == "down" || cmd == "destroy" {
         return parse_down(args)?
     }
     if cmd == "snapshot" {
@@ -897,7 +1043,9 @@ test "cli parse subcommands and aliases" {
     match c1 {
         .Init { opts } => {
             assert opts.name == .Some("demo")
-            assert opts.packages.len() == 2
+            assert opts.apps.len() == 2
+            assert opts.channel == "26.05"
+            assert !opts.no_lock
             assert opts.path == "my.conf"
         }
         _ => assert false
@@ -1187,7 +1335,7 @@ test "cli parse init --template, -t, --list-templates, and invalid template" {
             assert opts.template == .Some("rust")
             assert !opts.list_templates
             assert opts.name == .Some("myapp")
-            assert opts.packages.len() == 2
+            assert opts.apps.len() == 2
             assert opts.path == "out.conf"
         }
         _ => assert false

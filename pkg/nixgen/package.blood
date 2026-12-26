@@ -1,7 +1,0 @@
-Package {
-    name: "nixgen"
-    caps: []
-    deps: [
-        Dep { name: "conf", source: .Path { path: "../conf" }, caps: [] }
-    ]
-}

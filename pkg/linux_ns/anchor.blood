@@ -466,10 +466,11 @@ priv fn anchor_pid1_setup(session_dir: str, cfg: AnchorConfig) needs { Linux } f
     // 4. Minimal /dev
     setup_dev(merged, cfg.gui)?
 
-    // 5. Read-only /nix/store
-    if stat_path_kind("/nix/store")? == 1 {
+    // 5. Read-only /nix/store (from Pure-Blood materialized store cache)
+    let store_src = if cfg.store_host_dir.is_empty() { "/nix/store" } else { cfg.store_host_dir.clone() }
+    if stat_path_kind(store_src)? == 1 {
         let nix_store_dst = std.path.join(merged, "nix/store")
-        bind_mount_impl("/nix/store", nix_store_dst, true, true)?
+        bind_mount_impl(store_src, nix_store_dst, true, true)?
     }
 
     // 6. Host work/ -> guest workdir
