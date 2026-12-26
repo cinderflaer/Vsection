@@ -33,6 +33,14 @@ pub struct AnchorHandle {
     pub start_ticks: u64
 }
 
+@derive(Copy, std.Eq, std.Show)
+pub struct CgroupLimits {
+    pub memory_max_bytes: Option<u64>
+    pub pids_max: Option<u64>
+    pub cpu_quota_us: Option<u64>
+    pub cpu_period_us: Option<u64>
+}
+
 pub struct ExecRequest {
     pub anchor_pid: u64
     pub anchor_start_ticks: u64
@@ -41,4 +49,5 @@ pub struct ExecRequest {
     pub program: str
     pub args: Vec<str>
     pub env: Vec<str>
+    pub cgroup_path: str
 }

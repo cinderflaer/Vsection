@@ -1,0 +1,416 @@
+namespace linux_ns
+
+pub fn parse_proc_cgroup_path(text: str) -> Option<str> {
+    let lines = text.lines()
+    for line in lines {
+        let trimmed = line.trim()
+        if trimmed.starts_with("0::") {
+            let rel = trimmed[3..trimmed.len()]
+            if rel.is_empty() || rel == "/" {
+                return .Some("/sys/fs/cgroup")
+            }
+            if !rel.starts_with("/") || rel.contains("..") {
+                return .None
+            }
+            return .Some("/sys/fs/cgroup$rel")
+        }
+    }
+    .None
+}
+
+pub fn read_proc_cgroup_path(pid: u64) -> Option<str> needs { Linux } {
+    let path = "/proc/$pid/cgroup"
+    let text = read_file_fd_text(path) catch { Error { .. } => return .None }
+    parse_proc_cgroup_path(text)
+}
+
+pub fn sanitize_systemd_unit(session_id: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("venesection-")
+    for i in 0..session_id.len() {
+        let b = session_id.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '_'
+            || b == '-'
+        if ok {
+            out.push_byte(b)
+        } else {
+            out.push_byte('-')
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "venesection-session" }
+}
+
+priv fn format_cpu_quota_pct_ns(quota_us: u64, period_us: u64) -> str {
+    if period_us == 0 {
+        return "0%"
+    }
+    let whole = (quota_us / period_us) * 100
+    let rem = quota_us % period_us
+    let frac_hundredths = (rem * 10000) / period_us
+    let extra_whole = frac_hundredths / 100
+    let hundredths = frac_hundredths % 100
+    let pct_int = whole + extra_whole
+    if hundredths == 0 {
+        return "${pct_int}%"
+    }
+    if hundredths % 10 == 0 {
+        let tenths = hundredths / 10
+        return "${pct_int}.${tenths}%"
+    }
+    if hundredths < 10 {
+        return "${pct_int}.0${hundredths}%"
+    }
+    "${pct_int}.${hundredths}%"
+}
+
+pub fn write_cgroup_procs(cgroup_path: str, pid: u64) needs { Linux } fails { Error } {
+    let procs_path = std.path.join(cgroup_path, "cgroup.procs")
+    write_file_raw(procs_path, "$pid\n")?
+}
+
+priv fn controller_present(controllers_txt: str, name: str) -> bool {
+    let parts = controllers_txt.trim().split(" ")
+    for p in parts {
+        if p == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ensure_controller_enabled(
+    cgroup_root: str,
+    child_path: str,
+    controller: str,
+) needs { Linux } fails { Error } {
+    let ctrl_path = std.path.join(child_path, "cgroup.controllers")
+    let cur = read_file_fd_text(ctrl_path) catch {
+        e => fail Error {
+            code: e.code
+            msg: "failed to read cgroup controllers at '$ctrl_path': ${e.msg}"
+        }
+    }
+    if controller_present(cur, controller) {
+        return
+    }
+    let sub_path = std.path.join(cgroup_root, "cgroup.subtree_control")
+    write_file_raw(sub_path, "+$controller\n") catch {
+        e => fail Error {
+            code: e.code
+            msg: "failed to enable cgroup v2 controller '+$controller' in '$sub_path': ${e.msg}"
+        }
+    }
+    let after = read_file_fd_text(ctrl_path) catch {
+        e => fail Error {
+            code: e.code
+            msg: "failed to verify cgroup controllers at '$ctrl_path': ${e.msg}"
+        }
+    }
+    if !controller_present(after, controller) {
+        fail Error {
+            code: -1
+            msg: "cgroup v2 controller '$controller' is not available in '$child_path'"
+        }
+    }
+}
+
+pub fn create_direct_cgroup(
+    cgroup_root: str,
+    session_id: str,
+    limits: CgroupLimits,
+) -> str needs { Linux } fails { Error } {
+    if cgroup_root.is_empty() || !cgroup_root.starts_with("/") {
+        fail Error { code: -1, msg: "invalid VENESECTION_CGROUP_ROOT '$cgroup_root': must be an absolute path" }
+    }
+    if session_id.is_empty() || session_id.contains("/") || session_id.contains("..") {
+        fail Error { code: -1, msg: "invalid session id for cgroup: '$session_id'" }
+    }
+    let unit = sanitize_systemd_unit(session_id)
+    let child_path = std.path.join(cgroup_root, unit)
+    provide { std.mem.Arena } {
+        let cchild = cstr_or_err(child_path)?
+        let _ = Linux.mkdir(cchild, 0o755) catch {
+            e => fail errno_error("mkdir($child_path)", e)
+        }
+    }
+
+    if limits.memory_max_bytes is .Some(bytes) {
+        ensure_controller_enabled(cgroup_root, child_path, "memory") catch {
+            err => {
+                remove_cgroup_best_effort(child_path)
+                fail err
+            }
+        }
+        let mem_file = std.path.join(child_path, "memory.max")
+        write_file_raw(mem_file, "$bytes\n") catch {
+            err => {
+                remove_cgroup_best_effort(child_path)
+                fail err
+            }
+        }
+    }
+
+    if limits.pids_max is .Some(pids) {
+        ensure_controller_enabled(cgroup_root, child_path, "pids") catch {
+            err => {
+                remove_cgroup_best_effort(child_path)
+                fail err
+            }
+        }
+        let pids_file = std.path.join(child_path, "pids.max")
+        write_file_raw(pids_file, "$pids\n") catch {
+            err => {
+                remove_cgroup_best_effort(child_path)
+                fail err
+            }
+        }
+    }
+
+    if limits.cpu_quota_us is .Some(quota_us) {
+        let period_us = limits.cpu_period_us ?? 100000
+        ensure_controller_enabled(cgroup_root, child_path, "cpu") catch {
+            err => {
+                remove_cgroup_best_effort(child_path)
+                fail err
+            }
+        }
+        let cpu_file = std.path.join(child_path, "cpu.max")
+        write_file_raw(cpu_file, "$quota_us $period_us\n") catch {
+            err => {
+                remove_cgroup_best_effort(child_path)
+                fail err
+            }
+        }
+    }
+
+    child_path
+}
+
+pub fn remove_cgroup_best_effort(cgroup_path: str) needs { Linux } {
+    if cgroup_path.is_empty() {
+        return
+    }
+    provide { std.mem.Arena } {
+        let cpath = cstr_or_err(cgroup_path) catch { Error { .. } => return }
+        let _ = Linux.rmdir(cpath) catch { std.os.Errno { .. } => 0i32 }
+    }
+}
+
+pub fn verify_cgroup_limits(cgroup_path: str, limits: CgroupLimits) needs { Linux } fails { Error } {
+    if limits.memory_max_bytes.is_some() {
+        let p = std.path.join(cgroup_path, "memory.max")
+        let val = read_file_fd_text(p) catch {
+            e => fail Error { code: e.code, msg: "memory controller unavailable at '$p': ${e.msg}" }
+        }
+        if val.trim() == "max" {
+            fail Error { code: -1, msg: "memory limit was not enforced by host cgroup ($p is 'max')" }
+        }
+    }
+    if limits.pids_max.is_some() {
+        let p = std.path.join(cgroup_path, "pids.max")
+        let val = read_file_fd_text(p) catch {
+            e => fail Error { code: e.code, msg: "pids controller unavailable at '$p': ${e.msg}" }
+        }
+        if val.trim() == "max" {
+            fail Error { code: -1, msg: "pids limit was not enforced by host cgroup ($p is 'max')" }
+        }
+    }
+    if limits.cpu_quota_us.is_some() {
+        let p = std.path.join(cgroup_path, "cpu.max")
+        let val = read_file_fd_text(p) catch {
+            e => fail Error { code: e.code, msg: "cpu controller unavailable at '$p': ${e.msg}" }
+        }
+        if val.trim().starts_with("max ") {
+            fail Error { code: -1, msg: "cpu quota was not enforced by host cgroup ($p is '${val.trim()}')" }
+        }
+    }
+}
+
+priv fn find_systemd_run(env: Vec<str>) -> str needs { Linux } fails { Error } {
+    let resolved = resolve_program_in_env("systemd-run", env)
+    if (stat_path_kind(resolved) catch { Error { .. } => 0u8 }) == 2 {
+        return resolved
+    }
+    let fallbacks = [
+        "/run/current-system/sw/bin/systemd-run",
+        "/usr/bin/systemd-run",
+        "/bin/systemd-run",
+    ]
+    for fb in fallbacks {
+        if (stat_path_kind(fb) catch { Error { .. } => 0u8 }) == 2 {
+            return fb.clone()
+        }
+    }
+    fail Error {
+        code: std.os.ENOENT
+        msg: "[limits] requires either a delegated cgroup v2 root (VENESECTION_CGROUP_ROOT) or 'systemd-run --user --scope', but systemd-run was not found"
+    }
+}
+
+pub struct SystemdAnchorRequest {
+    pub exe_path: str
+    pub session_dir: str
+    pub cfg_path: str
+    pub session_id: str
+    pub limits: CgroupLimits
+    pub env: Vec<str>
+}
+
+pub fn spawn_anchor_systemd(req: SystemdAnchorRequest) -> AnchorHandle needs { Linux } fails { Error } {
+    let systemd_run = find_systemd_run(req.env)?
+    let unit = sanitize_systemd_unit(req.session_id)
+
+    let cmd_args: Vec<str> = [
+        systemd_run.clone(),
+        "--user",
+        "--scope",
+        "-q",
+        "--unit=$unit",
+        "-p",
+        "Delegate=yes",
+    ]
+    if req.limits.memory_max_bytes is .Some(bytes) {
+        cmd_args.push("-p")
+        cmd_args.push("MemoryMax=$bytes")
+    }
+    if req.limits.pids_max is .Some(pids) {
+        cmd_args.push("-p")
+        cmd_args.push("TasksMax=$pids")
+    }
+    if req.limits.cpu_quota_us is .Some(quota_us) {
+        let period_us = req.limits.cpu_period_us ?? 100000
+        if period_us != 100000 {
+            cmd_args.push("-p")
+            cmd_args.push("CPUQuotaPeriodSec=${period_us}us")
+        }
+        let pct = format_cpu_quota_pct_ns(quota_us, period_us)
+        cmd_args.push("-p")
+        cmd_args.push("CPUQuota=$pct")
+    }
+    cmd_args.push("--")
+    cmd_args.push(req.exe_path.clone())
+    cmd_args.push("__anchor")
+    cmd_args.push(req.session_dir.clone())
+    cmd_args.push(req.cfg_path.clone())
+    cmd_args.push("1")
+
+    let out_fds = Vec.filled<i32>(2, -1)
+    let _ = Linux.pipe(mut out_fds) catch {
+        e => fail errno_error("pipe(systemd_out)", e)
+    }
+    let err_fds = Vec.filled<i32>(2, -1)
+    let _ = Linux.pipe(mut err_fds) catch {
+        e => {
+            close_quiet(out_fds[0])
+            close_quiet(out_fds[1])
+            fail errno_error("pipe(systemd_err)", e)
+        }
+    }
+    let _ = Linux.fcntl(out_fds[0], F_SETFD, FD_CLOEXEC) catch { std.os.Errno { .. } => 0i32 }
+    let _ = Linux.fcntl(err_fds[0], F_SETFD, FD_CLOEXEC) catch { std.os.Errno { .. } => 0i32 }
+
+    let pid = Linux.fork() catch {
+        e => {
+            close_quiet(out_fds[0])
+            close_quiet(out_fds[1])
+            close_quiet(err_fds[0])
+            close_quiet(err_fds[1])
+            fail errno_error("fork(systemd-run)", e)
+        }
+    }
+
+    if pid == 0 {
+        close_quiet(out_fds[0])
+        close_quiet(err_fds[0])
+        let _ = Linux.setsid() catch { std.os.Errno { .. } => 0i32 }
+        provide { std.mem.Arena } {
+            let null_res = try Linux.open(c"/dev/null", O_RDONLY, 0)
+            if null_res is .Ok(devnull) {
+                let _ = Linux.dup2(devnull, 0) catch { std.os.Errno { .. } => 0i32 }
+                if devnull > 2 {
+                    close_quiet(devnull)
+                }
+            }
+            let _ = Linux.dup2(out_fds[1], 1) catch { std.os.Errno { .. } => 0i32 }
+            let _ = Linux.dup2(err_fds[1], 2) catch { std.os.Errno { .. } => 0i32 }
+            if out_fds[1] > 2 {
+                close_quiet(out_fds[1])
+            }
+            if err_fds[1] > 2 {
+                close_quiet(err_fds[1])
+            }
+
+            let cexe = std.ffi.CStr.from_str(systemd_run) catch {
+                std.Malformed { .. } => {
+                    Linux.exit_raw(127)
+                    c""
+                }
+            }
+            let argv: Vec<u64> = []
+            for a in cmd_args {
+                let ca = std.ffi.CStr.from_str(a) catch { std.Malformed { .. } => c"" }
+                argv.push(std.ffi.CStr.as_ptr(ca))
+            }
+            argv.push(0)
+
+            let envp: Vec<u64> = []
+            for e in req.env {
+                let ce = std.ffi.CStr.from_str(e) catch { std.Malformed { .. } => c"" }
+                envp.push(std.ffi.CStr.as_ptr(ce))
+            }
+            envp.push(0)
+
+            defer keep(argv)
+            defer keep(envp)
+            let _ = Linux.execve(cexe, argv, envp) catch { std.os.Errno { .. } => 0i32 }
+            let _ = try_write_all_fd(2, std.bytes.of_str("execve systemd-run failed\n"))
+            Linux.exit_raw(127)
+        }
+    }
+
+    close_quiet(out_fds[1])
+    close_quiet(err_fds[1])
+    let stdout_txt = read_all_fd(out_fds[0], 4096) catch {
+        e => {
+            close_quiet(out_fds[0])
+            close_quiet(err_fds[0])
+            let _ = waitpid_blocking(pid) catch { Error { .. } => 0i32 }
+            fail Error { code: e.code, msg: "failed reading systemd-run stdout: ${e.msg}" }
+        }
+    }
+    close_quiet(out_fds[0])
+    let stderr_res = try read_all_fd(err_fds[0], 4096)
+    let stderr_txt = match stderr_res {
+        .Ok(s) => s
+        .Err(e) => e.msg
+    }
+    close_quiet(err_fds[0])
+    let st = waitpid_blocking(pid) catch { Error { .. } => 0i32 }
+    let code = wait_status_to_exit_code(st)
+
+    if stdout_txt.trim().starts_with("OK:") {
+        return parse_anchor_ready_line(stdout_txt)?
+    }
+    let err_detail = stderr_txt.trim()
+    let out_detail = stdout_txt.trim()
+    if !out_detail.is_empty() {
+        fail Error {
+            code: -1
+            msg: "systemd-run --user --scope failed (exit $code): $out_detail $err_detail"
+        }
+    }
+    if !err_detail.is_empty() {
+        fail Error {
+            code: -1
+            msg: "systemd-run --user --scope failed (exit $code): $err_detail"
+        }
+    }
+    fail Error {
+        code: -1
+        msg: "systemd-run --user --scope failed (exit $code) without anchor readiness output"
+    }
+}

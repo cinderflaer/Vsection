@@ -408,5 +408,135 @@ test "render_default_toml and scratch_config round-trip" {
     assert cfg.nix.rev == VALID_REV
     assert cfg.nix.nar_hash == VALID_HASH
     assert cfg.devtools.len() == 3
+    assert !cfg.limits.has_any()
     require_locked(cfg)?
+}
+
+test "parse [limits] valid memory_max, pids_max, cpu_quota and env_id invariance" {
+    assert parse_memory_size("512")? == 512
+    assert parse_memory_size("512B")? == 512
+    assert parse_memory_size("1024K")? == 1024 * 1024
+    assert parse_memory_size("2KiB")? == 2048
+    assert parse_memory_size("2KB")? == 2000
+    assert parse_memory_size("512M")? == 512 * 1024 * 1024
+    assert parse_memory_size("512MiB")? == 512 * 1024 * 1024
+    assert parse_memory_size("512MB")? == 512 * 1000 * 1000
+    assert parse_memory_size("2G")? == 2 * 1024 * 1024 * 1024
+    assert parse_memory_size("2GB")? == 2 * 1000 * 1000 * 1000
+    assert parse_memory_size("4GiB")? == 4 * 1024 * 1024 * 1024
+    assert parse_memory_size("1T")? == 1024 * 1024 * 1024 * 1024
+    assert parse_memory_size("1TB")? == 1000 * 1000 * 1000 * 1000
+    assert parse_memory_size("1TiB")? == 1024 * 1024 * 1024 * 1024
+
+    assert parse_pids_max(1)? == 1
+    assert parse_pids_max(256)? == 256
+    assert parse_pids_max_str("64")? == 64
+
+    let (q1, p1) = parse_cpu_quota("50%")?
+    assert q1 == 50000
+    assert p1 == 100000
+    assert format_cpu_quota_pct(q1, p1) == "50%"
+
+    let (q2, p2) = parse_cpu_quota("200%")?
+    assert q2 == 200000
+    assert p2 == 100000
+    assert format_cpu_quota_pct(q2, p2) == "200%"
+
+    let (q3, p3) = parse_cpu_quota("25.5%")?
+    assert q3 == 25500
+    assert p3 == 100000
+    assert format_cpu_quota_pct(q3, p3) == "25.5%"
+
+    let (q4, p4) = parse_cpu_quota("50000 100000")?
+    assert q4 == 50000
+    assert p4 == 100000
+
+    let (q5, p5) = parse_cpu_quota("15000 50000")?
+    assert q5 == 15000
+    assert p5 == 50000
+    assert format_cpu_quota_pct(q5, p5) == "30%"
+
+    let base_toml = """
+    [system]
+    name = "limtest"
+    [nix]
+    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
+    rev = "0123456789abcdef0123456789abcdef01234567"
+    nar_hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    """
+    let lim_toml = """
+    [system]
+    name = "limtest"
+    [nix]
+    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
+    rev = "0123456789abcdef0123456789abcdef01234567"
+    nar_hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    [limits]
+    memory_max = "2G"
+    pids_max = 128
+    cpu_quota = "150%"
+    """
+    let cfg_base = parse(base_toml)?
+    let cfg_lim = parse(lim_toml)?
+    assert !cfg_base.limits.has_any()
+    assert cfg_lim.limits.has_any()
+    assert cfg_lim.limits.memory_max_bytes == .Some(2 * 1024 * 1024 * 1024)
+    assert cfg_lim.limits.pids_max == .Some(128)
+    assert cfg_lim.limits.cpu_quota_us == .Some(150000)
+    assert cfg_lim.limits.cpu_period_us == .Some(100000)
+    assert compute_env_id(cfg_base) == compute_env_id(cfg_lim)
+}
+
+test "parse [limits] rejects invalid values and unknown keys" {
+    let bad_mem = ["", "0", "0M", "-1G", "2X", "M", "10G ", " 10G", "99999999999999999999999G", "1.5G"]
+    for s in bad_mem {
+        assert (try parse_memory_size(s)).is_err()
+    }
+
+    assert (try parse_pids_max(0)).is_err()
+    assert (try parse_pids_max(-10)).is_err()
+    let bad_pids = ["", "0", "-1", "abc", "12 ", "99999999999999999999999"]
+    for s in bad_pids {
+        assert (try parse_pids_max_str(s)).is_err()
+    }
+
+    let bad_cpu = [
+        "",
+        "0%",
+        "0.0%",
+        "-50%",
+        "%",
+        "25.55%",
+        "25.%",
+        ".5%",
+        "1.2.3%",
+        "50",
+        "0 100000",
+        "50000 0",
+        "50000 100000 10",
+        "abc def",
+    ]
+    for s in bad_cpu {
+        assert (try parse_cpu_quota(s)).is_err()
+    }
+
+    let unknown_key = """
+    [system]
+    name = "badlim"
+    [nix]
+    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
+    [limits]
+    swap_max = "1G"
+    """
+    assert (try parse(unknown_key)).is_err()
+
+    let bad_pids_type = """
+    [system]
+    name = "badlim2"
+    [nix]
+    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
+    [limits]
+    pids_max = "64"
+    """
+    assert (try parse(bad_pids_type)).is_err()
 }

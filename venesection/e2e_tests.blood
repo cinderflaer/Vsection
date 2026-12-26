@@ -19,6 +19,12 @@ priv fn build_test_env(state_dir: str, cache_dir: str, home_dir: str) -> Vec<str
     if std.sys.Env.var("SSL_CERT_FILE") is .Some(cert2) {
         out.push("SSL_CERT_FILE=$cert2")
     }
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(xrt) {
+        out.push("XDG_RUNTIME_DIR=$xrt")
+    }
+    if std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") is .Some(dbus) {
+        out.push("DBUS_SESSION_BUS_ADDRESS=$dbus")
+    }
     out
 }
 
@@ -127,6 +133,7 @@ test "guest env sanitization removes host BASH_ENV and applies custom env" {
             env_keys: ["LANG", "MY_VAR"]
             env_vals: ["en_US.UTF-8", "hello"]
             cache_keys: []
+            cgroup_path: ""
         }
         let env = build_guest_env(rec)
         assert env.contains("HOME=/root")
@@ -702,6 +709,71 @@ test "live e2e full suite against release binary" {
         assert exit_code_of(deep_run) == 0
         assert deep_run.stdout.trim() == "DEEP_SOCK_OK"
         assert dir_entry_count(std.path.join(deep_state, "sessions")) == 0
+
+        // 6e. Rootless cgroups v2 [limits] enforced via systemd-run --user --scope (when available)
+        let has_systemd_run = std.sys.Fs.exists("/run/current-system/sw/bin/systemd-run") catch { std.sys.IoError { .. } => false }
+        let has_user_rt = std.sys.Env.var("XDG_RUNTIME_DIR").is_some()
+        if has_systemd_run && has_user_rt {
+            let lim_conf = std.path.join(work_proj, "limits.conf")
+            let lim_toml = conf_text.clone()
+            lim_toml.push("\n[limits]\nmemory_max = \"256M\"\npids_max = 64\ncpu_quota = \"100%\"\n")
+            write_file_str(lim_conf, lim_toml)
+
+            let up_lim = run_bin(bin, ["up", "-c", lim_conf.clone(), "--name", "cg_lim_test"], work_proj, env)
+            assert_cmd_ok("up with [limits]", up_lim)
+
+            let rec_json_path = std.path.join(state_dir, "sessions/cg_lim_test/session.json")
+            let rec_raw = read_file_str(rec_json_path)
+            let rec_lim = state.decode_session(rec_raw) catch {
+                state.Error { .. } => {
+                    assert false
+                    return
+                }
+            }
+            assert !rec_lim.cgroup_path.is_empty()
+            assert rec_lim.cgroup_path.starts_with("/sys/fs/cgroup/")
+
+            // Verify host cgroup v2 controller files contain the configured limits.
+            let mem_txt = read_file_str(std.path.join(rec_lim.cgroup_path, "memory.max")).trim()
+            let pids_txt = read_file_str(std.path.join(rec_lim.cgroup_path, "pids.max")).trim()
+            let cpu_txt = read_file_str(std.path.join(rec_lim.cgroup_path, "cpu.max")).trim()
+            assert mem_txt == "268435456"
+            assert pids_txt == "64"
+            assert cpu_txt == "100000 100000"
+
+            // Verify exec runs INSIDE the session's cgroup.
+            let ex_cg = run_bin(bin, ["exec", "cg_lim_test", "--", "cat", "/proc/self/cgroup"], work_proj, env)
+            assert_cmd_ok("exec /proc/self/cgroup", ex_cg)
+            let cg_rel = rec_lim.cgroup_path["/sys/fs/cgroup".len()..rec_lim.cgroup_path.len()]
+            assert ex_cg.stdout.trim() == "0::$cg_rel"
+
+            let down_lim = run_bin(bin, ["down", "cg_lim_test"], work_proj, env)
+            assert_cmd_ok("down cg_lim_test", down_lim)
+
+            // Verify CLI overrides on `run` work cleanly and tear down with zero leaks.
+            let run_lim = run_bin(
+                bin,
+                [
+                    "run",
+                    "-c",
+                    main_conf.clone(),
+                    "--memory-max",
+                    "256M",
+                    "--pids-max",
+                    "32",
+                    "--cpu-quota",
+                    "50%",
+                    "--",
+                    "cat",
+                    "/proc/self/cgroup",
+                ],
+                work_proj,
+                env,
+            )
+            assert_cmd_ok("run with CLI limits", run_lim)
+            assert run_lim.stdout.contains("venesection-")
+            assert dir_entry_count(std.path.join(state_dir, "sessions")) == 0
+        }
 
         // Report informational warm timings (no wall-clock assertions!)
         let timing_msg = "E2E TIMINGS (ms): warm_build=$warm_build_ms warm_up=$warm_up_ms warm_exec=$warm_exec_ms warm_down=$warm_down_ms warm_run=$warm_run_ms\n"

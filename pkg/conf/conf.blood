@@ -57,6 +57,33 @@ pub struct EnvEntry {
     pub value: str
 }
 
+@derive(Copy, std.Eq, std.Show)
+pub struct ResourceLimits {
+    pub memory_max_bytes: Option<u64>
+    pub pids_max: Option<u64>
+    pub cpu_quota_us: Option<u64>
+    pub cpu_period_us: Option<u64>
+}
+
+pub fn empty_limits() -> ResourceLimits {
+    ResourceLimits {
+        memory_max_bytes: .None
+        pids_max: .None
+        cpu_quota_us: .None
+        cpu_period_us: .None
+    }
+}
+
+pub fn has_any_limits(limits: ResourceLimits) -> bool {
+    limits.memory_max_bytes.is_some()
+        || limits.pids_max.is_some()
+        || limits.cpu_quota_us.is_some()
+}
+
+pub fn ResourceLimits.has_any(limits: ResourceLimits) -> bool {
+    has_any_limits(limits)
+}
+
 @derive(std.Eq, std.Show)
 pub struct SystemConf {
     pub name: str
@@ -73,6 +100,7 @@ pub struct SystemConf {
     pub on_create: Vec<str>
     pub caches: Vec<CacheSpec>
     pub mounts: Vec<MountSpec>
+    pub limits: ResourceLimits
 }
 
 @derive(std.Eq, std.Show)
@@ -185,7 +213,7 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
     check_allowed_keys(
         root,
         "root",
-        ["system", "nix", "env", "packages", "flake", "setup", "cache", "mount"],
+        ["system", "nix", "env", "packages", "flake", "setup", "cache", "mount", "limits"],
     )?
 
     // [system]
@@ -369,6 +397,38 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
         }
     }
 
+    // [limits]
+    let limits = empty_limits()
+    if root.get("limits") is .Some(lim_tbl) {
+        check_allowed_keys(lim_tbl, "limits", ["memory_max", "pids_max", "cpu_quota"])?
+        if lim_tbl.get("memory_max") is .Some(mem_val) {
+            match mem_val {
+                .Str { v } => {
+                    limits.memory_max_bytes = .Some(parse_memory_size(v)?)
+                }
+                _ => fail err("expected string for 'limits.memory_max' (e.g. \"2G\")"),
+            }
+        }
+        if lim_tbl.get("pids_max") is .Some(pids_val) {
+            match pids_val {
+                .Int { v } => {
+                    limits.pids_max = .Some(parse_pids_max(v)?)
+                }
+                _ => fail err("expected integer for 'limits.pids_max'"),
+            }
+        }
+        if lim_tbl.get("cpu_quota") is .Some(cpu_val) {
+            match cpu_val {
+                .Str { v } => {
+                    let (q, p) = parse_cpu_quota(v)?
+                    limits.cpu_quota_us = .Some(q)
+                    limits.cpu_period_us = .Some(p)
+                }
+                _ => fail err("expected string for 'limits.cpu_quota' (e.g. \"150%\" or \"50000 100000\")"),
+            }
+        }
+    }
+
     // Verify no duplicate or overlapping guest mount targets across workdir, caches, mounts
     let all_targets: Vec<str> = [workdir.clone()]
     for c in caches {
@@ -394,6 +454,7 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
         on_create,
         caches,
         mounts,
+        limits,
     }
 }
 
@@ -512,6 +573,7 @@ pub fn scratch_config(
         on_create: [],
         caches: [],
         mounts: [],
+        limits: empty_limits(),
     }
 }
 

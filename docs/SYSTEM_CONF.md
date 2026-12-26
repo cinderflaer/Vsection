@@ -50,6 +50,13 @@ target = "/root/.cargo"         # absolute guest path (not reserved system roots
 ttl = "14d"                     # positive Ns / Nm / Nh / Nd / Nw or "forever"
 scope = "shared"                # "shared" (longest TTL wins across projects) or "project" (default)
 
+# Optional resource limits enforced via rootless cgroups v2
+# (uses VENESECTION_CGROUP_ROOT if set, else systemd-run --user --scope)
+# [limits]
+# memory_max = "2G"             # B, K/KiB, M/MiB, G/GiB, T/TiB (base-1024), KB/MB/GB/TB (base-1000), or raw bytes
+# pids_max = 256                # positive integer >= 1
+# cpu_quota = "150%"            # positive percentage ("50%", "150%", "25.5%") or "<quota_us> <period_us>"
+
 # Optional explicit host bind mounts (NONE by default)
 # [[mount]]
 # host = "~/.gitconfig"         # directory, regular file, or Unix domain socket
@@ -61,7 +68,8 @@ scope = "shared"                # "shared" (longest TTL wins across projects) or
 ## Validation & Reproducibility Rules
 
 - **No silent drift:** `build`, `up`, and `run` refuse any `system.conf` lacking a 40-lowercase-hex `[nix].rev`, a `sha256-` `[nix].nar_hash`, or pins on any `[[flake]]` entry. Run `venesection lock` to update pins inline while preserving comments and formatting.
-- **Canonical `env_id`:** 16 lowercase hex chars from BLAKE3 over `(base, nix.rev, nix.nar_hash, sorted devtools, sorted flakes)`. Two projects with the same inputs share one `/nix/store` GC root (`0.98 ms` warm hit) while keeping isolated per-session `/etc/{hosts,passwd,profile}`.
+- **Canonical `env_id`:** 16 lowercase hex chars from BLAKE3 over `(base, nix.rev, nix.nar_hash, sorted devtools, sorted flakes)`. Two projects with the same inputs share one `/nix/store` GC root (`0.98 ms` warm hit) while keeping isolated per-session `/etc/{hosts,passwd,profile}`. `[limits]` does **not** affect `env_id`.
+- **Resource limits (`[limits]`):** When omitted, session creation uses the zero-overhead in-memory `spawn_anchor_direct` path. When set, Venesection enforces limits via direct delegated cgroup v2 (`VENESECTION_CGROUP_ROOT`) or `systemd-run --user --scope` and fails explicitly if neither backend or a requested controller is available.
 - **Reserved guest targets:** `workdir`, `cache.target`, and `mount.target` cannot equal `/`, `/proc`, `/dev`, `/sys`, `/nix`, `/nix/store`, `/tmp`, or `/run`, cannot sit under `/proc/`, `/dev/`, `/sys/`, or `/nix/store/`, and cannot overlap each other. Subpaths under `/tmp/*` and `/run/*` are allowed.
 - **Cache TTL semantics:** `ttl` must be strictly positive (`> 0`) or `"forever"`. Ephemeral directories simply omit `[[cache]]`. When two projects declare the same `scope = "shared"` cache name with different TTLs, the **longest TTL wins** (`"forever"` beats any finite duration). Active sessions always protect their bound caches and GC roots from `cache prune`.
 

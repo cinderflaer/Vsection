@@ -34,6 +34,9 @@
 | `--copy <PATH>` | `up`, `run` | Copy local file or directory into disposable `<session>/work` (Btrfs `FICLONE` CoW reflink; host original untouched; preserves symlinks & executable bits) |
 | `--no-net` | `up`, `run` | Isolate network namespace (`CLONE_NEWNET`, loopback-only) |
 | `--gui` | `up`, `run` | Bind-mount host Wayland socket (`$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY` → `/run/venesection-wayland`) and `/dev/dri` if present |
+| `--memory-max <SIZE>` | `up`, `run` | Cap session memory via rootless cgroups v2 (e.g. `256M`, `2G`, `512MB`, raw bytes) |
+| `--pids-max <N>` | `up`, `run` | Cap session PID/task count via rootless cgroups v2 (positive integer `>= 1`) |
+| `--cpu-quota <QUOTA>` | `up`, `run` | Cap session CPU bandwidth via rootless cgroups v2 (e.g. `50%`, `150%`, `25.5%`, or `"50000 100000"`) |
 | `--keep-on-fail` | `up` | Keep session alive for debugging if a `[setup].on_create` command exits non-zero (default: atomic rollback + wipe) |
 | `--print-path` | `up` | Print only the absolute host `work/` path on stdout (for `WORK=$(venesection up --print-path)`) |
 
@@ -50,5 +53,6 @@ When `[SESSION]` is omitted on `enter`, `exec`, `path`, `diff`, `export`, or `do
 | :--- | :--- | :--- |
 | `VENESECTION_STATE_DIR` | `${XDG_STATE_HOME:-~/.local/state}/venesection` | Root directory for active sessions (`sessions/<id>/`) |
 | `VENESECTION_CACHE_DIR` | `${XDG_CACHE_HOME:-~/.cache}/venesection` | Root directory for `builds/`, `gc-roots/`, and `caches/` |
+| `VENESECTION_CGROUP_ROOT` | *(unset)* | Optional delegated cgroup v2 directory for `[limits]` (uses `systemd-run --user --scope` when unset) |
 | `VENESECTION_BIN` | `target/venesection` | Binary path used by live E2E tests in `venesection/e2e_tests.blood` |
 | `XDG_CONFIG_HOME` | `~/.config` | Checked for `<dir>/venesection/default.conf` in zero-config scratch mode |

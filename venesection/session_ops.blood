@@ -221,6 +221,16 @@ pub fn resolve_config_for_session(
     if opts.gui {
         cfg.gui = true
     }
+    if opts.memory_max is .Some(m) {
+        cfg.limits.memory_max_bytes = .Some(m)
+    }
+    if opts.pids_max is .Some(p) {
+        cfg.limits.pids_max = .Some(p)
+    }
+    if opts.cpu_quota_us is .Some(q) {
+        cfg.limits.cpu_quota_us = .Some(q)
+        cfg.limits.cpu_period_us = opts.cpu_period_us
+    }
 
     ResolvedConfig { cfg: cfg, conf_path: resolved.conf_path }
 }
@@ -328,9 +338,40 @@ pub fn destroy_session_by_record(
     linux_ns.stop_anchor(sock_path, rec.anchor_pid, rec.anchor_start_ticks) catch {
         e => fail cli_err("failed to stop anchor for '${rec.id}': ${e.msg}")
     }
+    if !rec.cgroup_path.is_empty() {
+        linux_ns.remove_cgroup_best_effort(rec.cgroup_path)
+    }
     let sdir = state.session_dir(layout, rec.id)
     linux_ns.wipe_dir_safe(sdir) catch {
         e => fail cli_err("failed to wipe session dir '$sdir': ${e.msg}")
+    }
+}
+
+priv fn systemd_env_from_host() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let keys = ["PATH", "HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"]
+    for k in keys {
+        if std.sys.Env.var(k) is .Some(v) {
+            if !v.is_empty() {
+                out.push("$k=$v")
+            }
+        }
+    }
+    out
+}
+
+priv fn remove_file_quiet(path: str) needs { std.sys.Fs } {
+    let res = try std.sys.Fs.remove(path)
+    if res is .Err(_) {
+        return
+    }
+}
+
+priv fn rollback_stop_anchor(layout: state.Layout, session_id: str, pid: u64, start_ticks: u64) needs { linux_ns.Linux } {
+    let sock_path = state.session_sock_path(layout, session_id)
+    let res = try linux_ns.stop_anchor(sock_path, pid, start_ticks)
+    if res is .Err(_) {
+        return
     }
 }
 
@@ -483,7 +524,8 @@ pub fn create_session(
         .None
     }
 
-    // 8. Spawn the namespace anchor directly in memory (zero anchor.json write, zero self re-exec).
+    // 8. Spawn the namespace anchor.
+    //    When no [limits] are set, keep the zero-overhead in-memory spawn_anchor_direct fast path.
     let anchor_cfg = linux_ns.AnchorConfig {
         session_dir: sdir.clone()
         rootfs_path: rootfs_path.clone()
@@ -497,10 +539,103 @@ pub fn create_session(
         caches: ensured_caches.mounts
         mounts: bind_mounts
     }
-    let handle = linux_ns.spawn_anchor_direct(sdir, anchor_cfg) catch {
-        e => {
-            rollback_wipe_dir(sdir)
-            fail cli_err("failed to start session anchor: ${e.msg}")
+
+    let cgroup_path = ""
+    let handle = if !cfg.limits.has_any() {
+        linux_ns.spawn_anchor_direct(sdir, anchor_cfg) catch {
+            e => {
+                rollback_wipe_dir(sdir)
+                fail cli_err("failed to start session anchor: ${e.msg}")
+            }
+        }
+    } else {
+        let cg_limits = linux_ns.CgroupLimits {
+            memory_max_bytes: cfg.limits.memory_max_bytes
+            pids_max: cfg.limits.pids_max
+            cpu_quota_us: cfg.limits.cpu_quota_us
+            cpu_period_us: cfg.limits.cpu_period_us
+        }
+        let cg_root_opt = std.sys.Env.var("VENESECTION_CGROUP_ROOT")
+        let use_direct = if cg_root_opt is .Some(r) { !r.is_empty() } else { false }
+        if use_direct {
+            let cg_root = cg_root_opt ?? ""
+            let cg_dir = linux_ns.create_direct_cgroup(cg_root, session_id, cg_limits) catch {
+                e => {
+                    rollback_wipe_dir(sdir)
+                    fail cli_err("failed to create cgroup v2 under '$cg_root': ${e.msg}")
+                }
+            }
+            let h = linux_ns.spawn_anchor_direct(sdir, anchor_cfg) catch {
+                e => {
+                    linux_ns.remove_cgroup_best_effort(cg_dir)
+                    rollback_wipe_dir(sdir)
+                    fail cli_err("failed to start session anchor: ${e.msg}")
+                }
+            }
+            linux_ns.write_cgroup_procs(cg_dir, h.pid) catch {
+                e => {
+                    rollback_stop_anchor(layout, session_id, h.pid, h.start_ticks)
+                    linux_ns.remove_cgroup_best_effort(cg_dir)
+                    rollback_wipe_dir(sdir)
+                    fail cli_err("failed to move anchor PID ${h.pid} into cgroup '$cg_dir': ${e.msg}")
+                }
+            }
+            cgroup_path = linux_ns.read_proc_cgroup_path(h.pid) ?? cg_dir.clone()
+            linux_ns.verify_cgroup_limits(cgroup_path, cg_limits) catch {
+                e => {
+                    rollback_stop_anchor(layout, session_id, h.pid, h.start_ticks)
+                    linux_ns.remove_cgroup_best_effort(cg_dir)
+                    rollback_wipe_dir(sdir)
+                    fail cli_err("cgroup v2 limit verification failed: ${e.msg}")
+                }
+            }
+            h
+        } else {
+            let exe_path = std.sys.Fs.resolve("/proc/self/exe") catch {
+                e => {
+                    rollback_wipe_dir(sdir)
+                    fail cli_err("failed to resolve /proc/self/exe for systemd-run: ${e.kind}")
+                }
+            }
+            let anchor_cfg_path = std.path.join(sdir, "anchor.json")
+            write_str_atomic(anchor_cfg_path, std.json.encode(anchor_cfg)) catch {
+                e => {
+                    rollback_wipe_dir(sdir)
+                    fail e
+                }
+            }
+            let sd_req = linux_ns.SystemdAnchorRequest {
+                exe_path: exe_path
+                session_dir: sdir.clone()
+                cfg_path: anchor_cfg_path.clone()
+                session_id: session_id.clone()
+                limits: cg_limits
+                env: systemd_env_from_host()
+            }
+            let h = linux_ns.spawn_anchor_systemd(sd_req) catch {
+                e => {
+                    remove_file_quiet(anchor_cfg_path)
+                    rollback_wipe_dir(sdir)
+                    fail cli_err("failed to start cgroup-limited session anchor: ${e.msg}")
+                }
+            }
+            remove_file_quiet(anchor_cfg_path)
+            let cg_opt = linux_ns.read_proc_cgroup_path(h.pid)
+            let .Some(cg_dir) = cg_opt else {
+                rollback_stop_anchor(layout, session_id, h.pid, h.start_ticks)
+                rollback_wipe_dir(sdir)
+                fail cli_err("failed to read cgroup v2 path from /proc/${h.pid}/cgroup")
+            }
+            linux_ns.verify_cgroup_limits(cg_dir, cg_limits) catch {
+                e => {
+                    rollback_stop_anchor(layout, session_id, h.pid, h.start_ticks)
+                    linux_ns.remove_cgroup_best_effort(cg_dir)
+                    rollback_wipe_dir(sdir)
+                    fail cli_err("cgroup v2 limit verification failed: ${e.msg}")
+                }
+            }
+            cgroup_path = cg_dir
+            h
         }
     }
 
@@ -529,6 +664,7 @@ pub fn create_session(
         env_keys: env_keys
         env_vals: env_vals
         cache_keys: ensured_caches.keys
+        cgroup_path: cgroup_path
     }
     write_str_atomic(state.session_json_path(layout, session_id), state.encode_session(rec)) catch {
         e => {
@@ -548,6 +684,7 @@ pub fn create_session(
             program: "/bin/sh"
             args: ["-c", hook.clone()]
             env: guest_env.clone()
+            cgroup_path: rec.cgroup_path.clone()
         }
         let code_res = try linux_ns.join_and_exec(req)
         match code_res {
@@ -635,6 +772,7 @@ pub fn cmd_enter(
         program: rec.shell.clone()
         args: ["-l"]
         env: build_guest_env(rec)
+        cgroup_path: rec.cgroup_path.clone()
     }
     linux_ns.join_and_exec(req) catch {
         e => fail cli_err("enter failed: ${e.msg}")
@@ -660,6 +798,7 @@ pub fn cmd_exec(
         program: prog
         args: prog_args
         env: build_guest_env(rec)
+        cgroup_path: rec.cgroup_path.clone()
     }
     linux_ns.join_and_exec(req) catch {
         e => fail cli_err("exec failed: ${e.msg}")
@@ -895,6 +1034,7 @@ pub fn cmd_run(
             program: rec.shell.clone()
             args: ["-l"]
             env: build_guest_env(rec)
+            cgroup_path: rec.cgroup_path.clone()
         }
     } else {
         let prog = opts.cmd[0].clone()
@@ -910,6 +1050,7 @@ pub fn cmd_run(
             program: prog
             args: prog_args
             env: build_guest_env(rec)
+            cgroup_path: rec.cgroup_path.clone()
         }
     }
 

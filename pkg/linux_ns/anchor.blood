@@ -559,6 +559,16 @@ priv fn run_anchor_main_inner(session_dir: str, config: AnchorConfig, ready_fd: 
         // PID 1 in the new PID namespace: isolate mount and UTS namespaces from parent.
         close_quiet(inner_fds[0])
         close_quiet(ready_fd)
+        // Detach stdio in the daemon child so stdout-pipe callers (e.g. systemd-run) see EOF immediately.
+        let null_res = try Linux.open(c"/dev/null", O_RDWR, 0)
+        if null_res is .Ok(devnull) {
+            let _ = Linux.dup2(devnull, 0) catch { std.os.Errno { .. } => 0i32 }
+            let _ = Linux.dup2(devnull, 1) catch { std.os.Errno { .. } => 0i32 }
+            let _ = Linux.dup2(devnull, 2) catch { std.os.Errno { .. } => 0i32 }
+            if devnull > 2 {
+                close_quiet(devnull)
+            }
+        }
         let unshare_res = try Linux.unshare(CLONE_NEWNS | CLONE_NEWUTS)
         if unshare_res is .Err(e) {
             let err = errno_error("unshare(NS|UTS)", e)

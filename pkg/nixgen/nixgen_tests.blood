@@ -186,6 +186,7 @@ test "generate rejects unpinned config, bad flake name, and nix injection" {
             on_create: [],
             caches: [],
             mounts: [],
+            limits: conf.empty_limits(),
         }
         assert (try generate(cfg)).is_err()
     }

@@ -330,3 +330,167 @@ pub fn format_ttl(ttl: CacheTtl) -> str {
         }
     }
 }
+
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_pos_u64(s: str, label: str) -> u64 fails { Error } {
+    if !is_ascii_digits(s) {
+        fail v_err("invalid $label '$s' (expected positive integer)")
+    }
+    let n = std.num.parse_u64(s) catch {
+        _ => fail v_err("$label '$s' overflows integer range")
+    }
+    if n == 0 {
+        fail v_err("$label '$s' must be greater than zero")
+    }
+    n
+}
+
+pub fn parse_memory_size(raw: str) -> u64 fails { Error } {
+    if raw.is_empty() {
+        fail v_err("invalid memory_max '' (expected positive size like '512M', '2G', or bytes)")
+    }
+    // Split leading ASCII digits from optional suffix.
+    let split = raw.len()
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < '0' || b > '9' {
+            split = i
+            break
+        }
+    }
+    if split == 0 {
+        fail v_err("invalid memory_max '$raw' (expected positive integer with optional unit suffix)")
+    }
+    let num_str = raw[0..split]
+    let suffix = raw[split..raw.len()]
+    let mult: u64 = if suffix.is_empty() || suffix == "B" {
+        1
+    } else if suffix == "K" || suffix == "KiB" {
+        1024
+    } else if suffix == "KB" {
+        1000
+    } else if suffix == "M" || suffix == "MiB" {
+        1024 * 1024
+    } else if suffix == "MB" {
+        1000 * 1000
+    } else if suffix == "G" || suffix == "GiB" {
+        1024 * 1024 * 1024
+    } else if suffix == "GB" {
+        1000 * 1000 * 1000
+    } else if suffix == "T" || suffix == "TiB" {
+        1024 * 1024 * 1024 * 1024
+    } else if suffix == "TB" {
+        1000 * 1000 * 1000 * 1000
+    } else {
+        fail v_err("invalid memory_max unit suffix '$suffix' in '$raw' (expected B, K, KB, KiB, M, MB, MiB, G, GB, GiB, T, TB, TiB)")
+    }
+    let n = parse_pos_u64(num_str, "memory_max")?
+    if n > std.u64.MAX / mult {
+        fail v_err("memory_max '$raw' overflows u64 bytes")
+    }
+    n * mult
+}
+
+pub fn parse_pids_max(raw_val: i64) -> u64 fails { Error } {
+    if raw_val <= 0 {
+        fail v_err("pids_max must be a positive integer (>= 1), got $raw_val")
+    }
+    raw_val.to_u64()
+}
+
+pub fn parse_pids_max_str(raw: str) -> u64 fails { Error } {
+    parse_pos_u64(raw, "pids_max")?
+}
+
+/// Parses `cpu_quota` either as percentage (`"50%"`, `"150%"`, `"25.5%"`)
+/// or as explicit cgroup v2 `cpu.max` format (`"<quota_us> <period_us>"`).
+/// Returns `(quota_us, period_us)`.
+pub fn parse_cpu_quota(raw: str) -> (u64, u64) fails { Error } {
+    if raw.is_empty() {
+        fail v_err("invalid cpu_quota '' (expected percentage like '150%' or '<quota_us> <period_us>')")
+    }
+    if raw.ends_with("%") {
+        let body = raw[0..(raw.len() - 1)].clone()
+        if body.is_empty() {
+            fail v_err("invalid cpu_quota '$raw' (missing percentage value)")
+        }
+        let parts = body.split(".")
+        if parts.len() == 1 {
+            let whole = if !is_ascii_digits(parts[0]) {
+                fail v_err("invalid cpu_quota '$raw' (expected positive percentage)")
+            } else {
+                std.num.parse_u64(parts[0]) catch {
+                    _ => fail v_err("cpu_quota '$raw' overflows integer range")
+                }
+            }
+            if whole == 0 {
+                fail v_err("cpu_quota '$raw' must be greater than zero")
+            }
+            if whole > std.u64.MAX / 1000 {
+                fail v_err("cpu_quota '$raw' overflows u64 microseconds")
+            }
+            return (whole * 1000, 100000)
+        } else if parts.len() == 2 {
+            if !is_ascii_digits(parts[0]) || parts[1].len() != 1 || !is_ascii_digits(parts[1]) {
+                fail v_err("invalid cpu_quota '$raw' (expected at most 1 decimal digit, e.g. '25.5%')")
+            }
+            let whole = std.num.parse_u64(parts[0]) catch {
+                _ => fail v_err("cpu_quota '$raw' overflows integer range")
+            }
+            let tenths = (parts[1].byte(0) - '0').to_u64()
+            if whole == 0 && tenths == 0 {
+                fail v_err("cpu_quota '$raw' must be greater than zero")
+            }
+            if whole > (std.u64.MAX - tenths * 100) / 1000 {
+                fail v_err("cpu_quota '$raw' overflows u64 microseconds")
+            }
+            return (whole * 1000 + tenths * 100, 100000)
+        } else {
+            fail v_err("invalid cpu_quota '$raw' (malformed percentage)")
+        }
+    }
+
+    let parts = raw.split(" ")
+    if parts.len() != 2 {
+        fail v_err("invalid cpu_quota '$raw' (expected percentage like '150%' or '<quota_us> <period_us>')")
+    }
+    let quota = parse_pos_u64(parts[0], "cpu_quota quota_us")?
+    let period = parse_pos_u64(parts[1], "cpu_quota period_us")?
+    (quota, period)
+}
+
+pub fn format_cpu_quota_pct(quota_us: u64, period_us: u64) -> str {
+    if period_us == 0 {
+        return "0%"
+    }
+    // Compute percentage scaled by 100 (two decimal places) safely.
+    let whole = (quota_us / period_us) * 100
+    let rem = quota_us % period_us
+    let frac_hundredths = (rem * 10000) / period_us
+    let extra_whole = frac_hundredths / 100
+    let hundredths = frac_hundredths % 100
+    let pct_int = whole + extra_whole
+    if hundredths == 0 {
+        return "${pct_int}%"
+    }
+    if hundredths % 10 == 0 {
+        let tenths = hundredths / 10
+        return "${pct_int}.${tenths}%"
+    }
+    if hundredths < 10 {
+        return "${pct_int}.0${hundredths}%"
+    }
+    "${pct_int}.${hundredths}%"
+}

@@ -219,6 +219,7 @@ test "live rootless namespace anchor, overlayfs, pivot_root, setns, and shutdown
                     "test $(id -u) -eq 0 && test \"$(cat /marker.txt)\" = hello-from-lower && test \"$(cat /work/from_host.txt)\" = host-data && printf from-guest > /work/from_guest.txt && printf overlay-only > /etc/overlay_test.txt",
                 ]
                 env: ["PATH=/bin", "HOME=/root", "USER=root"]
+                cgroup_path: ""
             })?
             assert exit_code == 0
 
@@ -240,6 +241,7 @@ test "live rootless namespace anchor, overlayfs, pivot_root, setns, and shutdown
                     "grep -q venesection-smoke /etc/hosts && grep -q '^root:.*:/bin/sh$' /etc/passwd && grep -q 'root@venesection-smoke:' /etc/profile",
                 ]
                 env: ["PATH=/bin", "HOME=/root", "USER=root"]
+                cgroup_path: ""
             })?
             assert etc_check == 0
 
@@ -253,6 +255,7 @@ test "live rootless namespace anchor, overlayfs, pivot_root, setns, and shutdown
                     program: "/bin/sh"
                     args: ["-c", "echo PWNED > /mnt/shm_ro.txt 2>/dev/null"]
                     env: ["PATH=/bin", "HOME=/root", "USER=root"]
+                    cgroup_path: ""
                 })?
                 assert ro_write_code != 0
                 let shm_after = read_file_fd_text(shm_probe)?
@@ -657,4 +660,27 @@ test "parallel worker pool propagates errors cleanly and reaps all workers" {
             assert res.is_err()
         }
     }
+}
+
+test "cgroup v2 helpers: parse_proc_cgroup_path, sanitize_systemd_unit, format_cpu_quota_pct_ns" {
+    let cg1 = parse_proc_cgroup_path("0::/user.slice/user-1000.slice/venesection-demo.scope\n")
+    assert cg1 == .Some("/sys/fs/cgroup/user.slice/user-1000.slice/venesection-demo.scope")
+
+    let cg_root = parse_proc_cgroup_path("0::/\n")
+    assert cg_root == .Some("/sys/fs/cgroup")
+
+    let cg_bad = parse_proc_cgroup_path("0::/../escape\n")
+    assert cg_bad.is_none()
+
+    let cg_v1 = parse_proc_cgroup_path("1:name=systemd:/user.slice\n")
+    assert cg_v1.is_none()
+
+    assert sanitize_systemd_unit("demo-123") == "venesection-demo-123"
+    assert sanitize_systemd_unit("a/b c:d") == "venesection-a-b-c-d"
+
+    assert format_cpu_quota_pct_ns(50000, 100000) == "50%"
+    assert format_cpu_quota_pct_ns(150000, 100000) == "150%"
+    assert format_cpu_quota_pct_ns(25500, 100000) == "25.5%"
+    assert format_cpu_quota_pct_ns(15000, 50000) == "30%"
+    assert format_cpu_quota_pct_ns(1234, 100000) == "1.23%"
 }

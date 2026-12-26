@@ -89,6 +89,17 @@ pub fn join_and_exec(req: ExecRequest) -> u8 needs { Linux } fails { Error } {
     }
 
     if joiner_pid == 0 {
+        // Move into the session's cgroup v2 BEFORE entering mount/user namespaces
+        // (while host /sys/fs/cgroup is still visible).
+        if !req.cgroup_path.is_empty() {
+            write_cgroup_procs(req.cgroup_path, 0) catch {
+                err => {
+                    let msg = "venesection: failed to join cgroup '${req.cgroup_path}': ${err.msg}\n"
+                    let _ = try_write_all_fd(2, std.bytes.of_str(msg))
+                    Linux.exit_raw(126)
+                }
+            }
+        }
         // Order matters: user namespace first!
         let _ = Linux.setns(user_fd, CLONE_NEWUSER) catch {
             std.os.Errno { .. } => {

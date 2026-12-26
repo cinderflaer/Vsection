@@ -28,6 +28,8 @@ pub struct SessionRecord {
     pub env_keys: Vec<str>
     pub env_vals: Vec<str>
     pub cache_keys: Vec<str>
+    @std.Json(omit_empty)
+    pub cgroup_path: str
 }
 
 @derive(std.Json)
