@@ -155,7 +155,10 @@ priv fn is_store_name_char(b: u8) -> bool {
 
 pub fn is_valid_store_name(name: str) -> bool {
     let n = name.len()
-    if n == 0 {
+    if n == 0 || n > 211 {
+        return false
+    }
+    if name == "." || name.byte(0) == '.' || name.byte(0) == '-' {
         return false
     }
     if name.contains("..") {

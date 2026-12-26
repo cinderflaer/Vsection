@@ -89,10 +89,24 @@ test "store path validation" {
         "/nix/store/54dx99c6ph9hpz8k6sh9k4n21yvb259n-"
         "/nix/store/54dx99c6ph9hpz8k6sh9k4n21yvb259n-jq/bin"
         "/nix/store/54dx99c6ph9hpz8k6sh9k4n21yvb259n-..jq"
+        "/nix/store/54dx99c6ph9hpz8k6sh9k4n21yvb259n-."
+        "/nix/store/54dx99c6ph9hpz8k6sh9k4n21yvb259n-.hidden"
+        "/nix/store/54dx99c6ph9hpz8k6sh9k4n21yvb259n--leading-dash"
     ]
     for p in bad {
         assert !is_valid_store_path(p)
     }
+    let long_name = std.bytes.Bytes.with_capacity(212)
+    for _ in 0..212 {
+        long_name.push_byte('a')
+    }
+    let long_str = long_name.to_str() catch {
+        std.Malformed => {
+            assert false
+            ""
+        }
+    }
+    assert !is_valid_store_name(long_str)
 }
 
 priv fn must_parse_narinfo(raw: str) -> NarInfo {
@@ -451,4 +465,63 @@ test "rootfs seeds and linkers" {
     assert etc_nsswitch_conf().contains("hosts: files dns")
     assert etc_hosts().contains("127.0.0.1 localhost")
     assert etc_profile("/nix/store/tz").contains("TZDIR=\"/nix/store/tz/share/zoneinfo\"")
+}
+
+test "narinfo rejects duplicate keys and unsafe url chars" {
+    let dup_store = "StorePath: /nix/store/54dx99c6ph9hpz8k6sh9k4n21yvb259n-jq-1.8.2\nStorePath: /nix/store/54dx99c6ph9hpz8k6sh9k4n21yvb259n-evil-1.0\nURL: nar/abc.nar.zst\nCompression: zstd\nFileHash: sha256:0wad92mmgcl0d627qdcd14wy5kzcxkg3v022r7fcclim8q3sp70a\nFileSize: 1\nNarHash: sha256:1v8sjgcyyr1yqcnx13ndvvf87z9kqdh36w63vjnjg2l7ldcnhzpk\nNarSize: 1\n"
+    let failed_dup = false
+    let _ = parse_narinfo(dup_store) catch {
+        Error { .. } => {
+            failed_dup = true
+            NarInfo { store_path: "", url: "", compression: "", file_hash: "", file_size: 0, nar_hash: "", nar_size: 0, references: [], sigs: [] }
+        }
+    }
+    assert failed_dup
+
+    let dup_refs = "StorePath: /nix/store/54dx99c6ph9hpz8k6sh9k4n21yvb259n-jq-1.8.2\nURL: nar/abc.nar.zst\nCompression: zstd\nFileHash: sha256:0wad92mmgcl0d627qdcd14wy5kzcxkg3v022r7fcclim8q3sp70a\nFileSize: 1\nNarHash: sha256:1v8sjgcyyr1yqcnx13ndvvf87z9kqdh36w63vjnjg2l7ldcnhzpk\nNarSize: 1\nReferences: \nReferences: 54dx99c6ph9hpz8k6sh9k4n21yvb259n-jq-1.8.2\n"
+    let failed_refs = false
+    let _ = parse_narinfo(dup_refs) catch {
+        Error { .. } => {
+            failed_refs = true
+            NarInfo { store_path: "", url: "", compression: "", file_hash: "", file_size: 0, nar_hash: "", nar_size: 0, references: [], sigs: [] }
+        }
+    }
+    assert failed_refs
+
+    assert !is_valid_nar_url("nar/abc.nar.zst?x=1")
+    assert !is_valid_nar_url("nar/abc.nar.zst#frag")
+    assert !is_valid_nar_url("nar/abc%2fdef.nar.zst")
+    assert !is_valid_nar_url("nar/abc\x7fdef.nar.zst")
+}
+
+test "narinfo multisig skips malformed sig" {
+    let info = must_parse_narinfo(JQ_NARINFO)
+    let sigs: Vec<str> = [
+        "cache.nixos.org-1:!!!not-valid-base64!!!"
+        info.sigs[0].clone()
+    ]
+    let multi = NarInfo {
+        store_path: info.store_path.clone()
+        url: info.url.clone()
+        compression: info.compression.clone()
+        file_hash: info.file_hash.clone()
+        file_size: info.file_size
+        nar_hash: info.nar_hash.clone()
+        nar_size: info.nar_size
+        references: info.references.clone()
+        sigs: sigs
+    }
+    assert must_verify_sig(multi, CACHE_NIXOS_ORG_KEY_NAME, CACHE_NIXOS_ORG_PUBKEY_B64)
+}
+
+test "nar rejects empty symlink target" {
+    let bad = std.bytes.Bytes.new()
+    nar_write_str(mut bad, NAR_MAGIC)
+    nar_write_str(mut bad, "(")
+    nar_write_str(mut bad, "type")
+    nar_write_str(mut bad, "symlink")
+    nar_write_str(mut bad, "target")
+    nar_write_str(mut bad, "")
+    nar_write_str(mut bad, ")")
+    expect_nar_rejected(bad.view_of())
 }

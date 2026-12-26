@@ -2,6 +2,7 @@ namespace store
 
 pub const NAR_MAGIC: str = "nix-archive-1"
 pub const NAR_MAX_DEPTH: u64 = 64
+pub const NAR_MAX_ENTRIES: u64 = 250000
 
 @derive(Eq, Copy)
 pub enum NarEntryKind {
@@ -138,6 +139,9 @@ priv fn parse_nar_node(
         }
         let span = read_padded_span(data, mut r)?
         expect_nar_str(data, mut r, ")")?
+        if out.len() >= NAR_MAX_ENTRIES {
+            fail Error { msg: "nar exceeds max entry count" }
+        }
         out.push(NarEntry {
             rel_path: rel_path.clone()
             kind: kind
@@ -151,12 +155,18 @@ priv fn parse_nar_node(
     if kind_str == "symlink" {
         expect_nar_str(data, mut r, "target")?
         let target = read_nar_str(data, mut r)?
+        if target.is_empty() {
+            fail Error { msg: "empty nar symlink target" }
+        }
         for i in 0..target.len() {
             if target.byte(i) == 0 {
                 fail Error { msg: "nul byte in nar symlink target" }
             }
         }
         expect_nar_str(data, mut r, ")")?
+        if out.len() >= NAR_MAX_ENTRIES {
+            fail Error { msg: "nar exceeds max entry count" }
+        }
         out.push(NarEntry {
             rel_path: rel_path.clone()
             kind: NarEntryKind.Symlink
@@ -168,6 +178,9 @@ priv fn parse_nar_node(
     }
 
     if kind_str == "directory" {
+        if out.len() >= NAR_MAX_ENTRIES {
+            fail Error { msg: "nar exceeds max entry count" }
+        }
         out.push(NarEntry {
             rel_path: rel_path.clone()
             kind: NarEntryKind.Directory

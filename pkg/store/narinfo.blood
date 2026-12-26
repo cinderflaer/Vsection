@@ -27,7 +27,7 @@ pub fn is_valid_nar_url(url: str) -> bool {
     }
     for i in 0..url.len() {
         let b = url.byte(i)
-        if b == 0 || b == '\\' || b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+        if b < 0x20 || b >= 0x7f || b == '\\' || b == ' ' || b == '?' || b == '#' || b == '%' {
             return false
         }
     }
@@ -51,10 +51,16 @@ pub fn parse_narinfo(raw: str) -> NarInfo fails { Error } {
     let compression = ""
     let file_hash = ""
     let file_size: u64 = 0
+    let has_store_path = false
+    let has_url = false
+    let has_compression = false
+    let has_file_hash = false
     let has_file_size = false
     let nar_hash = ""
     let nar_size: u64 = 0
+    let has_nar_hash = false
     let has_nar_size = false
+    let has_references = false
     let references: Vec<str> = []
     let sigs: Vec<str> = []
 
@@ -70,33 +76,63 @@ pub fn parse_narinfo(raw: str) -> NarInfo fails { Error } {
         let key = trimmed[0..colon].clone().trim()
         let val = trimmed[colon + 1..trimmed.len()].clone().trim()
         if key == "StorePath" {
+            if has_store_path {
+                fail Error { msg: "duplicate StorePath in narinfo" }
+            }
             if !is_valid_store_path(val) {
                 fail Error { msg: "invalid StorePath in narinfo: $val" }
             }
             store_path = val
+            has_store_path = true
         } else if key == "URL" {
+            if has_url {
+                fail Error { msg: "duplicate URL in narinfo" }
+            }
             if !is_valid_nar_url(val) {
                 fail Error { msg: "invalid URL in narinfo: $val" }
             }
             url = val
+            has_url = true
         } else if key == "Compression" {
+            if has_compression {
+                fail Error { msg: "duplicate Compression in narinfo" }
+            }
             if !is_valid_compression(val) {
                 fail Error { msg: "unsupported compression in narinfo: $val" }
             }
             compression = val
+            has_compression = true
         } else if key == "FileHash" {
+            if has_file_hash {
+                fail Error { msg: "duplicate FileHash in narinfo" }
+            }
             let _ = parse_sha256_hash(val)?
             file_hash = val
+            has_file_hash = true
         } else if key == "FileSize" {
+            if has_file_size {
+                fail Error { msg: "duplicate FileSize in narinfo" }
+            }
             file_size = parse_u64_field(val, "FileSize")?
             has_file_size = true
         } else if key == "NarHash" {
+            if has_nar_hash {
+                fail Error { msg: "duplicate NarHash in narinfo" }
+            }
             let _ = parse_sha256_hash(val)?
             nar_hash = val
+            has_nar_hash = true
         } else if key == "NarSize" {
+            if has_nar_size {
+                fail Error { msg: "duplicate NarSize in narinfo" }
+            }
             nar_size = parse_u64_field(val, "NarSize")?
             has_nar_size = true
         } else if key == "References" {
+            if has_references {
+                fail Error { msg: "duplicate References in narinfo" }
+            }
+            has_references = true
             if !val.is_empty() {
                 let parts = val.split(" ")
                 for part in parts {
@@ -177,7 +213,9 @@ pub fn verify_narinfo_sig(info: NarInfo, key_name: str, pubkey_b64: str) -> bool
     for sig in info.sigs {
         if sig.starts_with(prefix) {
             let sig_b64 = sig[prefix.len()..sig.len()].clone()
-            let sig_vec = decode_base64(sig_b64)?
+            let sig_vec = decode_base64(sig_b64) catch {
+                Error { .. } => continue
+            }
             if sig_vec.len() != 64 {
                 continue
             }
