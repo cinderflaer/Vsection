@@ -1,0 +1,368 @@
+namespace conf
+
+@derive(std.Eq, std.Show)
+pub struct CatalogEntry {
+    pub name: str
+    pub summary: str
+    pub attrs: Vec<str>
+}
+
+@derive(std.Eq, std.Show)
+pub struct EditAppsResult {
+    pub text: str
+    pub added: Vec<str>
+    pub removed: Vec<str>
+}
+
+priv fn app_err(msg: str) -> Error {
+    Error { line: 0, col: 0, msg: msg.clone() }
+}
+
+priv fn entry(name: str, summary: str, attrs: Vec<str>) -> CatalogEntry {
+    CatalogEntry {
+        name: name.clone()
+        summary: summary.clone()
+        attrs: attrs.clone()
+    }
+}
+
+priv fn single_entry(name: str, summary: str, attr: str) -> CatalogEntry {
+    CatalogEntry {
+        name: name.clone()
+        summary: summary.clone()
+        attrs: [attr.clone()]
+    }
+}
+
+priv fn curated_catalog() -> Vec<CatalogEntry> {
+    [
+        // Languages & toolchains
+        single_entry("python", "Python 3 interpreter and stdlib", "python3"),
+        single_entry("python@3.11", "Python 3.11 interpreter", "python311"),
+        single_entry("python@3.12", "Python 3.12 interpreter", "python312"),
+        single_entry("python@3.13", "Python 3.13 interpreter", "python313"),
+        single_entry("node", "Node.js 22 LTS runtime (alias: nodejs)", "nodejs_22"),
+        single_entry("node@20", "Node.js 20 LTS runtime", "nodejs_20"),
+        single_entry("node@22", "Node.js 22 LTS runtime", "nodejs_22"),
+        single_entry("node@24", "Node.js 24 runtime", "nodejs_24"),
+        single_entry("clang", "Clang C/C++ compiler", "clang"),
+        single_entry("clang@21", "Clang 21 compiler (LLVM toolchain)", "llvmPackages_21.clangUseLLVM"),
+        single_entry("clang@20", "Clang 20 compiler (LLVM toolchain)", "llvmPackages_20.clangUseLLVM"),
+        single_entry("clang@19", "Clang 19 compiler (LLVM toolchain)", "llvmPackages_19.clangUseLLVM"),
+        single_entry("clang@18", "Clang 18 compiler (LLVM toolchain)", "llvmPackages_18.clangUseLLVM"),
+        single_entry("lld", "LLVM linker", "lld"),
+        single_entry("lld@21", "LLVM 21 linker", "llvmPackages_21.lld"),
+        single_entry("lld@20", "LLVM 20 linker", "llvmPackages_20.lld"),
+        single_entry("lld@19", "LLVM 19 linker", "llvmPackages_19.lld"),
+        single_entry("lld@18", "LLVM 18 linker", "llvmPackages_18.lld"),
+        single_entry("llvm", "LLVM 21 compiler tools", "llvmPackages_21.llvm"),
+        single_entry("gcc", "GNU Compiler Collection", "gcc"),
+        entry("rust", "Rust toolchain (rustc, cargo, clippy, rustfmt)", ["rustc", "cargo", "clippy", "rustfmt"]),
+        single_entry("go", "Go compiler and toolchain", "go"),
+        single_entry("go@1.24", "Go 1.24 compiler and toolchain", "go_1_24"),
+        single_entry("zig", "Zig compiler and build tool", "zig"),
+        single_entry("bun", "Bun JavaScript runtime and bundler", "bun"),
+        single_entry("deno", "Deno JavaScript/TypeScript runtime", "deno"),
+        single_entry("ruby", "Ruby interpreter", "ruby"),
+        single_entry("php", "PHP interpreter", "php"),
+        single_entry("java", "Java Development Kit (JDK)", "jdk"),
+        single_entry("dotnet", ".NET SDK", "dotnet-sdk"),
+
+        // Package, build & dev tools
+        single_entry("git", "Distributed version control system", "git"),
+        single_entry("ripgrep", "Fast regex code search (alias: rg)", "ripgrep"),
+        single_entry("fd", "Fast alternative to find", "fd"),
+        single_entry("jq", "Command-line JSON processor", "jq"),
+        single_entry("yq", "Command-line YAML/JSON/XML processor", "yq-go"),
+        single_entry("curl", "Command-line HTTP transfer tool", "curl"),
+        single_entry("wget", "Non-interactive network downloader", "wget"),
+        single_entry("uv", "Fast Python package and project manager", "uv"),
+        single_entry("ruff", "Fast Python linter and formatter", "ruff"),
+        single_entry("pnpm", "Fast disk-efficient Node.js package manager", "pnpm"),
+        single_entry("yarn", "Node.js package manager", "yarn"),
+        single_entry("gopls", "Go language server", "gopls"),
+        single_entry("golangci-lint", "Go linters runner", "golangci-lint"),
+        single_entry("cmake", "Cross-platform build system generator", "cmake"),
+        single_entry("ninja", "Small fast build system", "ninja"),
+        single_entry("make", "GNU Make build tool", "gnumake"),
+        single_entry("pkg-config", "Library compile/link flags helper", "pkg-config"),
+        single_entry("gdb", "GNU debugger", "gdb"),
+        single_entry("lldb", "LLVM debugger", "lldb"),
+        single_entry("just", "Command runner for project tasks", "just"),
+        single_entry("watchexec", "Run commands on file changes", "watchexec"),
+        single_entry("hyperfine", "Command-line benchmarking tool", "hyperfine"),
+        single_entry("shellcheck", "Shell script static analyzer", "shellcheck"),
+        single_entry("shfmt", "Shell script formatter", "shfmt"),
+
+        // CLI & utilities
+        single_entry("tar", "GNU tar archiver", "gnutar"),
+        single_entry("gzip", "GNU gzip compression", "gzip"),
+        single_entry("xz", "XZ Utils compression", "xz"),
+        single_entry("zstd", "Zstandard compression", "zstd"),
+        single_entry("bzip2", "bzip2 compression", "bzip2"),
+        single_entry("zip", "Info-ZIP archiver", "zip"),
+        single_entry("unzip", "Info-ZIP extractor", "unzip"),
+        single_entry("grep", "GNU grep text search", "gnugrep"),
+        single_entry("sed", "GNU sed stream editor", "gnused"),
+        single_entry("awk", "GNU awk text processor", "gawk"),
+        single_entry("patch", "GNU patch utility", "gnupatch"),
+        single_entry("vim", "Vim text editor", "vim"),
+        single_entry("neovim", "Extensible terminal text editor (alias: nvim)", "neovim"),
+        single_entry("tmux", "Terminal multiplexer", "tmux"),
+        single_entry("zsh", "Z shell", "zsh"),
+        single_entry("fish", "Friendly interactive shell", "fish"),
+        single_entry("gh", "GitHub CLI", "gh"),
+        single_entry("fzf", "Interactive fuzzy finder", "fzf"),
+        single_entry("bat", "cat clone with syntax highlighting", "bat"),
+        single_entry("eza", "Modern replacement for ls", "eza"),
+        single_entry("delta", "Syntax-highlighting git pager", "delta"),
+        single_entry("htop", "Interactive process viewer", "htop"),
+        single_entry("btop", "Resource monitor", "btop"),
+        single_entry("tree", "Directory tree listing", "tree"),
+        single_entry("file", "File type identifier", "file"),
+        single_entry("strace", "Linux syscall tracer", "strace"),
+        single_entry("lsof", "List open files and sockets", "lsof"),
+        single_entry("socat", "Multipurpose relay tool", "socat"),
+        single_entry("openssl", "TLS and crypto CLI toolkit", "openssl"),
+        single_entry("openssh", "SSH client and tools", "openssh"),
+        single_entry("rsync", "Fast incremental file sync", "rsync"),
+        single_entry("sqlite", "SQLite CLI and library", "sqlite"),
+        single_entry("psql", "PostgreSQL client CLI", "postgresql"),
+        single_entry("docker", "Docker CLI client", "docker-client"),
+        single_entry("age", "Simple file encryption tool", "age"),
+        single_entry("sops", "Encrypted secrets editor", "sops"),
+    ]
+}
+
+priv fn is_valid_app_name_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '.'
+        || b == '_'
+        || b == '+'
+        || b == '-'
+}
+
+priv fn is_valid_app_ver_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '.'
+        || b == '_'
+        || b == '-'
+}
+
+pub fn validate_app_spec(spec: str) -> bool {
+    if spec.is_empty() || spec.len() > 128 {
+        return false
+    }
+    let first = spec.byte(0)
+    if first == '.' || first == '-' || first == '@' {
+        return false
+    }
+    let at_pos: Option<u64> = .None
+    let prev_dot = false
+    for i in 0..spec.len() {
+        let b = spec.byte(i)
+        if b == '@' {
+            if at_pos.is_some() {
+                return false
+            }
+            at_pos = .Some(i)
+            prev_dot = false
+            continue
+        }
+        if b == '.' {
+            if prev_dot {
+                return false
+            }
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
+        if at_pos.is_none() {
+            if !is_valid_app_name_char(b) {
+                return false
+            }
+        } else if !is_valid_app_ver_char(b) {
+            return false
+        }
+    }
+    if at_pos is .Some(idx) {
+        if idx + 1 >= spec.len() {
+            return false
+        }
+        let ver_first = spec.byte(idx + 1)
+        if ver_first == '.' || ver_first == '-' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn lookup_app_alias(spec: str) -> Option<Vec<str>> {
+    if spec == "nodejs" {
+        return .Some(["nodejs_22"])
+    }
+    if spec == "rg" {
+        return .Some(["ripgrep"])
+    }
+    if spec == "nvim" {
+        return .Some(["neovim"])
+    }
+    for item in curated_catalog() {
+        if item.name == spec {
+            return .Some(item.attrs.clone())
+        }
+    }
+    .None
+}
+
+pub fn resolve_app_spec(spec: str) -> Vec<str> fails { Error } {
+    if !validate_app_spec(spec) {
+        fail app_err("invalid app spec '$spec': expected [a-zA-Z0-9._+-]+ with optional @version (1..=128 chars)")
+    }
+    if lookup_app_alias(spec) is .Some(attrs) {
+        return attrs
+    }
+    if spec.contains("@") {
+        fail app_err("unknown versioned app '$spec'; supported versions include node@20|22|24, python@3.11|3.12|3.13, clang@18|19|20|21, lld@18|19|20|21, go@1.24")
+    }
+    [spec.clone()]
+}
+
+pub fn resolve_all_apps(apps: Vec<str>) -> Vec<str> fails { Error } {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for app in apps {
+        let resolved = resolve_app_spec(app)?
+        for attr in resolved {
+            if seen.insert(attr.clone()) {
+                out.push(attr.clone())
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+pub fn search_catalog(query: str) -> Vec<CatalogEntry> {
+    let needle = to_lower_ascii(query.trim())
+    let out: Vec<CatalogEntry> = []
+    for item in curated_catalog() {
+        if needle.is_empty() {
+            out.push(item.clone())
+            continue
+        }
+        let matched = to_lower_ascii(item.name).contains(needle)
+            || to_lower_ascii(item.summary).contains(needle)
+        if matched {
+            out.push(item.clone())
+            continue
+        }
+        let attr_match = for a in item.attrs {
+            if to_lower_ascii(a).contains(needle) {
+                break true
+            }
+        } else {
+            false
+        }
+        if attr_match {
+            out.push(item.clone())
+        }
+    }
+    out.sort_by { a, b => cmp_str(a.name, b.name) }
+    out
+}
+
+pub fn format_apps_toml_array(apps: Vec<str>) -> str {
+    if apps.is_empty() {
+        return "[]"
+    }
+    let out = "[\n"
+    for app in apps {
+        out.push("  ")
+        out.push(toml.format_toml_string(app))
+        out.push(",\n")
+    }
+    out.push("]")
+    out
+}
+
+pub fn edit_apps_in_toml(raw: str, add: Vec<str>, remove: Vec<str>) -> EditAppsResult fails { Error } {
+    for a in add {
+        let _ = resolve_app_spec(a)?
+    }
+
+    let root = toml.parse(raw) catch {
+        toml.Error { line, col, msg, .. } => fail Error { line, col, msg }
+    }
+    let current = opt_str_list(root, "root", "apps")?
+    let has_apps_key = root.get("apps").is_some()
+
+    let updated: Vec<str> = []
+    for app in current {
+        updated.push(app.clone())
+    }
+
+    let removed: Vec<str> = []
+    for r in remove {
+        let found = false
+        let next: Vec<str> = []
+        for app in updated {
+            if app == r {
+                found = true
+            } else {
+                next.push(app.clone())
+            }
+        }
+        if !found {
+            fail app_err("cannot remove app '$r': not present in apps")
+        }
+        updated = next
+        removed.push(r.clone())
+    }
+
+    let added: Vec<str> = []
+    for a in add {
+        if !updated.contains(a) {
+            updated.push(a.clone())
+            added.push(a.clone())
+        }
+    }
+
+    let formatted = format_apps_toml_array(updated)
+    let text = if has_apps_key {
+        let ops: Vec<toml.EditOp> = [
+            toml.EditOp.Set {
+                path: "apps",
+                raw_value: formatted,
+                as_string: false,
+            },
+        ]
+        toml.edit(raw, ops) catch {
+            toml.EditError.Parse { error } => fail Error { line: error.line, col: error.col, msg: error.msg },
+            toml.EditError.NotFound { path } => fail app_err("apps edit target not found: $path"),
+            toml.EditError.Conflict { path, msg } => fail app_err("apps edit conflict at $path: $msg"),
+        }
+    } else {
+        let next_raw = raw.clone()
+        if !next_raw.is_empty() && !next_raw.ends_with("\n") {
+            next_raw.push("\n")
+        }
+        next_raw.push("\napps = ")
+        next_raw.push(formatted)
+        next_raw.push("\n")
+        let _ = toml.parse(next_raw) catch {
+            toml.Error { line, col, msg, .. } => fail Error { line, col, msg }
+        }
+        next_raw
+    }
+
+    EditAppsResult {
+        text,
+        added,
+        removed,
+    }
+}

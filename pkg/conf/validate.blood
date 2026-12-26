@@ -973,6 +973,13 @@ pub fn is_explicit_host_rule(allow: Vec<str>, host: str, port: u16) -> bool {
 priv const MIN_VM_MEMORY_BYTES: u64 = 134217728
 priv const MAX_VM_MEMORY_BYTES: u64 = 1099511627776
 
+pub fn validate_channel(channel: str) fails { Error } {
+    if channel == "26.05" || channel == "latest" {
+        return
+    }
+    fail v_err("invalid channel '$channel' (expected \"26.05\" or \"latest\")")
+}
+
 pub fn validate_backend_mode(mode: str) fails { Error } {
     if mode == "ns" || mode == "nspawn" || mode == "vm" {
         return

@@ -160,6 +160,8 @@ test "generate rejects unpinned config, bad flake name, and nix injection" {
     for bad_name in bad_names {
         let cfg = conf.SystemConf {
             name: "t",
+            channel: "26.05",
+            apps: [],
             hostname: "t",
             shell: "/bin/bash",
             workdir: "/work",

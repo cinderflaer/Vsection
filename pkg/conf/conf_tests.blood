@@ -1123,3 +1123,338 @@ test "parse [system].mode and [vm] config with validation and env_id invariance"
     assert (try validate_opt_abs_path("/boot/vmlinuz\n", "vm.kernel")).is_err()
     assert (try parse(vm_src.replace("kernel = \"/boot/bzImage\"", "kernel = \"rel/bzImage\""))).is_err()
 }
+
+test "app catalog resolution, aliases, versions, and validation" {
+    assert resolve_app_spec("node")? == ["nodejs_22"]
+    assert resolve_app_spec("nodejs")? == ["nodejs_22"]
+    assert resolve_app_spec("node@20")? == ["nodejs_20"]
+    assert resolve_app_spec("node@22")? == ["nodejs_22"]
+    assert resolve_app_spec("node@24")? == ["nodejs_24"]
+    assert resolve_app_spec("python")? == ["python3"]
+    assert resolve_app_spec("python@3.11")? == ["python311"]
+    assert resolve_app_spec("python@3.12")? == ["python312"]
+    assert resolve_app_spec("python@3.13")? == ["python313"]
+    assert resolve_app_spec("clang@21")? == ["llvmPackages_21.clangUseLLVM"]
+    assert resolve_app_spec("clang@18")? == ["llvmPackages_18.clangUseLLVM"]
+    assert resolve_app_spec("lld@21")? == ["llvmPackages_21.lld"]
+    assert resolve_app_spec("go@1.24")? == ["go_1_24"]
+    assert resolve_app_spec("rust")? == ["rustc", "cargo", "clippy", "rustfmt"]
+    assert resolve_app_spec("tar")? == ["gnutar"]
+    assert resolve_app_spec("rg")? == ["ripgrep"]
+    assert resolve_app_spec("nvim")? == ["neovim"]
+    assert resolve_app_spec("make")? == ["gnumake"]
+    assert resolve_app_spec("psql")? == ["postgresql"]
+    assert resolve_app_spec("docker")? == ["docker-client"]
+
+    // Passthrough for unaliased valid nixpkgs package name
+    assert resolve_app_spec("some-custom-pkg")? == ["some-custom-pkg"]
+    assert resolve_app_spec("libstdc++")? == ["libstdc++"]
+
+    // Unknown @version rejected with actionable error
+    let bad_ver = try resolve_app_spec("node@99")
+    assert bad_ver.is_err()
+    if bad_ver is .Err(e) {
+        assert e.msg.contains("node@99")
+        assert e.msg.contains("node@20|22|24")
+    }
+    assert (try resolve_app_spec("git@1.0")).is_err()
+
+    // Invalid specs rejected
+    let invalid = [
+        "",
+        ".hidden",
+        "-flag",
+        "@12",
+        "foo..bar",
+        "foo@",
+        "foo@.1",
+        "foo@-1",
+        "foo@1@2",
+        "has space",
+        "bad\"quote",
+        "bad/slash",
+    ]
+    for s in invalid {
+        assert !validate_app_spec(s)
+        assert (try resolve_app_spec(s)).is_err()
+    }
+
+    // Deduplication and deterministic sort
+    let resolved = resolve_all_apps(["tar", "rust", "node", "nodejs", "cargo", "git"])?
+    assert resolved == ["cargo", "clippy", "git", "gnutar", "nodejs_22", "rustc", "rustfmt"]
+}
+
+test "search_catalog matches by name, summary, and attr" {
+    let all = search_catalog("")
+    assert all.len() >= 50
+    // Sorted by name
+    for i in 1..all.len() {
+        assert all[i - 1].name <= all[i].name
+    }
+
+    let by_name = search_catalog("CLANG@21")
+    assert by_name.len() == 1
+    assert by_name[0].name == "clang@21"
+
+    let by_summary = search_catalog("alias: rg")
+    assert by_summary.len() == 1
+    assert by_summary[0].name == "ripgrep"
+
+    let by_attr = search_catalog("gnutar")
+    assert by_attr.len() == 1
+    assert by_attr[0].name == "tar"
+
+    let none = search_catalog("definitely-no-such-app-xyz")
+    assert none.is_empty()
+}
+
+test "edit_apps_in_toml preserves comments and other tables" {
+    let src = """
+    # top comment
+    name = "demo"
+    channel = "26.05"
+
+    # keep this comment
+    apps = [
+      "git",
+      "jq",
+    ]
+
+    [env]
+    FOO = "bar"
+
+    [setup]
+    on_create = ["echo hi"]
+
+    [[cache]]
+    name = "cc"
+    target = "/root/.cache/cc"
+    ttl = "7d"
+    scope = "shared"
+    """
+    let r1 = edit_apps_in_toml(src, ["ripgrep", "git", "node@22"], ["jq"])?
+    assert r1.added == ["ripgrep", "node@22"]
+    assert r1.removed == ["jq"]
+    assert r1.text.contains("# top comment")
+    assert r1.text.contains("# keep this comment")
+    assert r1.text.contains("FOO = \"bar\"")
+    assert r1.text.contains("echo hi")
+    assert r1.text.contains("[[cache]]")
+
+    let parsed = parse(r1.text)?
+    assert parsed.apps == ["git", "ripgrep", "node@22"]
+    assert parsed.devtools == ["git", "nodejs_22", "ripgrep"]
+
+    // Removing missing app fails
+    assert (try edit_apps_in_toml(src, [], ["missing-app"])).is_err()
+    // Adding invalid app fails
+    assert (try edit_apps_in_toml(src, ["node@99"], [])).is_err()
+    // Adding to config with no apps key inserts it cleanly
+    let no_apps = "name = \"bare\"\nchannel = \"latest\"\n"
+    let r2 = edit_apps_in_toml(no_apps, ["git"], [])?
+    assert r2.added == ["git"]
+    assert parse(r2.text)?.apps == ["git"]
+}
+
+test "parse flat app-list system.conf, hybrid [system], and channel validation" {
+    let flat = """
+    # Venesection workspace configuration
+    name = "flat-dev"
+    channel = "latest"
+    hostname = "flat-host"
+    shell = "/bin/zsh"
+    workdir = "/src"
+    network = false
+    gui = true
+    user = "dev:1000:1000"
+    mode = "ns"
+
+    apps = [
+      "git",
+      "rust",
+      "tar",
+      "node@20",
+    ]
+    """
+    let cfg = parse(flat)?
+    assert cfg.name == "flat-dev"
+    assert cfg.channel == "latest"
+    assert cfg.hostname == "flat-host"
+    assert cfg.shell == "/bin/zsh"
+    assert cfg.workdir == "/src"
+    assert !cfg.network
+    assert cfg.network_mode == "none"
+    assert cfg.gui
+    assert cfg.user == "dev:1000:1000"
+    assert cfg.mode == "ns"
+    assert cfg.nix.nixpkgs == ""
+    assert cfg.nix.rev == ""
+    assert cfg.nix.nar_hash == ""
+    assert cfg.apps == ["git", "rust", "tar", "node@20"]
+    assert cfg.devtools == ["cargo", "clippy", "git", "gnutar", "nodejs_20", "rustc", "rustfmt"]
+
+    // Hybrid [system] + top-level apps & default channel
+    let hybrid = """
+    apps = ["git", "fd"]
+
+    [system]
+    name = "hybrid-dev"
+
+    [network]
+    allow = ["github.com:443"]
+    """
+    let hcfg = parse(hybrid)?
+    assert hcfg.name == "hybrid-dev"
+    assert hcfg.channel == "26.05"
+    assert hcfg.apps == ["git", "fd"]
+    assert hcfg.devtools == ["fd", "git"]
+    assert hcfg.network_allow == ["github.com:443"]
+
+    // [system].network = "allowlist" with [network] table works cleanly
+    let allow_flat = """
+    apps = ["curl"]
+
+    [system]
+    name = "allow-flat"
+    network = "allowlist"
+
+    [network]
+    allow = ["example.com"]
+    """
+    let acfg = parse(allow_flat)?
+    assert acfg.network_mode == "allowlist"
+    assert acfg.network_allow == ["example.com"]
+
+    // Invalid channel rejected
+    assert (try parse("name = \"bad\"\nchannel = \"25.11\"\n")).is_err()
+
+    // Conflicting duplicate key between top-level and [system] rejected
+    let dup = """
+    name = "a"
+    [system]
+    name = "b"
+    """
+    assert (try parse(dup)).is_err()
+
+    // Conflicting apps and [packages].devtools rejected
+    let both_pkgs = """
+    name = "both"
+    apps = ["git"]
+    [packages]
+    devtools = ["fd"]
+    """
+    assert (try parse(both_pkgs)).is_err()
+}
+
+priv fn sample_closure(root_pkgs: Vec<str>, hash_suffix: str) -> LockedArchClosure {
+    LockedArchClosure {
+        root_packages: root_pkgs.clone(),
+        bash_path: "/nix/store/bash-1",
+        coreutils_path: "/nix/store/coreutils-1",
+        glibc_path: "/nix/store/glibc-1",
+        cacert_path: "/nix/store/cacert-1",
+        tzdata_path: "/nix/store/tzdata-1",
+        items: [
+            LockedStoreItem {
+                path: "/nix/store/git-1",
+                url: "nar/git.nar.xz",
+                compression: "xz",
+                file_hash: "sha256:aaa$hash_suffix",
+                file_size: 1234,
+                nar_hash: "sha256:bbb$hash_suffix",
+                nar_size: 5678,
+                references: ["/nix/store/glibc-1"],
+                sig: "cache.nixos.org-1:sig==",
+            },
+            LockedStoreItem {
+                path: "/nix/store/bash-1",
+                url: "nar/bash.nar.xz",
+                compression: "xz",
+                file_hash: "sha256:ccc$hash_suffix",
+                file_size: 432,
+                nar_hash: "sha256:ddd$hash_suffix",
+                nar_size: 876,
+                references: [],
+                sig: "cache.nixos.org-1:sig2==",
+            },
+        ],
+    }
+}
+
+test "SystemLock encode/decode, lock_path_for_conf, matching, and closure env id" {
+    assert lock_path_for_conf("system.conf") == "system.lock"
+    assert lock_path_for_conf("/a/b/foo.conf") == "/a/b/foo.lock"
+    assert lock_path_for_conf("/a/b/mycfg") == "/a/b/mycfg.lock"
+
+    let x86 = sample_closure(["git", "gnutar"], "1")
+    let arm = sample_closure(["git", "gnutar"], "2")
+    let lock = SystemLock {
+        version: LOCKFILE_VERSION,
+        channel: "26.05",
+        apps: ["git", "tar"],
+        x86_64_linux: .Some(x86.clone()),
+        aarch64_linux: .None,
+    }
+
+    let encoded = encode_system_lock(lock)
+    assert encoded.contains("\n")
+    assert encoded.contains("\"version\": 2")
+    let decoded = decode_system_lock(encoded)?
+    assert decoded == lock
+
+    assert lock_closure_for_system(decoded, "x86_64-linux").is_some()
+    assert lock_closure_for_system(decoded, "aarch64-linux").is_none()
+    assert lock_closure_for_system(decoded, "riscv64-linux").is_none()
+
+    assert lock_matches_config(decoded, "26.05", ["gnutar", "git"], "x86_64-linux")
+    assert !lock_matches_config(decoded, "latest", ["gnutar", "git"], "x86_64-linux")
+    assert !lock_matches_config(decoded, "26.05", ["git"], "x86_64-linux")
+    assert !lock_matches_config(decoded, "26.05", ["gnutar", "git"], "aarch64-linux")
+
+    // Wrong version / channel rejected on decode
+    assert (try decode_system_lock("{\"version\":1,\"channel\":\"26.05\",\"apps\":[]}")).is_err()
+    assert (try decode_system_lock("{\"version\":2,\"channel\":\"bad\",\"apps\":[]}")).is_err()
+
+    // Deterministic env ID independent of root_packages / item ordering, distinct across arch
+    let id1 = compute_env_id_from_closure(x86, "x86_64-linux")
+    assert id1.len() == 16
+    let reordered = LockedArchClosure {
+        root_packages: ["gnutar", "git"],
+        bash_path: x86.bash_path.clone(),
+        coreutils_path: x86.coreutils_path.clone(),
+        glibc_path: x86.glibc_path.clone(),
+        cacert_path: x86.cacert_path.clone(),
+        tzdata_path: x86.tzdata_path.clone(),
+        items: [x86.items[1].clone(), x86.items[0].clone()],
+    }
+    assert compute_env_id_from_closure(reordered, "x86_64-linux") == id1
+    assert compute_env_id_from_closure(arm, "aarch64-linux") != id1
+    assert compute_env_id_from_closure(x86, "aarch64-linux") != id1
+}
+
+test "render_app_conf_toml and all 5 render_app_template_toml templates are zero-nix" {
+    let basic = render_app_conf_toml("demo", "26.05", ["git", "ripgrep", "fd"])
+    assert !basic.contains("[nix]")
+    assert !basic.contains("nixpkgs")
+    assert !basic.contains("nar_hash")
+    let bcfg = parse(basic)?
+    assert bcfg.name == "demo"
+    assert bcfg.channel == "26.05"
+    assert bcfg.apps == ["git", "ripgrep", "fd"]
+    assert bcfg.devtools == ["fd", "git", "ripgrep"]
+
+    for tmpl in template_names() {
+        let rendered = render_app_template_toml(tmpl, "proj-$tmpl", "26.05", ["jq", "bat"])?
+        assert !rendered.contains("[nix]")
+        assert !rendered.contains("nixpkgs")
+        assert !rendered.contains("nar_hash")
+        let parsed = parse(rendered)?
+        assert parsed.name == "proj-$tmpl"
+        assert parsed.channel == "26.05"
+        assert parsed.apps.contains("bat")
+        assert parsed.devtools.contains("bat")
+    }
+
+    assert (try render_app_template_toml("unknown", "x", "26.05", [])).is_err()
+    assert (try render_app_template_toml("rust", "x", "25.05", [])).is_err()
+}

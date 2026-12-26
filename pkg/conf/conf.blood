@@ -124,6 +124,8 @@ pub fn default_vm_config() -> VmConfig {
 @derive(std.Eq, std.Show)
 pub struct SystemConf {
     pub name: str
+    pub channel: str
+    pub apps: Vec<str>
     pub hostname: str
     pub shell: str
     pub workdir: str
@@ -248,6 +250,77 @@ priv fn check_allowed_keys(tbl: toml.Value, section: str, allowed: [str]) fails 
     }
 }
 
+priv fn parse_network_setting(net_val: toml.Value, label: str) -> (bool, str) fails { Error } {
+    match net_val {
+        .Bool { v } => (v, if v { "host" } else { "none" }),
+        .Str { v } => {
+            if v == "host" {
+                (true, "host")
+            } else if v == "none" {
+                (false, "none")
+            } else if v == "allowlist" {
+                (false, "allowlist")
+            } else {
+                fail err("invalid $label '$v' (expected true, false, \"host\", \"none\", or \"allowlist\")")
+            }
+        }
+        _ => fail err("expected boolean or string (\"host\"|\"none\"|\"allowlist\") for '$label'"),
+    }
+}
+
+priv fn pick_str_field(
+    root: toml.Value,
+    sys_opt: Option<toml.Value>,
+    key: str,
+) -> Option<str> fails { Error } {
+    let top_val = root.get(key)
+    let sys_val: Option<toml.Value> = match sys_opt {
+        .Some(sys_tbl) => sys_tbl.get(key),
+        .None => .None,
+    }
+    if top_val.is_some() && sys_val.is_some() {
+        fail err("conflicting duplicate key '$key' defined at both top-level and [system]")
+    }
+    let val = if top_val is .Some(v) {
+        v
+    } else if sys_val is .Some(v) {
+        v
+    } else {
+        return .None
+    }
+    match val {
+        .Str { v } => .Some(v),
+        _ => fail err("expected string for '$key'"),
+    }
+}
+
+priv fn pick_bool_field(
+    root: toml.Value,
+    sys_opt: Option<toml.Value>,
+    key: str,
+    fallback: bool,
+) -> bool fails { Error } {
+    let top_val = root.get(key)
+    let sys_val: Option<toml.Value> = match sys_opt {
+        .Some(sys_tbl) => sys_tbl.get(key),
+        .None => .None,
+    }
+    if top_val.is_some() && sys_val.is_some() {
+        fail err("conflicting duplicate key '$key' defined at both top-level and [system]")
+    }
+    let val = if top_val is .Some(v) {
+        v
+    } else if sys_val is .Some(v) {
+        v
+    } else {
+        return fallback
+    }
+    match val {
+        .Bool { v } => v,
+        _ => fail err("expected boolean for '$key'"),
+    }
+}
+
 pub fn parse(text: str) -> SystemConf fails { Error } {
     let root = toml.parse(text) catch {
         toml.Error { line, col, msg, .. } => fail Error { line, col, msg }
@@ -255,71 +328,128 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
     check_allowed_keys(
         root,
         "root",
-        ["system", "nix", "env", "packages", "flake", "setup", "cache", "mount", "limits", "network", "vm"],
+        [
+            "name",
+            "channel",
+            "apps",
+            "hostname",
+            "shell",
+            "workdir",
+            "user",
+            "mode",
+            "network",
+            "gui",
+            "base",
+            "system",
+            "nix",
+            "env",
+            "packages",
+            "flake",
+            "setup",
+            "cache",
+            "mount",
+            "limits",
+            "vm",
+        ],
     )?
 
-    // [system]
-    let .Some(sys_tbl) = root.get("system") else {
-        fail err("missing required [system] section")
+    // Optional [system] table
+    let sys_opt = root.get("system")
+    if sys_opt is .Some(sys_tbl) {
+        check_allowed_keys(
+            sys_tbl,
+            "system",
+            ["name", "hostname", "shell", "workdir", "user", "mode", "network", "gui", "base"],
+        )?
     }
-    check_allowed_keys(
-        sys_tbl,
-        "system",
-        ["name", "hostname", "shell", "workdir", "user", "mode", "network", "gui", "base"],
-    )?
-    let name = req_str(sys_tbl, "system", "name")?
+
+    let name = match pick_str_field(root, sys_opt, "name")? {
+        .Some(v) => v,
+        .None => fail err("missing required key 'name' (top-level or [system].name)"),
+    }
     if !validate_ident(name) {
         fail err("invalid system.name '$name': must match [a-zA-Z0-9._-]{1,64} and not start with '.'")
     }
-    let hostname = opt_str(sys_tbl, "system", "hostname", name)?
+    let channel = opt_str(root, "root", "channel", "26.05")?
+    validate_channel(channel)?
+
+    let hostname = match pick_str_field(root, sys_opt, "hostname")? {
+        .Some(v) => v,
+        .None => name.clone(),
+    }
     if !validate_ident(hostname) {
         fail err("invalid system.hostname '$hostname'")
     }
-    let shell = opt_str(sys_tbl, "system", "shell", "/bin/bash")?
+    let shell = match pick_str_field(root, sys_opt, "shell")? {
+        .Some(v) => v,
+        .None => "/bin/bash",
+    }
     validate_shell_path(shell)?
-    let workdir = opt_str(sys_tbl, "system", "workdir", "/work")?
+    let workdir = match pick_str_field(root, sys_opt, "workdir")? {
+        .Some(v) => v,
+        .None => "/work",
+    }
     validate_guest_target(workdir, true)?
-    let user = opt_str(sys_tbl, "system", "user", "root")?
+    let user = match pick_str_field(root, sys_opt, "user")? {
+        .Some(v) => v,
+        .None => "root",
+    }
     let _ = parse_user_spec(user)?
-    let mode = opt_str(sys_tbl, "system", "mode", "ns")?
+    let mode = match pick_str_field(root, sys_opt, "mode")? {
+        .Some(v) => v,
+        .None => "ns",
+    }
     validate_backend_mode(mode)?
-    let (network, network_mode) = if sys_tbl.get("network") is .Some(net_val) {
-        match net_val {
-            .Bool { v } => (v, if v { "host" } else { "none" }),
-            .Str { v } => {
-                if v == "host" {
-                    (true, "host")
-                } else if v == "none" {
-                    (false, "none")
-                } else if v == "allowlist" {
-                    (false, "allowlist")
-                } else {
-                    fail err("invalid system.network '$v' (expected true, false, \"host\", \"none\", or \"allowlist\")")
-                }
+
+    // Distinguish top-level `network = ...` (bool/str) from `[network]` table (allowlist)
+    let root_net_table: Option<toml.Value> = .None
+    let top_net_setting: Option<toml.Value> = .None
+    if root.get("network") is .Some(rv) {
+        match rv {
+            .Table { .. } => {
+                root_net_table = .Some(rv)
             }
-            _ => fail err("expected boolean or string (\"host\"|\"none\"|\"allowlist\") for 'system.network'"),
+            _ => {
+                top_net_setting = .Some(rv)
+            }
         }
+    }
+    let sys_net_setting: Option<toml.Value> = match sys_opt {
+        .Some(sys_tbl) => sys_tbl.get("network"),
+        .None => .None,
+    }
+    if top_net_setting.is_some() && sys_net_setting.is_some() {
+        fail err("conflicting duplicate key 'network' defined at both top-level and [system]")
+    }
+    let (network, network_mode) = if top_net_setting is .Some(net_val) {
+        parse_network_setting(net_val, "network")?
+    } else if sys_net_setting is .Some(net_val) {
+        parse_network_setting(net_val, "system.network")?
     } else {
         (true, "host")
     }
-    let gui = opt_bool(sys_tbl, "system", "gui", false)?
-    let base = opt_str(sys_tbl, "system", "base", "linux-fhs")?
+    let gui = pick_bool_field(root, sys_opt, "gui", false)?
+    let base = match pick_str_field(root, sys_opt, "base")? {
+        .Some(v) => v,
+        .None => "linux-fhs",
+    }
     if base != "linux-fhs" {
         fail err("unsupported system.base '$base' (expected 'linux-fhs')")
     }
 
-    // [nix]
-    let .Some(nix_tbl) = root.get("nix") else {
-        fail err("missing required [nix] section")
+    // Optional [nix] (omitted in zero-nix app-list system.conf)
+    let nix = if root.get("nix") is .Some(nix_tbl) {
+        check_allowed_keys(nix_tbl, "nix", ["nixpkgs", "rev", "nar_hash"])?
+        let nixpkgs = req_str(nix_tbl, "nix", "nixpkgs")?
+        if nixpkgs.is_empty() {
+            fail err("nix.nixpkgs must not be empty")
+        }
+        let rev = opt_str(nix_tbl, "nix", "rev", "")?
+        let nar_hash = opt_str(nix_tbl, "nix", "nar_hash", "")?
+        NixPin { nixpkgs, rev, nar_hash }
+    } else {
+        NixPin { nixpkgs: "", rev: "", nar_hash: "" }
     }
-    check_allowed_keys(nix_tbl, "nix", ["nixpkgs", "rev", "nar_hash"])?
-    let nixpkgs = req_str(nix_tbl, "nix", "nixpkgs")?
-    if nixpkgs.is_empty() {
-        fail err("nix.nixpkgs must not be empty")
-    }
-    let rev = opt_str(nix_tbl, "nix", "rev", "")?
-    let nar_hash = opt_str(nix_tbl, "nix", "nar_hash", "")?
-    let nix = NixPin { nixpkgs, rev, nar_hash }
 
     // [env]
     let env: Vec<EnvEntry> = []
@@ -337,15 +467,32 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
         }
     }
 
-    // [packages]
+    // Top-level apps = [...] and optional legacy [packages].devtools
+    let apps: Vec<str> = []
+    let has_apps = root.get("apps").is_some()
+    let has_devtools = false
     let devtools: Vec<str> = []
     if root.get("packages") is .Some(pkg_tbl) {
         check_allowed_keys(pkg_tbl, "packages", ["devtools"])?
-        let raw_pkgs = opt_str_list(pkg_tbl, "packages", "devtools")?
-        for p in raw_pkgs {
-            validate_nix_attr(p, "packages.devtools")?
-            devtools.push(p.clone())
+        if pkg_tbl.get("devtools").is_some() {
+            has_devtools = true
+            let raw_pkgs = opt_str_list(pkg_tbl, "packages", "devtools")?
+            for p in raw_pkgs {
+                validate_nix_attr(p, "packages.devtools")?
+                devtools.push(p.clone())
+            }
         }
+    }
+    if has_apps && has_devtools {
+        fail err("specify either top-level 'apps' or [packages].devtools, not both")
+    }
+    if has_apps {
+        let raw_apps = opt_str_list(root, "root", "apps")?
+        for a in raw_apps {
+            let _ = resolve_app_spec(a)?
+            apps.push(a.clone())
+        }
+        devtools = resolve_all_apps(apps)?
     }
 
     // [[flake]]
@@ -504,7 +651,7 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
 
     // [network]
     let network_allow: Vec<str> = []
-    if root.get("network") is .Some(net_tbl) {
+    if root_net_table is .Some(net_tbl) {
         check_allowed_keys(net_tbl, "network", ["allow"])?
         let raw_allow = opt_str_list(net_tbl, "network", "allow")?
         for entry in raw_allow {
@@ -559,6 +706,8 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
 
     SystemConf {
         name,
+        channel,
+        apps,
         hostname,
         shell,
         workdir,
@@ -688,6 +837,8 @@ pub fn scratch_config(
     }
     SystemConf {
         name: "scratch",
+        channel: "26.05",
+        apps: devtools.clone(),
         hostname: "scratch",
         shell: "/bin/bash",
         workdir: "/work",

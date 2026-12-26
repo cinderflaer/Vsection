@@ -343,3 +343,283 @@ pub fn render_template_toml(
     }
     out
 }
+
+pub fn render_app_conf_toml(name: str, channel: str, apps: Vec<str>) -> str {
+    let out = ""
+    out.push("# Venesection workspace configuration\n")
+    out.push("name = ")
+    out.push(toml.format_toml_string(name))
+    out.push("\n")
+    out.push("channel = ")
+    out.push(toml.format_toml_string(channel))
+    out.push("\n\n")
+    out.push("apps = ")
+    out.push(format_apps_toml_array(apps))
+    out.push("\n")
+    out
+}
+
+priv fn lookup_app_template(template: str) -> TemplateSpec fails { Error } {
+    if template == "blood" {
+        return TemplateSpec {
+            devtools: [
+                "git",
+                "ripgrep",
+                "fd",
+                "jq",
+                "curl",
+                "tar",
+                "gzip",
+                "xz",
+                "clang@21",
+                "lld@21",
+                "pkg-config",
+            ],
+            env: [
+                EnvEntry { key: "LANG", value: "C.UTF-8" },
+                EnvEntry { key: "BLOOD_TOOLCHAIN", value: "local" },
+                EnvEntry { key: "BLOOD_CC", value: "clang" },
+                EnvEntry { key: "BLOOD_STD_STORE", value: "/root/.cache/blood/toolchain-0.0.23/std-store" },
+                EnvEntry { key: "BLOOD_CACHE_DIR", value: "/root/.cache/blood" },
+            ],
+            caches: [
+                TemplateCache {
+                    name: "blood",
+                    target: "/root/.cache/blood",
+                    ttl: "30d",
+                    scope: "shared",
+                    max_size: "4G",
+                },
+            ],
+            on_create_raw: [
+                blood_on_create_script(),
+                "\"git config --global init.defaultBranch main\"",
+            ],
+        }
+    }
+    if template == "rust" {
+        return TemplateSpec {
+            devtools: [
+                "git",
+                "ripgrep",
+                "fd",
+                "jq",
+                "curl",
+                "rust",
+                "pkg-config",
+                "gcc",
+            ],
+            env: [
+                EnvEntry { key: "LANG", value: "C.UTF-8" },
+                EnvEntry { key: "CARGO_HOME", value: "/root/.cargo" },
+                EnvEntry { key: "CARGO_TARGET_DIR", value: "/root/.cache/cargo-target" },
+                EnvEntry { key: "RUST_BACKTRACE", value: "1" },
+            ],
+            caches: [
+                TemplateCache {
+                    name: "cargo",
+                    target: "/root/.cargo",
+                    ttl: "14d",
+                    scope: "shared",
+                    max_size: "8G",
+                },
+                TemplateCache {
+                    name: "cargo-target",
+                    target: "/root/.cache/cargo-target",
+                    ttl: "7d",
+                    scope: "project",
+                    max_size: "8G",
+                },
+            ],
+            on_create_raw: [],
+        }
+    }
+    if template == "go" {
+        return TemplateSpec {
+            devtools: [
+                "git",
+                "ripgrep",
+                "fd",
+                "jq",
+                "curl",
+                "go",
+                "gopls",
+                "golangci-lint",
+            ],
+            env: [
+                EnvEntry { key: "LANG", value: "C.UTF-8" },
+                EnvEntry { key: "GOPATH", value: "/root/go" },
+                EnvEntry { key: "GOMODCACHE", value: "/root/go/pkg/mod" },
+                EnvEntry { key: "GOCACHE", value: "/root/.cache/go-build" },
+            ],
+            caches: [
+                TemplateCache {
+                    name: "gomod",
+                    target: "/root/go/pkg/mod",
+                    ttl: "14d",
+                    scope: "shared",
+                    max_size: "4G",
+                },
+                TemplateCache {
+                    name: "gobuild",
+                    target: "/root/.cache/go-build",
+                    ttl: "7d",
+                    scope: "project",
+                    max_size: "4G",
+                },
+            ],
+            on_create_raw: [],
+        }
+    }
+    if template == "python" {
+        return TemplateSpec {
+            devtools: [
+                "git",
+                "ripgrep",
+                "fd",
+                "jq",
+                "curl",
+                "python",
+                "uv",
+                "ruff",
+            ],
+            env: [
+                EnvEntry { key: "LANG", value: "C.UTF-8" },
+                EnvEntry { key: "UV_CACHE_DIR", value: "/root/.cache/uv" },
+                EnvEntry { key: "PIP_CACHE_DIR", value: "/root/.cache/pip" },
+                EnvEntry { key: "PYTHONDONTWRITEBYTECODE", value: "1" },
+            ],
+            caches: [
+                TemplateCache {
+                    name: "uv",
+                    target: "/root/.cache/uv",
+                    ttl: "14d",
+                    scope: "shared",
+                    max_size: "4G",
+                },
+                TemplateCache {
+                    name: "pip",
+                    target: "/root/.cache/pip",
+                    ttl: "14d",
+                    scope: "shared",
+                    max_size: "2G",
+                },
+            ],
+            on_create_raw: [],
+        }
+    }
+    if template == "node" {
+        return TemplateSpec {
+            devtools: [
+                "git",
+                "ripgrep",
+                "fd",
+                "jq",
+                "curl",
+                "node",
+                "pnpm",
+            ],
+            env: [
+                EnvEntry { key: "LANG", value: "C.UTF-8" },
+                EnvEntry { key: "PNPM_HOME", value: "/root/.local/share/pnpm" },
+                EnvEntry { key: "npm_config_cache", value: "/root/.cache/npm" },
+                EnvEntry { key: "XDG_CACHE_HOME", value: "/root/.cache" },
+            ],
+            caches: [
+                TemplateCache {
+                    name: "pnpm-store",
+                    target: "/root/.local/share/pnpm/store",
+                    ttl: "14d",
+                    scope: "shared",
+                    max_size: "4G",
+                },
+                TemplateCache {
+                    name: "npm-cache",
+                    target: "/root/.cache/npm",
+                    ttl: "14d",
+                    scope: "shared",
+                    max_size: "2G",
+                },
+            ],
+            on_create_raw: [],
+        }
+    }
+    fail err("unknown template '$template' (valid templates: blood, rust, go, python, node)")
+}
+
+pub fn render_app_template_toml(
+    template: str,
+    name: str,
+    channel: str,
+    extra_apps: Vec<str>,
+) -> str fails { Error } {
+    validate_channel(channel)?
+    let spec = lookup_app_template(template)?
+    let apps: Vec<str> = []
+    for a in spec.devtools {
+        apps.push(a.clone())
+    }
+    for a in extra_apps {
+        let _ = resolve_app_spec(a)?
+        if !apps.contains(a) {
+            apps.push(a.clone())
+        }
+    }
+
+    let out = ""
+    out.push("# Venesection workspace configuration (template: ")
+    out.push(template)
+    out.push(")\n")
+    out.push("name = ")
+    out.push(toml.format_toml_string(name))
+    out.push("\n")
+    out.push("channel = ")
+    out.push(toml.format_toml_string(channel))
+    out.push("\n\n")
+
+    out.push("apps = ")
+    out.push(format_apps_toml_array(apps))
+    out.push("\n\n")
+
+    out.push("[env]\n")
+    for e in spec.env {
+        out.push(e.key)
+        out.push(" = ")
+        out.push(toml.format_toml_string(e.value))
+        out.push("\n")
+    }
+    out.push("\n")
+
+    out.push("[setup]\n")
+    if spec.on_create_raw.is_empty() {
+        out.push("on_create = []\n")
+    } else {
+        out.push("on_create = [\n")
+        for c in spec.on_create_raw {
+            out.push("    ")
+            out.push(c)
+            out.push(",\n")
+        }
+        out.push("]\n")
+    }
+
+    for c in spec.caches {
+        out.push("\n[[cache]]\n")
+        out.push("name = ")
+        out.push(toml.format_toml_string(c.name))
+        out.push("\n")
+        out.push("target = ")
+        out.push(toml.format_toml_string(c.target))
+        out.push("\n")
+        out.push("ttl = ")
+        out.push(toml.format_toml_string(c.ttl))
+        out.push("\n")
+        out.push("scope = ")
+        out.push(toml.format_toml_string(c.scope))
+        out.push("\n")
+        out.push("max_size = ")
+        out.push(toml.format_toml_string(c.max_size))
+        out.push("\n")
+    }
+    out
+}

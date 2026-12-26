@@ -1,0 +1,146 @@
+namespace conf
+
+pub const LOCKFILE_VERSION: u32 = 2
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LockedStoreItem {
+    pub path: str
+    pub url: str
+    pub compression: str
+    pub file_hash: str
+    pub file_size: u64
+    pub nar_hash: str
+    pub nar_size: u64
+    pub references: Vec<str>
+    pub sig: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LockedArchClosure {
+    pub root_packages: Vec<str>
+    pub bash_path: str
+    pub coreutils_path: str
+    pub glibc_path: str
+    pub cacert_path: str
+    pub tzdata_path: str
+    pub items: Vec<LockedStoreItem>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SystemLock {
+    pub version: u32
+    pub channel: str
+    pub apps: Vec<str>
+    @std.Json(omit_empty)
+    pub x86_64_linux: Option<LockedArchClosure>
+    @std.Json(omit_empty)
+    pub aarch64_linux: Option<LockedArchClosure>
+}
+
+pub fn lock_path_for_conf(conf_path: str) -> str {
+    if conf_path.ends_with(".conf") && conf_path.len() > 5 {
+        let stem = conf_path[0..(conf_path.len() - 5)].clone()
+        return "${stem}.lock"
+    }
+    "${conf_path}.lock"
+}
+
+pub fn encode_system_lock(lock: SystemLock) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.encode_pretty_into(lock, std.json.PrettyOptions { indent: 2, max_output: 0 }, mut out)
+    out.to_str() catch {
+        std.Malformed => std.json.encode(lock)
+    }
+}
+
+pub fn decode_system_lock(raw: str) -> SystemLock fails { Error } {
+    let lock = std.json.decode<SystemLock>(raw) catch {
+        std.json.Bad { .. } => fail err("invalid lockfile JSON")
+    }
+    if lock.version != LOCKFILE_VERSION {
+        fail err("unsupported lockfile version ${lock.version} (expected $LOCKFILE_VERSION)")
+    }
+    validate_channel(lock.channel)?
+    lock
+}
+
+pub fn lock_closure_for_system(lock: SystemLock, system: str) -> Option<LockedArchClosure> {
+    if system == "x86_64-linux" {
+        lock.x86_64_linux.clone()
+    } else if system == "aarch64-linux" {
+        lock.aarch64_linux.clone()
+    } else {
+        .None
+    }
+}
+
+priv fn dedup_sort_strs(xs: Vec<str>) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for x in xs {
+        if seen.insert(x.clone()) {
+            out.push(x.clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+pub fn lock_matches_config(
+    lock: SystemLock,
+    channel: str,
+    resolved_apps: Vec<str>,
+    system: str,
+) -> bool {
+    if lock.version != LOCKFILE_VERSION {
+        return false
+    }
+    if lock.channel != channel {
+        return false
+    }
+    if lock_closure_for_system(lock, system).is_none() {
+        return false
+    }
+    let want = dedup_sort_strs(resolved_apps)
+    let got_res = try resolve_all_apps(lock.apps)
+    let got = match got_res {
+        .Ok(xs) => xs,
+        .Err(_) => dedup_sort_strs(lock.apps),
+    }
+    if want.len() != got.len() {
+        return false
+    }
+    for i in 0..want.len() {
+        if want[i] != got[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn compute_env_id_from_closure(closure: LockedArchClosure, system: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("venesection-closure-v2")
+    buf.push_byte(0)
+    push_len_str(mut buf, system)
+
+    let roots = dedup_sort_strs(closure.root_packages)
+    buf.push_u64_le(roots.len())
+    for r in roots {
+        push_len_str(mut buf, r)
+    }
+
+    let entries: Vec<str> = []
+    for it in closure.items {
+        entries.push("${it.path}:${it.nar_hash}")
+    }
+    let sorted_entries = dedup_sort_strs(entries)
+    buf.push_u64_le(sorted_entries.len())
+    for e in sorted_entries {
+        push_len_str(mut buf, e)
+    }
+
+    let digest = std.hash.blake3(buf.view_of())
+    let hex_full = std.enc.hex_32(digest)
+    hex_full[0..16].clone()
+}
