@@ -21,7 +21,7 @@ Vsection is a **100% Pure Blood `v0.0.24`** repository (`5` packages, `35` sourc
 Develop inside a self-hosted Vsection workspace (`vsection up --name vsection-dev --copy .`) or with Blood `v0.0.24` + `clang` + `lld` on any Linux distro (optional `nix develop` also works):
 
 ```sh
-vsection exec vsection-dev --cwd /work/vsection -- sh -c '
+vsection exec vsection-dev --cwd /work/Vsection -- sh -c '
   blood check &&
   blood lint &&
   blood build vsection.main --release --opt 3 -o target/vsection

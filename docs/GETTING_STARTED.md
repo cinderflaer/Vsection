@@ -33,7 +33,7 @@ vsection --version
 
 ```sh
 git clone https://github.com/cinderflaer/Vsection.git
-cd vsection
+cd Vsection
 
 blood check &&
 blood lint &&
@@ -117,10 +117,10 @@ Vsection bind-mounts `<repo>/.git` so `git status`, `git diff`, and `git commit`
 The repository ships its own zero-Nix [`/system.conf`](/system.conf) and [`/system.lock`](/system.lock) with `clang@21`, `lld@21`, `git`, `ripgrep`, `fd`, `jq`, and SHA-256-verified Blood `0.0.24` cached in a 30-day shared `blood` cache:
 
 ```sh
-cd vsection
+cd Vsection
 vsection up --name vsection-dev --copy .
-vsection exec vsection-dev --cwd /work/vsection -- blood check
-vsection exec vsection-dev --cwd /work/vsection -- blood test pkg/conf pkg/store pkg/state
+vsection exec vsection-dev --cwd /work/Vsection -- blood check
+vsection exec vsection-dev --cwd /work/Vsection -- blood test pkg/conf pkg/store pkg/state
 vsection down vsection-dev
 ```
 

@@ -93,7 +93,7 @@ Prebuilt SHA-256-verified tarballs for `x86_64-linux` and `aarch64-linux` are pu
 ```sh
 # Or build from source on any Linux distro (requires Blood 0.0.24, clang, lld, curl)
 git clone https://github.com/cinderflaer/Vsection.git
-cd vsection
+cd Vsection
 blood check &&
 blood lint &&
 blood build vsection.main --release --opt 3 -o target/vsection &&
@@ -111,7 +111,7 @@ Optional NixOS and Home Manager packaging (`packages.default`, `nixosModules.def
 - **Self-hosting ([`/system.conf`](/system.conf), [`/system.lock`](/system.lock)):** Develop, test, and build Vsection itself inside a Vsection sandbox (SHA-256-verified Blood `0.0.24` persisted in a 30-day shared `blood` cache + `clang@21` + `lld@21`):
   ```sh
   vsection up --name vsection-dev --copy .
-  vsection exec vsection-dev --cwd /work/vsection -- blood test pkg/conf pkg/store pkg/state
+  vsection exec vsection-dev --cwd /work/Vsection -- blood test pkg/conf pkg/store pkg/state
   ```
 - **Native MCP server (`vsection mcp`):** Exposes **16 tools** (`vsection_up`, `vsection_exec`, `vsection_run`, `vsection_down`, `vsection_ls`, `vsection_path`, `vsection_diff`, `vsection_export`, `vsection_snapshot`, `vsection_reset`, `vsection_cache_ls`, `vsection_cache_prune`, `vsection_add`, `vsection_remove`, `vsection_search`, `vsection_update`) over newline-delimited JSON-RPC 2.0 stdio with zero external dependencies. Example MCP client config:
   ```json
@@ -133,7 +133,7 @@ Optional NixOS and Home Manager packaging (`packages.default`, `nixosModules.def
 
 Full breakdown and reproducible harness: [`/docs/BENCHMARKS.md`](/docs/BENCHMARKS.md).
 
-Host: Linux `7.3.10` `x86_64` (AMD Ryzen 5 7600 6-Core Processor, Btrfs). Binary: `vsection 0.0.1` (`3,153,208 B` / `3.01 MiB`, `--release --opt 3`, **`15.90 MB`** peak child RSS), 10-iteration medians after 1 warmup iteration using isolated `VSECTION_STATE_DIR` and `VSECTION_CACHE_DIR` with [`/system.conf`](/system.conf) + [`/system.lock`](/system.lock) (`9` apps, `126` store items):
+Host: Linux `7.3.10` `x86_64` (AMD Ryzen 5 7600 6-Core Processor, Btrfs). Binary: `v0.0.1` release baseline (measured prior to the `v0.0.3` rename; `3,153,208 B` / `3.01 MiB`, `--release --opt 3`, **`15.90 MB`** peak child RSS), 10-iteration medians after 1 warmup iteration using isolated `VSECTION_STATE_DIR` and `VSECTION_CACHE_DIR` with [`/system.conf`](/system.conf) + [`/system.lock`](/system.lock) (`9` apps, `126` store items):
 
 | Operation | Median | Min | Max |
 | :--- | ---: | ---: | ---: |
