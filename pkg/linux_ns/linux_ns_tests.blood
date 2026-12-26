@@ -162,6 +162,10 @@ test "live rootless namespace anchor, overlayfs, pivot_root, setns, and shutdown
             wayland_host_sock: .None
             caches: []
             mounts: mounts
+            user_name: "root"
+            user_uid: 0
+            user_gid: 0
+            user_home: "/root"
         }
 
         // Launch run_anchor_main in a forked child with a readiness pipe
@@ -220,6 +224,10 @@ test "live rootless namespace anchor, overlayfs, pivot_root, setns, and shutdown
                 ]
                 env: ["PATH=/bin", "HOME=/root", "USER=root"]
                 cgroup_path: ""
+                user_name: "root"
+                user_uid: 0
+                user_gid: 0
+                user_home: "/root"
             })?
             assert exit_code == 0
 
@@ -238,10 +246,14 @@ test "live rootless namespace anchor, overlayfs, pivot_root, setns, and shutdown
                 program: "/bin/sh"
                 args: [
                     "-c",
-                    "grep -q venesection-smoke /etc/hosts && grep -q '^root:.*:/bin/sh$' /etc/passwd && grep -q 'root@venesection-smoke:' /etc/profile",
+                    "grep -q venesection-smoke /etc/hosts && grep -q '^root:.*:/bin/sh$' /etc/passwd && grep -q '@venesection-smoke:' /etc/profile",
                 ]
                 env: ["PATH=/bin", "HOME=/root", "USER=root"]
                 cgroup_path: ""
+                user_name: "root"
+                user_uid: 0
+                user_gid: 0
+                user_home: "/root"
             })?
             assert etc_check == 0
 
@@ -256,6 +268,10 @@ test "live rootless namespace anchor, overlayfs, pivot_root, setns, and shutdown
                     args: ["-c", "echo PWNED > /mnt/shm_ro.txt 2>/dev/null"]
                     env: ["PATH=/bin", "HOME=/root", "USER=root"]
                     cgroup_path: ""
+                    user_name: "root"
+                    user_uid: 0
+                    user_gid: 0
+                    user_home: "/root"
                 })?
                 assert ro_write_code != 0
                 let shm_after = read_file_fd_text(shm_probe)?
@@ -292,6 +308,10 @@ test "run_anchor_main writes ERR to ready_fd on early failure" {
             wayland_host_sock: .None
             caches: []
             mounts: []
+            user_name: "root"
+            user_uid: 0
+            user_gid: 0
+            user_home: "/root"
         }
         let res = try run_anchor_main(long_dir, cfg, fds[1])
         assert res.is_err()

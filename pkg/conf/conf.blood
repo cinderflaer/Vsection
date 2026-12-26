@@ -85,11 +85,29 @@ pub fn ResourceLimits.has_any(limits: ResourceLimits) -> bool {
 }
 
 @derive(std.Eq, std.Show)
+pub struct UserSpec {
+    pub name: str
+    pub uid: u32
+    pub gid: u32
+    pub home: str
+}
+
+pub fn default_root_user() -> UserSpec {
+    UserSpec {
+        name: "root"
+        uid: 0
+        gid: 0
+        home: "/root"
+    }
+}
+
+@derive(std.Eq, std.Show)
 pub struct SystemConf {
     pub name: str
     pub hostname: str
     pub shell: str
     pub workdir: str
+    pub user: str
     pub network: bool
     pub gui: bool
     pub base: str
@@ -223,7 +241,7 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
     check_allowed_keys(
         sys_tbl,
         "system",
-        ["name", "hostname", "shell", "workdir", "network", "gui", "base"],
+        ["name", "hostname", "shell", "workdir", "user", "network", "gui", "base"],
     )?
     let name = req_str(sys_tbl, "system", "name")?
     if !validate_ident(name) {
@@ -237,6 +255,8 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
     validate_shell_path(shell)?
     let workdir = opt_str(sys_tbl, "system", "workdir", "/work")?
     validate_guest_target(workdir, true)?
+    let user = opt_str(sys_tbl, "system", "user", "root")?
+    let _ = parse_user_spec(user)?
     let network = opt_bool(sys_tbl, "system", "network", true)?
     let gui = opt_bool(sys_tbl, "system", "gui", false)?
     let base = opt_str(sys_tbl, "system", "base", "linux-fhs")?
@@ -444,6 +464,7 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
         hostname,
         shell,
         workdir,
+        user,
         network,
         gui,
         base,
@@ -559,6 +580,7 @@ pub fn scratch_config(
         hostname: "scratch",
         shell: "/bin/bash",
         workdir: "/work",
+        user: "root",
         network,
         gui,
         base: "linux-fhs",

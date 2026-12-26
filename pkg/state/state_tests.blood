@@ -20,6 +20,7 @@ priv fn sample_session(id: str, name: str, pid: u64, ticks: u64) -> SessionRecor
         env_vals: ["C.UTF-8"]
         cache_keys: ["shared/cargo"]
         cgroup_path: ""
+        user: ""
     }
 }
 
@@ -158,8 +159,10 @@ test "select_session resolution rules" {
 test "JSON round-trips for SessionRecord, CacheMeta, GcRootMeta" {
     let rec = sample_session("demo-abcdef", "demo", 4242, 99999)
     rec.cgroup_path = "/sys/fs/cgroup/user.slice/venesection-demo.scope"
+    rec.user = "builder:1500:1500"
     let rec_json = encode_session(rec)
     assert rec_json.contains("cgroup_path")
+    assert rec_json.contains("builder:1500:1500")
     let rec2 = decode_session(rec_json)?
     assert rec2.id == "demo-abcdef"
     assert rec2.anchor_pid == 4242
@@ -168,14 +171,16 @@ test "JSON round-trips for SessionRecord, CacheMeta, GcRootMeta" {
     assert rec2.env_vals[0] == "C.UTF-8"
     assert rec2.cache_keys[0] == "shared/cargo"
     assert rec2.cgroup_path == "/sys/fs/cgroup/user.slice/venesection-demo.scope"
+    assert rec2.user == "builder:1500:1500"
 
-    // Empty cgroup_path is omitted and old session.json files lacking it decode cleanly.
+    // Empty cgroup_path and user are omitted and old session.json files lacking them decode cleanly.
     let legacy_json = """
     {"id":"old-1","name":"old","env_id":"0123456789abcdef","conf_path":"","rootfs_path":"/nix/store/old","workdir_guest":"/work","workdir_host":"/state/old/work","hostname":"old","shell":"/bin/bash","network":true,"gui":false,"anchor_pid":100,"anchor_start_ticks":200,"created_at":1700000000,"env_keys":[],"env_vals":[],"cache_keys":[]}
     """
     let legacy = decode_session(legacy_json)?
     assert legacy.id == "old-1"
     assert legacy.cgroup_path == ""
+    assert legacy.user == ""
 
     let cm = CacheMeta {
         key: "shared/cargo"

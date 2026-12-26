@@ -10,6 +10,7 @@ name = "myproj"                 # required: [a-zA-Z0-9._-]{1,64}, cannot start w
 hostname = "myproj"             # optional: defaults to system.name (written to upper/etc at runtime)
 shell = "/bin/bash"             # optional: defaults to "/bin/bash"
 workdir = "/work"               # optional: normalized absolute guest path, default "/work"
+user = "root"                   # optional: default guest user ("root", "nobody", "<name>", "<uid>", "<uid>:<gid>", or "<name>:<uid>:<gid>")
 network = true                  # optional: true = host netns + /etc/resolv.conf; false = CLONE_NEWNET
 gui = false                     # optional: true = Wayland socket + /dev/dri passthrough
 base = "linux-fhs"              # optional: default "linux-fhs"
@@ -68,7 +69,8 @@ scope = "shared"                # "shared" (longest TTL wins across projects) or
 ## Validation & Reproducibility Rules
 
 - **No silent drift:** `build`, `up`, and `run` refuse any `system.conf` lacking a 40-lowercase-hex `[nix].rev`, a `sha256-` `[nix].nar_hash`, or pins on any `[[flake]]` entry. Run `venesection lock` to update pins inline while preserving comments and formatting.
-- **Canonical `env_id`:** 16 lowercase hex chars from BLAKE3 over `(base, nix.rev, nix.nar_hash, sorted devtools, sorted flakes)`. Two projects with the same inputs share one `/nix/store` GC root (`0.98 ms` warm hit) while keeping isolated per-session `/etc/{hosts,passwd,profile}`. `[limits]` does **not** affect `env_id`.
+- **Canonical `env_id`:** 16 lowercase hex chars from BLAKE3 over `(base, nix.rev, nix.nar_hash, sorted devtools, sorted flakes)`. Two projects with the same inputs share one `/nix/store` GC root (`0.98 ms` warm hit) while keeping isolated per-session `/etc/{hosts,passwd,group,profile}`. `[system].user` and `[limits]` do **not** affect `env_id`.
+- **Non-root guest user (`[system].user` / `--user`):** Defaults to `"root"` (zero-overhead fast path). When a non-root user is selected (`uid != 0 || gid != 0`), Venesection ensures `/etc/passwd`, `/etc/group`, and `/home/<name>` exist in the session's ephemeral `overlayfs` `upper/` (using `O_NOFOLLOW`), then creates a nested `CLONE_NEWUSER` mapping `<uid> 0 1` and `<gid> 0 1` so tools that refuse UID 0 (Chromium, Playwright, `makepkg`) see a genuine non-root identity and cannot `mount()` on the rootfs while `/work` and host mounts remain seamlessly read/write. `[setup].on_create` hooks always run as `root` so setup commands retain full `/etc`/`/usr` privileges. `65535` (`overflowuid`) and IDs `> 2147483647` are rejected.
 - **Resource limits (`[limits]`):** When omitted, session creation uses the zero-overhead in-memory `spawn_anchor_direct` path. When set, Venesection enforces limits via direct delegated cgroup v2 (`VENESECTION_CGROUP_ROOT`) or `systemd-run --user --scope` and fails explicitly if neither backend or a requested controller is available.
 - **Reserved guest targets:** `workdir`, `cache.target`, and `mount.target` cannot equal `/`, `/proc`, `/dev`, `/sys`, `/nix`, `/nix/store`, `/tmp`, or `/run`, cannot sit under `/proc/`, `/dev/`, `/sys/`, or `/nix/store/`, and cannot overlap each other. Subpaths under `/tmp/*` and `/run/*` are allowed.
 - **Cache TTL semantics:** `ttl` must be strictly positive (`> 0`) or `"forever"`. Ephemeral directories simply omit `[[cache]]`. When two projects declare the same `scope = "shared"` cache name with different TTLs, the **longest TTL wins** (`"forever"` beats any finite duration). Active sessions always protect their bound caches and GC roots from `cache prune`.

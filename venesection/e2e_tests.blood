@@ -134,10 +134,12 @@ test "guest env sanitization removes host BASH_ENV and applies custom env" {
             env_vals: ["en_US.UTF-8", "hello"]
             cache_keys: []
             cgroup_path: ""
+            user: ""
         }
-        let env = build_guest_env(rec)
+        let env = build_guest_env(rec, conf.default_root_user())
         assert env.contains("HOME=/root")
         assert env.contains("USER=root")
+        assert env.contains("LOGNAME=root")
         assert env.contains("WAYLAND_DISPLAY=venesection-wayland")
         assert env.contains("XDG_RUNTIME_DIR=/run")
         assert env.contains("LANG=en_US.UTF-8")
@@ -146,6 +148,12 @@ test "guest env sanitization removes host BASH_ENV and applies custom env" {
         for e in env {
             assert !e.starts_with("BASH_ENV=")
         }
+
+        let dev_user = conf.parse_user_spec("dev")?
+        let dev_env = build_guest_env(rec, dev_user)
+        assert dev_env.contains("HOME=/home/dev")
+        assert dev_env.contains("USER=dev")
+        assert dev_env.contains("LOGNAME=dev")
     }
 }
 
@@ -776,6 +784,104 @@ test "live e2e full suite against release binary" {
             assert run_lim.stdout.contains("venesection-")
             assert dir_entry_count(std.path.join(state_dir, "sessions")) == 0
         }
+
+        // =========================================================================
+        // 7. Non-root `--user` execution (nested userns)
+        // =========================================================================
+        // 7a. `run --user dev`: uid=1000, gid=1000, whoami=dev, HOME=/home/dev, /work R/W, mount refused
+        let run_dev = run_bin(
+            bin,
+            [
+                "run",
+                "--user",
+                "dev",
+                "--",
+                "sh",
+                "-c",
+                "id -u; id -g; whoami; echo $$HOME; printf ok-dev > /work/from_dev.txt && cat /work/from_dev.txt; echo; mount -t tmpfs tmpfs /tmp 2>/dev/null && echo MOUNT_ALLOWED || echo MOUNT_REFUSED",
+            ],
+            empty_dir,
+            env,
+        )
+        assert_cmd_ok("run --user dev", run_dev)
+        let dev_lines = run_dev.stdout.lines()
+        assert dev_lines.len() >= 6
+        assert dev_lines[0].trim() == "1000"
+        assert dev_lines[1].trim() == "1000"
+        assert dev_lines[2].trim() == "dev"
+        assert dev_lines[3].trim() == "/home/dev"
+        assert dev_lines[4].trim() == "ok-dev"
+        assert dev_lines[5].trim() == "MOUNT_REFUSED"
+        assert dir_entry_count(std.path.join(state_dir, "sessions")) == 0
+
+        // 7b. `exec --user 1234:1234` on an existing root session; subsequent exec stays root (0)
+        let up_nr = run_bin(bin, ["up", "-c", main_conf.clone(), "--name", "sess_nr"], work_proj, env)
+        assert_cmd_ok("up sess_nr", up_nr)
+        let nr_work = read_file_str(std.path.join(state_dir, "sessions/sess_nr/session.json"))
+        let nr_rec = state.decode_session(nr_work) catch {
+            state.Error { .. } => {
+                assert false
+                return
+            }
+        }
+
+        let ex_1234 = run_bin(
+            bin,
+            [
+                "exec",
+                "--user",
+                "1234:1234",
+                "sess_nr",
+                "--",
+                "sh",
+                "-c",
+                "id -u; id -g; echo $$HOME; printf ok > /work/from_1234.txt",
+            ],
+            work_proj,
+            env,
+        )
+        assert_cmd_ok("exec --user 1234:1234", ex_1234)
+        let l1234 = ex_1234.stdout.lines()
+        assert l1234.len() >= 3
+        assert l1234[0].trim() == "1234"
+        assert l1234[1].trim() == "1234"
+        assert l1234[2].trim() == "/home/user1234"
+        assert read_file_str(std.path.join(nr_rec.workdir_host, "from_1234.txt")) == "ok"
+
+        let ex_still_root = run_bin(bin, ["exec", "sess_nr", "--", "id", "-u"], work_proj, env)
+        assert_cmd_ok("exec still root", ex_still_root)
+        assert ex_still_root.stdout.trim() == "0"
+        let down_nr = run_bin(bin, ["down", "sess_nr"], work_proj, env)
+        assert_cmd_ok("down sess_nr", down_nr)
+
+        // 7c. `[system].user = "builder:1500:1500"`: default exec is 1500:1500 (builder), --user root overrides to 0
+        let builder_conf = std.path.join(work_proj, "builder.conf")
+        let builder_toml = conf_text.replace("shell = \"/bin/bash\"", "shell = \"/bin/bash\"\nuser = \"builder:1500:1500\"")
+        write_file_str(builder_conf, builder_toml)
+
+        let up_b = run_bin(bin, ["up", "-c", builder_conf.clone(), "--name", "sess_builder"], work_proj, env)
+        assert_cmd_ok("up sess_builder", up_b)
+
+        let ex_b = run_bin(
+            bin,
+            ["exec", "sess_builder", "--", "sh", "-c", "id -u; id -g; whoami; echo $$HOME"],
+            work_proj,
+            env,
+        )
+        assert_cmd_ok("exec sess_builder default", ex_b)
+        let bl = ex_b.stdout.lines()
+        assert bl.len() >= 4
+        assert bl[0].trim() == "1500"
+        assert bl[1].trim() == "1500"
+        assert bl[2].trim() == "builder"
+        assert bl[3].trim() == "/home/builder"
+
+        let ex_b_root = run_bin(bin, ["exec", "--user", "root", "sess_builder", "--", "id", "-u"], work_proj, env)
+        assert_cmd_ok("exec --user root override", ex_b_root)
+        assert ex_b_root.stdout.trim() == "0"
+
+        let down_b = run_bin(bin, ["down", "sess_builder"], work_proj, env)
+        assert_cmd_ok("down sess_builder", down_b)
 
         // Report informational warm timings (no wall-clock assertions!)
         let timing_msg = "E2E TIMINGS (ms): warm_build=$warm_build_ms warm_up=$warm_up_ms warm_exec=$warm_exec_ms warm_down=$warm_down_ms warm_run=$warm_run_ms\n"

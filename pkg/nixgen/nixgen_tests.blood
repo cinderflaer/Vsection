@@ -163,6 +163,7 @@ test "generate rejects unpinned config, bad flake name, and nix injection" {
             hostname: "t",
             shell: "/bin/bash",
             workdir: "/work",
+            user: "root",
             network: true,
             gui: false,
             base: "linux-fhs",

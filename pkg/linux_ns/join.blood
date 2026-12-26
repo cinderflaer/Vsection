@@ -35,6 +35,89 @@ priv fn resolve_program_in_env(program: str, env: Vec<str>) -> str needs { Linux
     program.clone()
 }
 
+priv fn has_etc_entry(content: str, name: str) -> bool {
+    let prefix = "$name:"
+    for line in content.lines() {
+        if line.starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ensure_etc_line_nofollow(path: str, name: str, entry: str) needs { Linux } fails { Error } {
+    let existing = ""
+    provide { std.mem.Arena } {
+        let cpath = cstr_or_err(path)?
+        let rfd_res = try Linux.open(cpath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0)
+        if rfd_res is .Ok(rfd) {
+            existing = read_all_fd(rfd, 1048576) catch {
+                err => {
+                    close_quiet(rfd)
+                    fail err
+                }
+            }
+            close_quiet(rfd)
+        }
+    }
+    if has_etc_entry(existing, name) {
+        return
+    }
+    let to_write = if !existing.is_empty() && !existing.ends_with("\n") {
+        "\n$entry"
+    } else {
+        entry.clone()
+    }
+    provide { std.mem.Arena } {
+        let cpath = cstr_or_err(path)?
+        let wfd = Linux.open(cpath, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_APPEND, 0o644) catch {
+            e => fail errno_error("open($path)", e)
+        }
+        defer close_quiet(wfd)
+        write_all_fd(wfd, std.bytes.of_str(to_write))?
+    }
+}
+
+priv fn setup_nested_nonroot_user(req: ExecRequest) needs { Linux } fails { Error } {
+    let uname = if req.user_name.is_empty() { "user${req.user_uid}" } else { req.user_name.clone() }
+    let uhome = if req.user_home.is_empty() { "/home/$uname" } else { req.user_home.clone() }
+    let shell = if (stat_path_kind("/bin/bash") catch { Error { .. } => 0u8 }) == 2 {
+        "/bin/bash"
+    } else {
+        "/bin/sh"
+    }
+
+    ensure_etc_line_nofollow(
+        "/etc/passwd",
+        uname,
+        "$uname:x:${req.user_uid}:${req.user_gid}:$uname:$uhome:$shell\n",
+    )?
+    ensure_etc_line_nofollow(
+        "/etc/group",
+        uname,
+        "$uname:x:${req.user_gid}:\n",
+    )?
+    if !uhome.is_empty() && uhome != "/" {
+        mkdir_p(uhome, 0o755)?
+    }
+
+    let _ = Linux.unshare(CLONE_NEWUSER) catch {
+        e => fail errno_error("unshare(CLONE_NEWUSER nested)", e)
+    }
+    write_file_raw("/proc/self/setgroups", "deny")?
+    write_file_raw("/proc/self/uid_map", "${req.user_uid} 0 1\n")?
+    write_file_raw("/proc/self/gid_map", "${req.user_gid} 0 1\n")?
+
+    let actual_uid = Linux.getuid()
+    let actual_gid = Linux.getgid()
+    if actual_uid != req.user_uid || actual_gid != req.user_gid {
+        fail Error {
+            code: -1
+            msg: "nested userns identity mismatch: expected ${req.user_uid}:${req.user_gid}, got $actual_uid:$actual_gid"
+        }
+    }
+}
+
 pub fn join_and_exec(req: ExecRequest) -> u8 needs { Linux } fails { Error } {
     if !is_anchor_alive(req.anchor_pid, req.anchor_start_ticks) {
         let apid = req.anchor_pid
@@ -159,6 +242,16 @@ pub fn join_and_exec(req: ExecRequest) -> u8 needs { Linux } fails { Error } {
                         std.os.Errno { .. } => {
                             Linux.exit_raw(126)
                             0i32
+                        }
+                    }
+                }
+
+                if req.user_uid != 0 || req.user_gid != 0 {
+                    setup_nested_nonroot_user(req) catch {
+                        err => {
+                            let msg = "venesection: failed to switch to non-root user '${req.user_name}': ${err.msg}\n"
+                            let _ = try_write_all_fd(2, std.bytes.of_str(msg))
+                            Linux.exit_raw(126)
                         }
                     }
                 }

@@ -530,3 +530,129 @@ pub fn format_cpu_quota_pct(quota_us: u64, period_us: u64) -> str {
     }
     "${pct_int}.${hundredths}%"
 }
+
+priv const MAX_USER_ID: u64 = 2147483647
+priv const OVERFLOW_USER_ID: u64 = 65535
+
+priv fn validate_posix_username(name: str) -> bool {
+    if name.is_empty() || name.len() > 32 {
+        return false
+    }
+    let first = name.byte(0)
+    let first_ok = (first >= 'a' && first <= 'z') || first == '_'
+    if !first_ok {
+        return false
+    }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_user_id_u32(s: str, label: str) -> u32 fails { Error } {
+    if !is_ascii_digits(s) {
+        fail v_err("invalid $label '$s' (expected numeric ID)")
+    }
+    let n = std.num.parse_u64(s) catch {
+        _ => fail v_err("$label '$s' overflows integer range")
+    }
+    if n == OVERFLOW_USER_ID {
+        fail v_err("invalid $label '65535' (reserved Linux overflow ID)")
+    }
+    if n > MAX_USER_ID {
+        fail v_err("invalid $label '$s' (must be <= 2147483647)")
+    }
+    n.to_u32()
+}
+
+pub fn parse_user_spec(raw: str) -> UserSpec fails { Error } {
+    if raw.is_empty() {
+        fail v_err("invalid user spec '' (expected name, uid, uid:gid, or name:uid:gid)")
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == 0 || b == '\n' || b == '\r' || b == ' ' || b == '\t' {
+            fail v_err("invalid user spec '$raw': contains control character or whitespace")
+        }
+    }
+
+    if raw == "root" || raw == "0" || raw == "0:0" {
+        return default_root_user()
+    }
+    if raw == "nobody" {
+        return UserSpec {
+            name: "nobody"
+            uid: 65534
+            gid: 65534
+            home: "/home/nobody"
+        }
+    }
+
+    let parts = raw.split(":")
+    if parts.len() == 1 {
+        if is_ascii_digits(raw) {
+            let uid = parse_user_id_u32(raw, "uid")?
+            if uid == 0 {
+                return default_root_user()
+            }
+            return UserSpec {
+                name: "user$uid"
+                uid: uid
+                gid: uid
+                home: "/home/user$uid"
+            }
+        }
+        if !validate_posix_username(raw) {
+            fail v_err("invalid username '$raw' (must match [a-z_][a-z0-9_-]{0,31})")
+        }
+        return UserSpec {
+            name: raw.clone()
+            uid: 1000
+            gid: 1000
+            home: "/home/$raw"
+        }
+    }
+
+    if parts.len() == 2 {
+        let uid = parse_user_id_u32(parts[0], "uid")?
+        let gid = parse_user_id_u32(parts[1], "gid")?
+        if uid == 0 && gid == 0 {
+            return default_root_user()
+        }
+        return UserSpec {
+            name: "user$uid"
+            uid: uid
+            gid: gid
+            home: "/home/user$uid"
+        }
+    }
+
+    if parts.len() == 3 {
+        let name = parts[0]
+        if !validate_posix_username(name) {
+            fail v_err("invalid username '$name' in user spec '$raw' (must match [a-z_][a-z0-9_-]{0,31})")
+        }
+        let uid = parse_user_id_u32(parts[1], "uid")?
+        let gid = parse_user_id_u32(parts[2], "gid")?
+        let home = if uid == 0 && name == "root" {
+            "/root"
+        } else {
+            "/home/$name"
+        }
+        return UserSpec {
+            name: name.clone()
+            uid: uid
+            gid: gid
+            home: home
+        }
+    }
+
+    fail v_err("invalid user spec '$raw' (expected name, uid, uid:gid, or name:uid:gid)")
+}

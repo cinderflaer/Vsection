@@ -31,6 +31,7 @@ pub const O_RDWR: i32 = 2
 pub const O_CREAT: i32 = 64
 pub const O_EXCL: i32 = 128
 pub const O_TRUNC: i32 = 512
+pub const O_APPEND: i32 = 1024
 pub const O_NONBLOCK: i32 = 2048
 pub const O_DIRECTORY: i32 = 65536
 pub const O_NOFOLLOW: i32 = 131072

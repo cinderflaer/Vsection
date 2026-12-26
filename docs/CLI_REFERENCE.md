@@ -8,8 +8,8 @@
 | `venesection lock [-c FILE]` | — | Resolve `[nix]` and all `[[flake]]` `rev` + `nar_hash` via `nix flake metadata --json` and edit `system.conf` inline without stripping comments |
 | `venesection build [-c FILE]` | — | Validate locked `system.conf` and build or reuse cached FHS rootfs (`env_id=...`, `rootfs=/nix/store/...`) |
 | `venesection up [OPTIONS]` | — | Spawn a disposable session, run `[setup].on_create`, and print session ID + host `work/` path |
-| `venesection enter [SESSION]` | `login`, `shell` | Open an interactive `root@<hostname>` login shell (`<shell> -l`) in `workdir` |
-| `venesection exec [SESSION] [--cwd DIR] [--] <CMD...>` | — | Execute `<CMD...>` inside the session and exit with its exact code (`128 + sig` on signal) |
+| `venesection enter [SESSION] [--user SPEC]` | `login`, `shell` | Open an interactive login shell (`<shell> -l`) in `workdir` (defaults to session user or `root`) |
+| `venesection exec [SESSION] [--cwd DIR] [--user SPEC] [--] <CMD...>` | — | Execute `<CMD...>` inside the session and exit with its exact code (`128 + sig` on signal) |
 | `venesection path [SESSION]` | — | Print the absolute host path to `<session>/work` |
 | `venesection diff [SESSION] [--work \| --upper \| --all] [--json]` | — | Safely inspect files, directories, symlinks, and overlayfs whiteouts in `work/` (default), `upper/`, or both without following guest symlinks (works on live and stale sessions) |
 | `venesection export [SESSION] <SRC_PATH> <DEST_PATH> [--upper] [--force]` | — | Safely copy a regular file or directory out of `work/` (default) or `upper/` (`--upper`) using `openat(..., O_NOFOLLOW)`. Rejects `..` traversal and symlinks in the source path; skips embedded symlinks/special files during directory export; requires `--force` to overwrite an existing destination |
@@ -34,6 +34,7 @@
 | `--copy <PATH>` | `up`, `run` | Copy local file or directory into disposable `<session>/work` (Btrfs `FICLONE` CoW reflink; host original untouched; preserves symlinks & executable bits) |
 | `--no-net` | `up`, `run` | Isolate network namespace (`CLONE_NEWNET`, loopback-only) |
 | `--gui` | `up`, `run` | Bind-mount host Wayland socket (`$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY` → `/run/venesection-wayland`) and `/dev/dri` if present |
+| `-u`, `--user <SPEC>` | `up`, `run`, `exec`, `enter` | Run as a non-root guest user via nested user namespace (`root`, `nobody`, `<name>`, `<uid>`, `<uid>:<gid>`, or `<name>:<uid>:<gid>`; rejects `65535`). On `up`/`run`, overrides `[system].user`; on `exec`/`enter`, overrides the session's default user for that invocation only |
 | `--memory-max <SIZE>` | `up`, `run` | Cap session memory via rootless cgroups v2 (e.g. `256M`, `2G`, `512MB`, raw bytes) |
 | `--pids-max <N>` | `up`, `run` | Cap session PID/task count via rootless cgroups v2 (positive integer `>= 1`) |
 | `--cpu-quota <QUOTA>` | `up`, `run` | Cap session CPU bandwidth via rootless cgroups v2 (e.g. `50%`, `150%`, `25.5%`, or `"50000 100000"`) |

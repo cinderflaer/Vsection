@@ -30,6 +30,8 @@ pub struct SessionRecord {
     pub cache_keys: Vec<str>
     @std.Json(omit_empty)
     pub cgroup_path: str
+    @std.Json(omit_empty)
+    pub user: str
 }
 
 @derive(std.Json)

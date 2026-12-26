@@ -546,3 +546,96 @@ test "parse [limits] rejects invalid values and unknown keys" {
     """
     assert (try parse(bad_pids_type)).is_err()
 }
+
+test "parse_user_spec valid forms and [system].user env_id invariance" {
+    let r1 = parse_user_spec("root")?
+    assert r1 == default_root_user()
+    assert r1.name == "root" && r1.uid == 0 && r1.gid == 0 && r1.home == "/root"
+
+    let r2 = parse_user_spec("0")?
+    assert r2 == default_root_user()
+
+    let r3 = parse_user_spec("0:0")?
+    assert r3 == default_root_user()
+
+    let nb = parse_user_spec("nobody")?
+    assert nb.name == "nobody" && nb.uid == 65534 && nb.gid == 65534 && nb.home == "/home/nobody"
+
+    let dev = parse_user_spec("dev")?
+    assert dev.name == "dev" && dev.uid == 1000 && dev.gid == 1000 && dev.home == "/home/dev"
+
+    let num = parse_user_spec("1234")?
+    assert num.name == "user1234" && num.uid == 1234 && num.gid == 1234 && num.home == "/home/user1234"
+
+    let pair = parse_user_spec("1234:5678")?
+    assert pair.name == "user1234" && pair.uid == 1234 && pair.gid == 5678 && pair.home == "/home/user1234"
+
+    let full = parse_user_spec("builder:2000:2001")?
+    assert full.name == "builder" && full.uid == 2000 && full.gid == 2001 && full.home == "/home/builder"
+
+    let under = parse_user_spec("_ci-bot_1")?
+    assert under.name == "_ci-bot_1" && under.uid == 1000 && under.gid == 1000 && under.home == "/home/_ci-bot_1"
+
+    let base_toml = """
+    [system]
+    name = "utest"
+    [nix]
+    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
+    rev = "0123456789abcdef0123456789abcdef01234567"
+    nar_hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    """
+    let user_toml = """
+    [system]
+    name = "utest"
+    user = "builder:1500:1500"
+    [nix]
+    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
+    rev = "0123456789abcdef0123456789abcdef01234567"
+    nar_hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    """
+    let cfg_base = parse(base_toml)?
+    let cfg_user = parse(user_toml)?
+    assert cfg_base.user == "root"
+    assert cfg_user.user == "builder:1500:1500"
+    assert compute_env_id(cfg_base) == compute_env_id(cfg_user)
+}
+
+test "parse_user_spec rejects invalid inputs and overflow IDs" {
+    let bad = [
+        "",
+        " ",
+        " dev",
+        "dev ",
+        "dev\n",
+        "dev\0x",
+        "Dev",
+        "1abc",
+        "-dev",
+        "65535",
+        "65535:1000",
+        "1000:65535",
+        "builder:65535:1000",
+        "builder:1000:65535",
+        "2147483648",
+        "1000:2147483648",
+        ":1000",
+        "1000:",
+        "dev:1000",
+        "1000:dev",
+        "a:b:c",
+        "a:1:2:3",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ]
+    for s in bad {
+        assert (try parse_user_spec(s)).is_err()
+    }
+
+    let bad_conf = """
+    [system]
+    name = "baduser"
+    user = "65535"
+    [nix]
+    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
+    """
+    assert (try parse(bad_conf)).is_err()
+}

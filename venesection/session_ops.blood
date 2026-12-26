@@ -221,6 +221,9 @@ pub fn resolve_config_for_session(
     if opts.gui {
         cfg.gui = true
     }
+    if opts.user is .Some(u) {
+        cfg.user = u.clone()
+    }
     if opts.memory_max is .Some(m) {
         cfg.limits.memory_max_bytes = .Some(m)
     }
@@ -258,7 +261,20 @@ priv fn generate_session_id(base_name: str, now_ns: i64, pid: u32) -> str {
     "$base_name-$suffix"
 }
 
-pub fn build_guest_env(rec: state.SessionRecord) -> Vec<str> needs { std.sys.Env } {
+pub fn resolve_user_spec(rec: state.SessionRecord, override_opt: Option<str>) -> conf.UserSpec fails { CliError } {
+    let raw = if override_opt is .Some(u) {
+        u.clone()
+    } else if !rec.user.is_empty() {
+        rec.user.clone()
+    } else {
+        "root"
+    }
+    conf.parse_user_spec(raw) catch {
+        e => fail cli_err("invalid user spec '$raw': ${e.msg}")
+    }
+}
+
+pub fn build_guest_env(rec: state.SessionRecord, user: conf.UserSpec) -> Vec<str> needs { std.sys.Env } {
     let keys: Vec<str> = [
         "HOME",
         "USER",
@@ -271,9 +287,9 @@ pub fn build_guest_env(rec: state.SessionRecord) -> Vec<str> needs { std.sys.Env
     let host_term = std.sys.Env.var("TERM") ?? "xterm-256color"
     let term_val = if host_term.is_empty() { "xterm-256color" } else { host_term }
     let vals: Vec<str> = [
-        "/root",
-        "root",
-        "root",
+        user.home.clone(),
+        user.name.clone(),
+        user.name.clone(),
         "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         "/etc/ssl/certs/ca-certificates.crt",
         term_val,
@@ -526,6 +542,12 @@ pub fn create_session(
 
     // 8. Spawn the namespace anchor.
     //    When no [limits] are set, keep the zero-overhead in-memory spawn_anchor_direct fast path.
+    let user_spec = conf.parse_user_spec(cfg.user) catch {
+        e => {
+            rollback_wipe_dir(sdir)
+            fail cli_err("invalid system.user '${cfg.user}': ${e.msg}")
+        }
+    }
     let anchor_cfg = linux_ns.AnchorConfig {
         session_dir: sdir.clone()
         rootfs_path: rootfs_path.clone()
@@ -538,6 +560,10 @@ pub fn create_session(
         wayland_host_sock: wayland_sock
         caches: ensured_caches.mounts
         mounts: bind_mounts
+        user_name: user_spec.name.clone()
+        user_uid: user_spec.uid
+        user_gid: user_spec.gid
+        user_home: user_spec.home.clone()
     }
 
     let cgroup_path = ""
@@ -665,6 +691,7 @@ pub fn create_session(
         env_vals: env_vals
         cache_keys: ensured_caches.keys
         cgroup_path: cgroup_path
+        user: if user_spec.uid == 0 && user_spec.gid == 0 && user_spec.name == "root" { "" } else { cfg.user.clone() }
     }
     write_str_atomic(state.session_json_path(layout, session_id), state.encode_session(rec)) catch {
         e => {
@@ -673,8 +700,9 @@ pub fn create_session(
         }
     }
 
-    // 10. Execute [setup].on_create sequentially inside the live session.
-    let guest_env = build_guest_env(rec)
+    // 10. Execute [setup].on_create sequentially as root inside the live session.
+    let root_user = conf.default_root_user()
+    let guest_env = build_guest_env(rec, root_user)
     for hook in cfg.on_create {
         let req = linux_ns.ExecRequest {
             anchor_pid: rec.anchor_pid
@@ -685,6 +713,10 @@ pub fn create_session(
             args: ["-c", hook.clone()]
             env: guest_env.clone()
             cgroup_path: rec.cgroup_path.clone()
+            user_name: root_user.name.clone()
+            user_uid: 0
+            user_gid: 0
+            user_home: root_user.home.clone()
         }
         let code_res = try linux_ns.join_and_exec(req)
         match code_res {
@@ -762,8 +794,10 @@ pub fn cmd_up(
 pub fn cmd_enter(
     layout: state.Layout,
     session_opt: Option<str>,
+    user_opt: Option<str>,
 ) -> u8 needs { std.sys.Env, std.sys.Fs, linux_ns.Linux } fails { CliError } {
     let rec = pick_live_session(layout, session_opt)?
+    let user_spec = resolve_user_spec(rec, user_opt)?
     let req = linux_ns.ExecRequest {
         anchor_pid: rec.anchor_pid
         anchor_start_ticks: rec.anchor_start_ticks
@@ -771,8 +805,12 @@ pub fn cmd_enter(
         workdir: rec.workdir_guest.clone()
         program: rec.shell.clone()
         args: ["-l"]
-        env: build_guest_env(rec)
+        env: build_guest_env(rec, user_spec)
         cgroup_path: rec.cgroup_path.clone()
+        user_name: user_spec.name.clone()
+        user_uid: user_spec.uid
+        user_gid: user_spec.gid
+        user_home: user_spec.home.clone()
     }
     linux_ns.join_and_exec(req) catch {
         e => fail cli_err("enter failed: ${e.msg}")
@@ -784,6 +822,7 @@ pub fn cmd_exec(
     opts: ExecOptions,
 ) -> u8 needs { std.sys.Env, std.sys.Fs, linux_ns.Linux } fails { CliError } {
     let rec = pick_live_session(layout, opts.session)?
+    let user_spec = resolve_user_spec(rec, opts.user)?
     let cwd = if opts.cwd is .Some(d) { d.clone() } else { rec.workdir_guest.clone() }
     let prog = opts.cmd[0].clone()
     let prog_args: Vec<str> = []
@@ -797,8 +836,12 @@ pub fn cmd_exec(
         workdir: cwd
         program: prog
         args: prog_args
-        env: build_guest_env(rec)
+        env: build_guest_env(rec, user_spec)
         cgroup_path: rec.cgroup_path.clone()
+        user_name: user_spec.name.clone()
+        user_uid: user_spec.uid
+        user_gid: user_spec.gid
+        user_home: user_spec.home.clone()
     }
     linux_ns.join_and_exec(req) catch {
         e => fail cli_err("exec failed: ${e.msg}")
@@ -1025,6 +1068,7 @@ pub fn cmd_run(
         rollback_destroy_session(layout, rec)
     }
 
+    let user_spec = resolve_user_spec(rec, opts.up.user)?
     let req = if opts.cmd.is_empty() {
         linux_ns.ExecRequest {
             anchor_pid: rec.anchor_pid
@@ -1033,8 +1077,12 @@ pub fn cmd_run(
             workdir: rec.workdir_guest.clone()
             program: rec.shell.clone()
             args: ["-l"]
-            env: build_guest_env(rec)
+            env: build_guest_env(rec, user_spec)
             cgroup_path: rec.cgroup_path.clone()
+            user_name: user_spec.name.clone()
+            user_uid: user_spec.uid
+            user_gid: user_spec.gid
+            user_home: user_spec.home.clone()
         }
     } else {
         let prog = opts.cmd[0].clone()
@@ -1049,8 +1097,12 @@ pub fn cmd_run(
             workdir: rec.workdir_guest.clone()
             program: prog
             args: prog_args
-            env: build_guest_env(rec)
+            env: build_guest_env(rec, user_spec)
             cgroup_path: rec.cgroup_path.clone()
+            user_name: user_spec.name.clone()
+            user_uid: user_spec.uid
+            user_gid: user_spec.gid
+            user_home: user_spec.home.clone()
         }
     }
 

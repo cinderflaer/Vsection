@@ -25,6 +25,10 @@ pub struct AnchorConfig {
     pub wayland_host_sock: Option<str>
     pub caches: Vec<BindMount>
     pub mounts: Vec<BindMount>
+    pub user_name: str
+    pub user_uid: u32
+    pub user_gid: u32
+    pub user_home: str
 }
 
 @derive(Copy)
@@ -50,4 +54,8 @@ pub struct ExecRequest {
     pub args: Vec<str>
     pub env: Vec<str>
     pub cgroup_path: str
+    pub user_name: str
+    pub user_uid: u32
+    pub user_gid: u32
+    pub user_home: str
 }

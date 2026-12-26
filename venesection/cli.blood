@@ -27,6 +27,7 @@ pub struct UpOptions {
     pub copy_path: Option<str>
     pub no_net: bool
     pub gui: bool
+    pub user: Option<str>
     pub keep_on_fail: bool
     pub print_path: bool
     pub memory_max: Option<u64>
@@ -38,6 +39,7 @@ pub struct UpOptions {
 pub struct ExecOptions {
     pub session: Option<str>
     pub cwd: Option<str>
+    pub user: Option<str>
     pub cmd: Vec<str>
 }
 
@@ -87,7 +89,7 @@ pub enum Command {
     Lock { conf_path: str }
     Build { conf_path: str }
     Up { opts: UpOptions }
-    Enter { session: Option<str> }
+    Enter { session: Option<str>, user: Option<str> }
     Exec { opts: ExecOptions }
     Path { session: Option<str> }
     Diff { opts: DiffOptions }
@@ -114,10 +116,11 @@ pub fn usage_text() -> str {
     out.push("  build [-c FILE]                                Build and cache reproducible FHS rootfs\n")
     out.push("  up [-c FILE] [--name NAME] [--with P]          Spawn disposable session (or scratch mode)\n")
     out.push("     [--clone URL] [--copy PATH] [--no-net]\n")
-    out.push("     [--gui] [--keep-on-fail] [--print-path]\n")
+    out.push("     [--gui] [--user SPEC] [--keep-on-fail] [--print-path]\n")
     out.push("     [--memory-max SIZE] [--pids-max N] [--cpu-quota Q]\n")
-    out.push("  enter [SESSION]                                Interactive root login shell (aliases: login, shell)\n")
-    out.push("  exec [SESSION] [--cwd DIR] [--] <CMD...>       Run command inside session\n")
+    out.push("  enter [SESSION] [--user SPEC]                  Interactive login shell (aliases: login, shell)\n")
+    out.push("  exec [SESSION] [--cwd DIR] [--user SPEC] [--] <CMD...>\n")
+    out.push("                                                 Run command inside session\n")
     out.push("  path [SESSION]                                 Print absolute host path to session work/\n")
     out.push("  diff [SESSION] [--work|--upper|--all] [--json] Inspect changes in work/ or upper/ safely\n")
     out.push("  export [SESSION] <SRC> <DEST> [--upper] [--force]\n")
@@ -125,7 +128,7 @@ pub fn usage_text() -> str {
     out.push("  ls [--json]                                    List active and stale sessions (alias: status)\n")
     out.push("  down [SESSION | --all]                         Terminate session and wipe overlay/work (aliases: destroy, rm)\n")
     out.push("  run [-c FILE] [--with P] [--clone URL]         One-shot: up -> enter/exec -> guaranteed down\n")
-    out.push("      [--copy PATH] [--no-net] [--gui]\n")
+    out.push("      [--copy PATH] [--no-net] [--gui] [--user SPEC]\n")
     out.push("      [--memory-max SIZE] [--pids-max N] [--cpu-quota Q] [-- <CMD...>]\n")
     out.push("  cache ls [--json]                              List persistent caches and build GC roots\n")
     out.push("  cache prune [--dry-run]                        Remove expired caches and GC roots\n")
@@ -213,6 +216,7 @@ priv fn parse_up_or_run(args: Vec<str>, is_run: bool) -> Command fails { CliErro
         copy_path: .None
         no_net: false
         gui: false
+        user: .None
         keep_on_fail: false
         print_path: false
         memory_max: .None
@@ -256,6 +260,13 @@ priv fn parse_up_or_run(args: Vec<str>, is_run: bool) -> Command fails { CliErro
             opts.no_net = true
         } else if a == "--gui" {
             opts.gui = true
+        } else if a == "--user" || a == "-u" {
+            i += 1
+            let v = require_value(args, i, a)?
+            let _ = conf.parse_user_spec(v) catch {
+                e => fail usage_err(e.msg)
+            }
+            opts.user = .Some(v)
         } else if a == "--keep-on-fail" {
             opts.keep_on_fail = true
         } else if a == "--print-path" {
@@ -308,9 +319,38 @@ priv fn parse_optional_session(args: Vec<str>, cmd_name: str) -> Option<str> fai
     fail usage_err("too many arguments for $cmd_name")
 }
 
+priv fn parse_enter(args: Vec<str>, cmd_name: str) -> Command fails { CliError } {
+    let session: Option<str> = .None
+    let user: Option<str> = .None
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            return .Help
+        } else if a == "--user" || a == "-u" {
+            i += 1
+            let v = require_value(args, i, a)?
+            let _ = conf.parse_user_spec(v) catch {
+                e => fail usage_err(e.msg)
+            }
+            user = .Some(v)
+        } else if a.starts_with("-") {
+            fail usage_err("unknown flag for $cmd_name: $a")
+        } else {
+            if session.is_some() {
+                fail usage_err("too many arguments for $cmd_name")
+            }
+            session = .Some(a.clone())
+        }
+        i += 1
+    }
+    .Enter { session: session, user: user }
+}
+
 priv fn parse_exec(args: Vec<str>) -> Command fails { CliError } {
     let session: Option<str> = .None
     let cwd: Option<str> = .None
+    let user: Option<str> = .None
     let cmd: Vec<str> = []
     let saw_dashdash = false
     let positionals: Vec<str> = []
@@ -329,6 +369,13 @@ priv fn parse_exec(args: Vec<str>) -> Command fails { CliError } {
         } else if a == "--cwd" {
             i += 1
             cwd = .Some(require_value(args, i, "--cwd")?)
+        } else if a == "--user" || a == "-u" {
+            i += 1
+            let v = require_value(args, i, a)?
+            let _ = conf.parse_user_spec(v) catch {
+                e => fail usage_err(e.msg)
+            }
+            user = .Some(v)
         } else if a == "-h" || a == "--help" {
             return .Help
         } else if a.starts_with("-") && positionals.is_empty() {
@@ -370,6 +417,7 @@ priv fn parse_exec(args: Vec<str>) -> Command fails { CliError } {
         opts: ExecOptions {
             session: session
             cwd: cwd
+            user: user
             cmd: cmd
         }
     }
@@ -600,10 +648,7 @@ pub fn parse_args(args: Vec<str>) -> Command fails { CliError } {
         return parse_up_or_run(args, true)?
     }
     if cmd == "enter" || cmd == "login" || cmd == "shell" {
-        if args.len() == 2 && (args[1] == "-h" || args[1] == "--help") {
-            return .Help
-        }
-        return .Enter { session: parse_optional_session(args, cmd)? }
+        return parse_enter(args, cmd)?
     }
     if cmd == "exec" {
         return parse_exec(args)?
@@ -704,7 +749,10 @@ test "cli parse subcommands and aliases" {
         }
     }
     match c5 {
-        .Enter { session } => assert session == .Some("demo-1")
+        .Enter { session, user } => {
+            assert session == .Some("demo-1")
+            assert user.is_none()
+        }
         _ => assert false
     }
 
@@ -852,5 +900,75 @@ test "cli parse --memory-max, --pids-max, --cpu-quota on up and run" {
     assert (try parse_args(["up", "--cpu-quota", "0%"])).is_err()
     assert (try parse_args(["up", "--memory-max"])).is_err()
     assert (try parse_args(["run", "--pids-max"])).is_err()
+    assert (try parse_args(["up", "--cpu-quota"])).is_err()
+    assert (try parse_args(["run", "--pids-max"])).is_err()
     assert (try parse_args(["run", "--cpu-quota"])).is_err()
+}
+
+test "cli parse --user / -u on up, run, exec, and enter" {
+    let u = parse_args(["up", "--user", "dev"])?
+    match u {
+        .Up { opts } => assert opts.user == .Some("dev")
+        _ => assert false
+    }
+
+    let u_short = parse_args(["up", "-u", "1234:1234"])?
+    match u_short {
+        .Up { opts } => assert opts.user == .Some("1234:1234")
+        _ => assert false
+    }
+
+    let r = parse_args(["run", "--user", "builder:1500:1500", "--", "id"])?
+    match r {
+        .Run { opts } => {
+            assert opts.up.user == .Some("builder:1500:1500")
+            assert opts.cmd.len() == 1
+        }
+        _ => assert false
+    }
+
+    let ex = parse_args(["exec", "--user", "nobody", "s1", "--", "id"])?
+    match ex {
+        .Exec { opts } => {
+            assert opts.user == .Some("nobody")
+            assert opts.session == .Some("s1")
+            assert opts.cmd.len() == 1
+        }
+        _ => assert false
+    }
+
+    let ex_short = parse_args(["exec", "s1", "-u", "1000", "--", "whoami"])?
+    match ex_short {
+        .Exec { opts } => {
+            assert opts.user == .Some("1000")
+            assert opts.session == .Some("s1")
+            assert opts.cmd[0] == "whoami"
+        }
+        _ => assert false
+    }
+
+    let en = parse_args(["enter", "--user", "dev", "s1"])?
+    match en {
+        .Enter { session, user } => {
+            assert session == .Some("s1")
+            assert user == .Some("dev")
+        }
+        _ => assert false
+    }
+
+    let en_short = parse_args(["shell", "-u", "root"])?
+    match en_short {
+        .Enter { session, user } => {
+            assert session.is_none()
+            assert user == .Some("root")
+        }
+        _ => assert false
+    }
+
+    assert (try parse_args(["up", "--user"])).is_err()
+    assert (try parse_args(["up", "--user", "65535"])).is_err()
+    assert (try parse_args(["run", "-u", "BADUSER", "--", "true"])).is_err()
+    assert (try parse_args(["exec", "--user", "", "s1", "--", "true"])).is_err()
+    assert (try parse_args(["enter", "--user"])).is_err()
+    assert (try parse_args(["enter", "--user", "65535:1000"])).is_err()
 }

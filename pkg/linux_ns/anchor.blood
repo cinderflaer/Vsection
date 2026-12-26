@@ -249,9 +249,23 @@ priv fn seed_upper_dirs(upper: str, cfg: AnchorConfig) needs { Linux } fails { E
         mkdir_rel(upper, rel, 0o755)?
     }
 
-    // Write per-session /etc/{hosts,passwd,profile} into upper/etc/ so shared rootfs stays generic.
+    // Write per-session /etc/{hosts,passwd,group,profile} into upper/etc/ so shared rootfs stays generic.
     let host = if cfg.hostname.is_empty() { "venesection" } else { cfg.hostname.clone() }
     let shell = if cfg.shell.is_empty() { "/bin/bash" } else { cfg.shell.clone() }
+    let is_nonroot = cfg.user_uid != 0 || cfg.user_gid != 0
+    let uname = if cfg.user_name.is_empty() { "root" } else { cfg.user_name.clone() }
+    let uhome = if cfg.user_home.is_empty() { "/root" } else { cfg.user_home.clone() }
+    let nobody_home = if is_nonroot && uname == "nobody" { uhome.clone() } else { "/nonexistent" }
+
+    let passwd_txt = "root:x:0:0:root:/root:$shell\nnobody:x:65534:65534:Nobody:$nobody_home:/bin/false\n"
+    if is_nonroot && uname != "root" && uname != "nobody" {
+        passwd_txt.push("$uname:x:${cfg.user_uid}:${cfg.user_gid}:$uname:$uhome:$shell\n")
+    }
+    let group_txt = "root:x:0:\nnogroup:x:65534:\n"
+    if is_nonroot && uname != "root" && uname != "nobody" && cfg.user_gid != 0 && cfg.user_gid != 65534 {
+        group_txt.push("$uname:x:${cfg.user_gid}:\n")
+    }
+
     write_file_create(
         std.path.join(upper, "etc/hosts"),
         "127.0.0.1 localhost $host\n::1 localhost $host\n",
@@ -259,14 +273,22 @@ priv fn seed_upper_dirs(upper: str, cfg: AnchorConfig) needs { Linux } fails { E
     )?
     write_file_create(
         std.path.join(upper, "etc/passwd"),
-        "root:x:0:0:root:/root:$shell\nnobody:x:65534:65534:Nobody:/nonexistent:/bin/false\n",
+        passwd_txt,
+        0o644,
+    )?
+    write_file_create(
+        std.path.join(upper, "etc/group"),
+        group_txt,
         0o644,
     )?
     write_file_create(
         std.path.join(upper, "etc/profile"),
-        "export PATH=\"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"\nexport HOME=\"/root\"\nexport USER=\"root\"\nexport SSL_CERT_FILE=\"/etc/ssl/certs/ca-certificates.crt\"\nexport PS1=\"root@$host:\\w# \"\n",
+        "export PATH=\"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"\nexport HOME=\"$${HOME:-/root}\"\nexport USER=\"$${USER:-root}\"\nexport SSL_CERT_FILE=\"/etc/ssl/certs/ca-certificates.crt\"\nexport PS1=\"$${USER}@$host:\\w# \"\n",
         0o644,
     )?
+    if is_nonroot && !uhome.is_empty() && uhome != "/" {
+        mkdir_rel(upper, uhome, 0o755)?
+    }
 
     mkdir_rel(upper, cfg.workdir_guest, 0o755)?
     for c in cfg.caches {
