@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- **OS & Architecture:** Linux `x86_64-linux` with unprivileged user namespaces (`CLONE_NEWUSER`) and userns `overlayfs` support (verified end-to-end `35/35` on NixOS 26.05, Ubuntu 24.04.5 LTS, Debian 13 Trixie, Fedora 43 Cloud with SELinux Enforcing, and Arch Linux — across `btrfs` and `ext4`).
+- **OS & Architecture:** Linux `x86_64-linux` and `aarch64-linux` with unprivileged user namespaces (`CLONE_NEWUSER`) and userns `overlayfs` support. Native end-to-end runtime verification (`35/35`) was run on `x86_64-linux` across NixOS 26.05, Ubuntu 24.04.5 LTS, Debian 13 Trixie, Fedora 43 Cloud (SELinux Enforcing), and Arch Linux (`btrfs` and `ext4`); `aarch64-linux` ABI tables (`arch.blood`), `struct stat` decoding, `nixgen` (`ld-linux-aarch64.so.1`), and Nix flake derivation evaluation (`nix eval .#packages.aarch64-linux.default.drvPath`) are verified on `x86_64-linux`.
 - **Nix:** NixOS or stock single-user/multi-user standalone Nix (Venesection passes `--extra-experimental-features "nix-command flakes"` automatically, so editing `nix.conf` is not required).
 - **Blood `v0.0.23`:** Supplied automatically via [`/flake.nix`](/flake.nix) (`nix develop`) or [`/system.conf`](/system.conf), or installed with Clang 18+ and `lld` on non-NixOS distros.
 

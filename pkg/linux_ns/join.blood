@@ -46,9 +46,10 @@ priv fn has_etc_entry(content: str, name: str) -> bool {
 }
 
 priv fn open_dir_nofollow(parent_fd: i32, name: str) -> i32 needs { Linux } fails { Error } {
+    let abi = host_abi()?
     provide { std.mem.Arena } {
         let cname = cstr_or_err(name)?
-        Linux.openat(parent_fd, cname, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+        Linux.openat(parent_fd, cname, O_RDONLY | abi.o_directory | abi.o_nofollow | O_CLOEXEC, 0) catch {
             e => fail errno_error("openat($name)", e)
         }
     }
@@ -58,7 +59,8 @@ priv fn ensure_dir_chain_nofollow(abs_path: str, mode: u32) needs { Linux } fail
     if abs_path.is_empty() || !abs_path.starts_with("/") || abs_path == "/" {
         return
     }
-    let dir_fd = Linux.open(c"/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+    let abi = host_abi()?
+    let dir_fd = Linux.open(c"/", O_RDONLY | abi.o_directory | abi.o_nofollow | O_CLOEXEC, 0) catch {
         e => fail errno_error("open(/)", e)
     }
     let segs = abs_path.split("/")
@@ -83,19 +85,19 @@ priv fn ensure_dir_chain_nofollow(abs_path: str, mode: u32) needs { Linux } fail
                     close_quiet(dir_fd)
                     fail errno_error("mkdirat($seg)", e)
                 }
-                let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+                let st = Vec.filled<u8>(abi.stat_buf_size, 0u8)
                 let _ = Linux.fstatat(dir_fd, cseg, mut st, AT_SYMLINK_NOFOLLOW) catch {
                     se => {
                         close_quiet(dir_fd)
                         fail errno_error("fstatat($seg)", se)
                     }
                 }
-                if (read_u32_le(st, STAT_MODE_OFF) & S_IFMT) != S_IFDIR {
+                if (parse_stat_fields(abi, st).mode & S_IFMT) != S_IFDIR {
                     close_quiet(dir_fd)
                     fail Error { code: std.os.ELOOP, msg: "refusing non-directory/symlink path component '$seg' in '$abs_path'" }
                 }
             }
-            let next_fd = Linux.openat(dir_fd, cseg, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+            let next_fd = Linux.openat(dir_fd, cseg, O_RDONLY | abi.o_directory | abi.o_nofollow | O_CLOEXEC, 0) catch {
                 oe => {
                     close_quiet(dir_fd)
                     fail errno_error("openat($seg)", oe)
@@ -109,7 +111,8 @@ priv fn ensure_dir_chain_nofollow(abs_path: str, mode: u32) needs { Linux } fail
 }
 
 priv fn ensure_etc_line_nofollow(filename: str, name: str, entry: str) needs { Linux } fails { Error } {
-    let root_fd = Linux.open(c"/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+    let abi = host_abi()?
+    let root_fd = Linux.open(c"/", O_RDONLY | abi.o_directory | abi.o_nofollow | O_CLOEXEC, 0) catch {
         e => fail errno_error("open(/)", e)
     }
     let etc_fd = open_dir_nofollow(root_fd, "etc") catch {
@@ -124,7 +127,7 @@ priv fn ensure_etc_line_nofollow(filename: str, name: str, entry: str) needs { L
     let fd: i32 = -1
     provide { std.mem.Arena } {
         let cfile = cstr_or_err(filename)?
-        fd = Linux.openat(etc_fd, cfile, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_APPEND, 0o644) catch {
+        fd = Linux.openat(etc_fd, cfile, O_RDWR | O_CREAT | abi.o_nofollow | O_CLOEXEC | O_APPEND, 0o644) catch {
             e => fail errno_error("openat(/etc/$filename)", e)
         }
     }

@@ -1364,9 +1364,11 @@ pub fn stop_proxy(pid: u64, start_ticks: u64) needs { Linux } {
         return
     }
     let pidfd: i32 = -1
-    let pfd_res = try Linux.pidfd_open_sys(std.ffi.CLong.from_i64(SYS_PIDFD_OPEN), pid.to_i32(), 0)
-    if pfd_res is .Ok(raw_fd) {
-        pidfd = std.ffi.CLong.to_i64(raw_fd).to_i32()
+    if (try host_abi()) is .Ok(abi) {
+        let pfd_res = try Linux.pidfd_open_sys(std.ffi.CLong.from_i64(abi.sys_pidfd_open), pid.to_i32(), 0)
+        if pfd_res is .Ok(raw_fd) {
+            pidfd = std.ffi.CLong.to_i64(raw_fd).to_i32()
+        }
     }
     defer close_quiet(pidfd)
 

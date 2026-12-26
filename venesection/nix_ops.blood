@@ -296,7 +296,10 @@ pub fn ensure_rootfs_built(
         e => fail cli_err("${e.msg}\nRun 'venesection lock' to pin [nix] and [[flake]] entries.")
     }
 
-    let env_id = conf.compute_env_id(cfg)
+    let host_system = linux_ns.host_nix_system() catch {
+        e => fail cli_err("failed to detect host architecture: ${e.msg}")
+    }
+    let env_id = conf.compute_env_id_for_system(cfg, host_system)
     let gc_root = state.gc_root_path(layout, env_id)
     let meta_path = gc_meta_path(layout, env_id)
 
@@ -339,7 +342,7 @@ pub fn ensure_rootfs_built(
     }
 
     // Cold path: generate deterministic flake.nix + flake.lock and run `nix build`.
-    let gen = nixgen.generate(cfg) catch {
+    let gen = nixgen.generate_for_system(cfg, host_system) catch {
         e => fail cli_err("failed to generate Nix flake: ${e.msg}")
     }
     let bdir = state.build_dir(layout, env_id)

@@ -160,7 +160,7 @@
               homepage = "https://github.com/cinderflaer/venesection";
               license = licenses.mit;
               mainProgram = "venesection";
-              platforms = [ "x86_64-linux" ];
+              platforms = [ "x86_64-linux" "aarch64-linux" ];
             };
           };
         in

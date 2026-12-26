@@ -1,0 +1,157 @@
+namespace linux_ns
+
+@derive(Copy, std.Eq, std.Show)
+pub enum LinuxArch {
+    X86_64,
+    AArch64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ArchAbi {
+    pub sys_pivot_root: i64
+    pub sys_getdents64: i64
+    pub sys_pidfd_open: i64
+    pub o_directory: i32
+    pub o_nofollow: i32
+    pub stat_buf_size: u64
+    pub stat_dev_off: u64
+    pub stat_ino_off: u64
+    pub stat_mode_off: u64
+    pub stat_rdev_off: u64
+    pub stat_size_off: u64
+    pub stat_atime_sec_off: u64
+    pub stat_atime_nsec_off: u64
+    pub stat_mtime_sec_off: u64
+    pub stat_mtime_nsec_off: u64
+}
+
+@derive(std.Eq, std.Show)
+pub struct StatFields {
+    pub dev: u64
+    pub ino: u64
+    pub mode: u32
+    pub rdev: u64
+    pub size: u64
+    pub atime_sec: i64
+    pub atime_nsec: i64
+    pub mtime_sec: i64
+    pub mtime_nsec: i64
+}
+
+// `struct utsname` has 6 fields of 65 bytes each on all Linux architectures;
+// `machine` is field 4 (byte offset 4 * 65 = 260).
+pub const UTSNAME_BUF_SIZE: u64 = 390
+pub const UTSNAME_MACHINE_OFF: u64 = 260
+pub const UTSNAME_FIELD_LEN: u64 = 65
+
+/// Returns Linux kernel ABI constants for the given architecture.
+pub fn arch_abi(arch: LinuxArch) -> ArchAbi {
+    match arch {
+        .X86_64 => ArchAbi {
+            sys_pivot_root: 155,
+            sys_getdents64: 217,
+            sys_pidfd_open: 434,
+            o_directory: 65536,
+            o_nofollow: 131072,
+            stat_buf_size: 144,
+            stat_dev_off: 0,
+            stat_ino_off: 8,
+            stat_mode_off: 24,
+            stat_rdev_off: 40,
+            stat_size_off: 48,
+            stat_atime_sec_off: 72,
+            stat_atime_nsec_off: 80,
+            stat_mtime_sec_off: 88,
+            stat_mtime_nsec_off: 96,
+        },
+        .AArch64 => ArchAbi {
+            sys_pivot_root: 41,
+            sys_getdents64: 61,
+            sys_pidfd_open: 434,
+            o_directory: 16384,
+            o_nofollow: 32768,
+            stat_buf_size: 128,
+            stat_dev_off: 0,
+            stat_ino_off: 8,
+            stat_mode_off: 16,
+            stat_rdev_off: 32,
+            stat_size_off: 48,
+            stat_atime_sec_off: 72,
+            stat_atime_nsec_off: 80,
+            stat_mtime_sec_off: 88,
+            stat_mtime_nsec_off: 96,
+        },
+    }
+}
+
+/// Returns the Nix system triple corresponding to `arch`.
+pub fn nix_system_for_arch(arch: LinuxArch) -> str {
+    match arch {
+        .X86_64 => "x86_64-linux",
+        .AArch64 => "aarch64-linux",
+    }
+}
+
+/// Parses a `utsname.machine` string into a supported `LinuxArch`.
+pub fn parse_utsname_machine(machine: str) -> LinuxArch fails { Error } {
+    if machine == "x86_64" {
+        .X86_64
+    } else if machine == "aarch64" || machine == "arm64" {
+        .AArch64
+    } else {
+        fail Error {
+            code: -1,
+            msg: "unsupported Linux architecture '$machine' (supported: x86_64, aarch64)",
+        }
+    }
+}
+
+/// Extracts the NUL-terminated `machine` string from a raw `uname(2)` buffer.
+pub fn read_utsname_machine(buf: [u8]) -> str fails { Error } {
+    if buf.len() < UTSNAME_MACHINE_OFF + UTSNAME_FIELD_LEN {
+        fail Error { code: -1, msg: "utsname buffer too small" }
+    }
+    let end = UTSNAME_MACHINE_OFF
+    let limit = UTSNAME_MACHINE_OFF + UTSNAME_FIELD_LEN
+    while end < limit && buf[end] != 0u8 {
+        end += 1
+    }
+    std.text.from_utf8_slice(buf[UTSNAME_MACHINE_OFF..end]) catch {
+        std.Malformed { .. } => fail Error { code: -1, msg: "non-UTF-8 utsname machine field" }
+    }
+}
+
+/// Detects the host Linux architecture at runtime via `uname(2)`.
+pub fn detect_host_arch() -> LinuxArch needs { Linux } fails { Error } {
+    let buf = Vec.filled<u8>(UTSNAME_BUF_SIZE, 0u8)
+    let _ = Linux.uname(mut buf) catch {
+        e => fail errno_error("uname", e)
+    }
+    let machine = read_utsname_machine(buf)?
+    parse_utsname_machine(machine)?
+}
+
+/// Returns the host Linux architecture ABI table via `uname(2)`.
+pub fn host_abi() -> ArchAbi needs { Linux } fails { Error } {
+    arch_abi(detect_host_arch()?)
+}
+
+/// Returns the host Nix system triple (`"x86_64-linux"` or `"aarch64-linux"`).
+pub fn host_nix_system() -> str needs { Linux } fails { Error } {
+    nix_system_for_arch(detect_host_arch()?)
+}
+
+/// Decodes a raw Linux `struct stat` buffer using the given architecture ABI.
+pub fn parse_stat_fields(abi: ArchAbi, buf: [u8]) -> StatFields {
+    StatFields {
+        dev: read_u64_le(buf, abi.stat_dev_off),
+        ino: read_u64_le(buf, abi.stat_ino_off),
+        mode: read_u32_le(buf, abi.stat_mode_off),
+        rdev: read_u64_le(buf, abi.stat_rdev_off),
+        size: read_u64_le(buf, abi.stat_size_off),
+        atime_sec: read_i64_le(buf, abi.stat_atime_sec_off),
+        atime_nsec: read_i64_le(buf, abi.stat_atime_nsec_off),
+        mtime_sec: read_i64_le(buf, abi.stat_mtime_sec_off),
+        mtime_nsec: read_i64_le(buf, abi.stat_mtime_nsec_off),
+    }
+}

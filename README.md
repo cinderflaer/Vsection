@@ -5,7 +5,7 @@
 [![Pure Blood v0.0.23](https://img.shields.io/badge/Pure%20Blood-v0.0.23-b85c38)](/flake.nix)
 [![License: MIT](https://img.shields.io/badge/License-MIT-3a7ca5)](/LICENSE)
 [![Sandbox: Rootless Userns + OverlayFS](https://img.shields.io/badge/Sandbox-Rootless%20Userns%20%2B%20OverlayFS-2f855a)](#architecture)
-[![Platform: Linux x86_64](https://img.shields.io/badge/Platform-Linux%20x86__64-4a5568)](#requirements--verified-distributions)
+[![Platform: Linux x86_64 | aarch64](https://img.shields.io/badge/Platform-Linux%20x86__64%20%7C%20aarch64-4a5568)](#requirements--verified-distributions)
 
 Venesection is a reproducible, rootless, disposable Linux FHS workspace runner written in **100% Pure Blood (`v0.0.23`)**. Instead of letting coding agents or ad-hoc experiments pile up caches, stray packages, and scratch folders on your host machine, Venesection spawns a clean isolated Linux filesystem from one pinned `system.conf` (or zero-config scratch mode), exposes its `work/` directory directly to host agents and MCP servers with zero UID friction, gives you `uid 0` (`root`) inside, and wipes 100% of the session on teardown while preserving configured persistent caches on their TTLs. The repository holds only `.blood` source files (`5` packages, `21` source files, `0` `.c`/`.h` files, `0` `std.Unsafe`).
 

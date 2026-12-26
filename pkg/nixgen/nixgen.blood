@@ -140,8 +140,15 @@ priv fn cmp_flake_by_name(a: conf.FlakePkg, b: conf.FlakePkg) -> Ordering {
     }
 }
 
+priv fn validate_target_system(system: str) fails { Error } {
+    if system != "x86_64-linux" && system != "aarch64-linux" {
+        fail err("unsupported Nix system '$system' (supported: x86_64-linux, aarch64-linux)")
+    }
+}
+
 priv fn emit_flake_nix(
     config: conf.SystemConf,
+    target_system: str,
     env_id: str,
     sorted_devtools: Vec<str>,
     sorted_flakes: Vec<conf.FlakePkg>,
@@ -177,7 +184,9 @@ priv fn emit_flake_nix(
     }
     out.push(" }:\n")
     out.push("    let\n")
-    out.push("      system = \"x86_64-linux\";\n")
+    out.push("      system = \"")
+    out.push(target_system)
+    out.push("\";\n")
     out.push("      pkgs = import nixpkgs { inherit system; };\n")
     out.push("      basePkgs = [\n")
     out.push("        pkgs.bashInteractive\n")
@@ -241,8 +250,15 @@ priv fn emit_flake_nix(
     out.push("        fi\n")
     out.push("        ln -sf $${pkgs.bashInteractive}/bin/bash $$out/bin/sh\n")
     out.push("        ln -sf $${pkgs.coreutils}/bin/env $$out/usr/bin/env\n")
-    out.push("        ln -sf $${pkgs.glibc}/lib/ld-linux-x86-64.so.2 $$out/lib64/ld-linux-x86-64.so.2\n")
-    out.push("        ln -sf $${pkgs.glibc}/lib/ld-linux-x86-64.so.2 $$out/usr/lib64/ld-linux-x86-64.so.2\n")
+    if target_system == "aarch64-linux" {
+        out.push("        ln -sf $${pkgs.glibc}/lib/ld-linux-aarch64.so.1 $$out/lib/ld-linux-aarch64.so.1\n")
+        out.push("        ln -sf $${pkgs.glibc}/lib/ld-linux-aarch64.so.1 $$out/usr/lib/ld-linux-aarch64.so.1\n")
+        out.push("        ln -sf $${pkgs.glibc}/lib/ld-linux-aarch64.so.1 $$out/lib64/ld-linux-aarch64.so.1\n")
+        out.push("        ln -sf $${pkgs.glibc}/lib/ld-linux-aarch64.so.1 $$out/usr/lib64/ld-linux-aarch64.so.1\n")
+    } else {
+        out.push("        ln -sf $${pkgs.glibc}/lib/ld-linux-x86-64.so.2 $$out/lib64/ld-linux-x86-64.so.2\n")
+        out.push("        ln -sf $${pkgs.glibc}/lib/ld-linux-x86-64.so.2 $$out/usr/lib64/ld-linux-x86-64.so.2\n")
+    }
     out.push("        ln -sf $${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt $$out/etc/ssl/certs/ca-certificates.crt\n")
 
     out.push("        cat > $$out/etc/passwd <<'EOF'\n")
@@ -382,6 +398,11 @@ priv fn emit_flake_lock(
 }
 
 pub fn generate(config: conf.SystemConf) -> GeneratedFlake fails { Error } {
+    generate_for_system(config, "x86_64-linux")?
+}
+
+pub fn generate_for_system(config: conf.SystemConf, system: str) -> GeneratedFlake fails { Error } {
+    validate_target_system(system)?
     conf.require_locked(config) catch {
         conf.Error { msg, .. } => fail Error { msg }
     }
@@ -422,8 +443,8 @@ pub fn generate(config: conf.SystemConf) -> GeneratedFlake fails { Error } {
         flake_refs.push(parse_github_ref(f.url)?)
     }
 
-    let env_id = conf.compute_env_id(config)
-    let flake_nix = emit_flake_nix(config, env_id, sorted_devtools, sorted_flakes)
+    let env_id = conf.compute_env_id_for_system(config, system)
+    let flake_nix = emit_flake_nix(config, system, env_id, sorted_devtools, sorted_flakes)
     let flake_lock = emit_flake_lock(np_ref, config.nix, sorted_flakes, flake_refs)
 
     GeneratedFlake { env_id, flake_nix, flake_lock }

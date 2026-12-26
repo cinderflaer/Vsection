@@ -343,9 +343,10 @@ priv fn replay_overlay_whiteouts(merged: str, whiteouts: [str]) needs { Linux } 
     if whiteouts.is_empty() {
         return
     }
+    let abi = host_abi()?
     provide { std.mem.Arena } {
         let cmerged = cstr_or_err(merged)?
-        let root_fd = Linux.open(cmerged, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+        let root_fd = Linux.open(cmerged, O_RDONLY | abi.o_directory | abi.o_nofollow | O_CLOEXEC, 0) catch {
             e => fail errno_error("open($merged)", e)
         }
         defer close_quiet(root_fd)
@@ -366,7 +367,7 @@ priv fn replay_overlay_whiteouts(merged: str, whiteouts: [str]) needs { Linux } 
                         fail err
                     }
                 }
-                let next_res = try Linux.openat(cur_fd, cseg, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0)
+                let next_res = try Linux.openat(cur_fd, cseg, O_RDONLY | abi.o_directory | abi.o_nofollow | O_CLOEXEC, 0)
                 match next_res {
                     .Ok(nfd) => {
                         if owns_cur {
@@ -544,12 +545,13 @@ priv fn anchor_pid1_setup(session_dir: str, cfg: AnchorConfig) needs { Linux } f
     mount_fs("proc", proc_dst, "proc", MS_NOSUID | MS_NOEXEC | MS_NODEV, .None)?
 
     // 12. pivot_root(".", ".") + umount2(".", MNT_DETACH) + chdir("/")
+    let abi = host_abi()?
     provide { std.mem.Arena } {
         let cmerged = cstr_or_err(merged)?
         let _ = Linux.chdir(cmerged) catch {
             e => fail errno_error("chdir($merged)", e)
         }
-        let _ = Linux.pivot_root_sys(std.ffi.CLong.from_i64(SYS_PIVOT_ROOT), c".", c".") catch {
+        let _ = Linux.pivot_root_sys(std.ffi.CLong.from_i64(abi.sys_pivot_root), c".", c".") catch {
             e => fail errno_error("pivot_root", e)
         }
         let _ = Linux.umount2(c".", MNT_DETACH) catch {
@@ -1065,8 +1067,9 @@ pub fn stop_anchor(sock_path: str, pid: u64, start_ticks: u64) needs { Linux } f
     }
 
     // Open a pidfd BEFORE sending SHUTDOWN so kernel notifies us immediately on exit (zero sleep!).
+    let abi = host_abi()?
     let pidfd: i32 = -1
-    let pfd_res = try Linux.pidfd_open_sys(std.ffi.CLong.from_i64(SYS_PIDFD_OPEN), pid.to_i32(), 0)
+    let pfd_res = try Linux.pidfd_open_sys(std.ffi.CLong.from_i64(abi.sys_pidfd_open), pid.to_i32(), 0)
     if pfd_res is .Ok(raw_fd) {
         pidfd = std.ffi.CLong.to_i64(raw_fd).to_i32()
     }

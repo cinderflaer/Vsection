@@ -369,11 +369,12 @@ test "copy_tree_cow preserves contents, executable mode, symlinks, and CoW indep
         assert read_file_fd_text("$dst/sub/link.txt")? == "original-payload"
 
         // Executable mode preserved
+        let abi = host_abi()?
         provide { std.mem.Arena } {
             let cs = cstr_or_err("$dst/script.sh")?
-            let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+            let st = Vec.filled<u8>(abi.stat_buf_size, 0u8)
             let _ = Linux.lstat(cs, mut st) catch { e => fail errno_error("lstat", e) }
-            assert (read_u32_le(st, STAT_MODE_OFF) & 0o111) == 0o111
+            assert (parse_stat_fields(abi, st).mode & 0o111) == 0o111
         }
 
         // CoW independence: mutating dst does not mutate src
@@ -506,11 +507,12 @@ test "export_from_scope handles safe exports and rejects all symlink attacks" {
         let r1 = export_from_scope(work, "/work/tool.sh", .Work, dst_file, false)?
         assert r1.files_copied == 1 && r1.dirs_created == 0 && r1.skipped == 0
         assert read_file_fd_text(dst_file)? == "#!/bin/sh\necho ok\n"
+        let abi = host_abi()?
         provide { std.mem.Arena } {
             let cs = cstr_or_err(dst_file)?
-            let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+            let st = Vec.filled<u8>(abi.stat_buf_size, 0u8)
             let _ = Linux.lstat(cs, mut st) catch { e => fail errno_error("lstat", e) }
-            assert (read_u32_le(st, STAT_MODE_OFF) & 0o111) == 0o111
+            assert (parse_stat_fields(abi, st).mode & 0o111) == 0o111
         }
 
         // 2. Existing destination rejected without --force, overwritten with --force
@@ -540,7 +542,7 @@ test "export_from_scope handles safe exports and rejects all symlink attacks" {
         // Double-check with lstat (not just stat) in case of dangling symlink
         provide { std.mem.Arena } {
             let cl = cstr_or_err("$dst_pkg/embedded_link.txt")?
-            let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+            let st = Vec.filled<u8>(abi.stat_buf_size, 0u8)
             assert (try Linux.lstat(cl, mut st)).is_err()
         }
 
@@ -604,16 +606,17 @@ test "parallel copy_tree_cow and wipe_dir_safe handle 24x64 (1536+) multi-branch
             assert read_file_fd_text("$sub_dst/nested/run.sh")? == "#!/bin/sh\necho $d\n"
             assert read_file_fd_text("$sub_dst/rel_link.txt")? == "d=$d,f=0"
 
+            let abi = host_abi()?
             provide { std.mem.Arena } {
                 let crun = cstr_or_err("$sub_dst/nested/run.sh")?
-                let st_run = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+                let st_run = Vec.filled<u8>(abi.stat_buf_size, 0u8)
                 let _ = Linux.lstat(crun, mut st_run) catch { e => fail errno_error("lstat(run)", e) }
-                assert (read_u32_le(st_run, STAT_MODE_OFF) & 0o111) == 0o111
+                assert (parse_stat_fields(abi, st_run).mode & 0o111) == 0o111
 
                 let cesc = cstr_or_err("$sub_dst/abs_escape")?
-                let st_esc = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+                let st_esc = Vec.filled<u8>(abi.stat_buf_size, 0u8)
                 let _ = Linux.lstat(cesc, mut st_esc) catch { e => fail errno_error("lstat(esc)", e) }
-                assert (read_u32_le(st_esc, STAT_MODE_OFF) & S_IFMT) == S_IFLNK
+                assert (parse_stat_fields(abi, st_esc).mode & S_IFMT) == S_IFLNK
             }
         }
 
@@ -972,20 +975,21 @@ test "copy_tree_snapshot skips special files, preserves symlinks safely, and rec
         assert stat_path_kind("$dst/ctrl.sock")? == 0
 
         // Symlink preserved as symlink (never followed or copied into destination).
+        let abi = host_abi()?
         provide { std.mem.Arena } {
             let cl = cstr_or_err("$dst/escape_link")?
-            let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+            let st = Vec.filled<u8>(abi.stat_buf_size, 0u8)
             let _ = Linux.lstat(cl, mut st) catch { e => fail errno_error("lstat", e) }
-            assert (read_u32_le(st, STAT_MODE_OFF) & S_IFMT) == S_IFLNK
+            assert (parse_stat_fields(abi, st).mode & S_IFMT) == S_IFLNK
         }
         assert read_file_fd_text("$sentinel/secret.txt")? == "UNTOUCHED"
 
         // Source 0000 dir permission restored cleanly.
         provide { std.mem.Arena } {
             let cl = cstr_or_err("$src/sub/locked")?
-            let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+            let st = Vec.filled<u8>(abi.stat_buf_size, 0u8)
             let _ = Linux.lstat(cl, mut st) catch { e => fail errno_error("lstat(src locked)", e) }
-            assert (read_u32_le(st, STAT_MODE_OFF) & 0o777) == 0o000
+            assert (parse_stat_fields(abi, st).mode & 0o777) == 0o000
         }
 
         // Missing source creates empty destination dir.
@@ -1108,4 +1112,103 @@ test "proxy HTTP and CONNECT request parser validates targets and rejects smuggl
     assert !rewritten.contains("TE: trailers")
     assert !rewritten.contains("Upgrade: h2c")
     assert !rewritten.contains("X-Hop")
+}
+
+test "arch_abi tables match Linux x86_64 and aarch64 kernel headers" {
+    let x86 = arch_abi(.X86_64)
+    assert x86.sys_pivot_root == 155
+    assert x86.sys_getdents64 == 217
+    assert x86.sys_pidfd_open == 434
+    assert x86.o_directory == 65536
+    assert x86.o_nofollow == 131072
+    assert x86.stat_buf_size == 144
+    assert x86.stat_dev_off == 0
+    assert x86.stat_ino_off == 8
+    assert x86.stat_mode_off == 24
+    assert x86.stat_rdev_off == 40
+    assert x86.stat_size_off == 48
+    assert x86.stat_atime_sec_off == 72
+    assert x86.stat_atime_nsec_off == 80
+    assert x86.stat_mtime_sec_off == 88
+    assert x86.stat_mtime_nsec_off == 96
+    assert nix_system_for_arch(.X86_64) == "x86_64-linux"
+
+    let arm = arch_abi(.AArch64)
+    assert arm.sys_pivot_root == 41
+    assert arm.sys_getdents64 == 61
+    assert arm.sys_pidfd_open == 434
+    assert arm.o_directory == 16384
+    assert arm.o_nofollow == 32768
+    assert arm.stat_buf_size == 128
+    assert arm.stat_dev_off == 0
+    assert arm.stat_ino_off == 8
+    assert arm.stat_mode_off == 16
+    assert arm.stat_rdev_off == 32
+    assert arm.stat_size_off == 48
+    assert arm.stat_atime_sec_off == 72
+    assert arm.stat_atime_nsec_off == 80
+    assert arm.stat_mtime_sec_off == 88
+    assert arm.stat_mtime_nsec_off == 96
+    assert nix_system_for_arch(.AArch64) == "aarch64-linux"
+}
+
+test "detect_host_arch and utsname machine parsing" {
+    assert parse_utsname_machine("x86_64")? == .X86_64
+    assert parse_utsname_machine("aarch64")? == .AArch64
+    assert parse_utsname_machine("arm64")? == .AArch64
+    assert (try parse_utsname_machine("riscv64")).is_err()
+    assert (try parse_utsname_machine("")).is_err()
+
+    let uts = Vec.filled<u8>(UTSNAME_BUF_SIZE, 0u8)
+    let m = std.bytes.of_str("aarch64")
+    for i in 0..m.len() {
+        uts[UTSNAME_MACHINE_OFF + i] = m[i]
+    }
+    assert read_utsname_machine(uts)? == "aarch64"
+    assert parse_utsname_machine(read_utsname_machine(uts)?)? == .AArch64
+
+    let short = Vec.filled<u8>(16, 0u8)
+    assert (try read_utsname_machine(short)).is_err()
+
+    provide { Linux } {
+        let host = detect_host_arch()?
+        assert host == .X86_64 || host == .AArch64
+        let sys = host_nix_system()?
+        assert sys == "x86_64-linux" || sys == "aarch64-linux"
+    }
+}
+
+test "parse_stat_fields decodes synthetic 128-byte aarch64 struct stat" {
+    let abi = arch_abi(.AArch64)
+    let buf = Vec.filled<u8>(abi.stat_buf_size, 0u8)
+    // dev = 0x0102030405060708 at offset 0
+    put_i64_le(mut buf, 0, 0x0102030405060708i64)
+    // ino = 0x0000000000001234 at offset 8
+    put_i64_le(mut buf, 8, 0x1234i64)
+    // mode = S_IFREG | 0o755 at offset 16 (NOT offset 24!)
+    put_i32_le(mut buf, 16, (S_IFREG | 0o755).to_i32())
+    // decoy mode at offset 24 (x86_64 offset) to prove we never read x86_64 offsets on aarch64
+    put_i32_le(mut buf, 24, (S_IFLNK | 0o777).to_i32())
+    // rdev = 0x0000000000000801 at offset 32 (NOT offset 40!)
+    put_i64_le(mut buf, 32, 0x0801i64)
+    put_i64_le(mut buf, 40, 0xdeadbeefi64)
+    // size = 987654 at offset 48
+    put_i64_le(mut buf, 48, 987654i64)
+    // atime_sec=1700000001, atime_nsec=123456789 at 72/80
+    put_i64_le(mut buf, 72, 1700000001i64)
+    put_i64_le(mut buf, 80, 123456789i64)
+    // mtime_sec=1700000002, mtime_nsec=987654321 at 88/96
+    put_i64_le(mut buf, 88, 1700000002i64)
+    put_i64_le(mut buf, 96, 987654321i64)
+
+    let sf = parse_stat_fields(abi, buf)
+    assert sf.dev == 0x0102030405060708u64
+    assert sf.ino == 0x1234u64
+    assert sf.mode == (S_IFREG | 0o755)
+    assert sf.rdev == 0x0801u64
+    assert sf.size == 987654u64
+    assert sf.atime_sec == 1700000001i64
+    assert sf.atime_nsec == 123456789i64
+    assert sf.mtime_sec == 1700000002i64
+    assert sf.mtime_nsec == 987654321i64
 }

@@ -1,6 +1,7 @@
 namespace linux_ns
 
-// Linux x86_64 constants verified against kernel headers.
+// Architecture-independent Linux constants (identical on x86_64 and aarch64).
+// Architecture-specific syscalls, open(2) flags, and struct stat offsets live in arch.blood.
 pub const CLONE_NEWNS: i32 = 0x20000
 pub const CLONE_NEWUTS: i32 = 0x4000000
 pub const CLONE_NEWUSER: i32 = 0x10000000
@@ -21,9 +22,6 @@ pub const MS_RELATIME: u64 = 0x200000
 pub const MS_STRICTATIME: u64 = 0x1000000
 
 pub const MNT_DETACH: i32 = 2
-pub const SYS_PIVOT_ROOT: i64 = 155
-pub const SYS_GETDENTS64: i64 = 217
-pub const SYS_PIDFD_OPEN: i64 = 434
 
 pub const O_RDONLY: i32 = 0
 pub const O_WRONLY: i32 = 1
@@ -33,8 +31,6 @@ pub const O_EXCL: i32 = 128
 pub const O_TRUNC: i32 = 512
 pub const O_APPEND: i32 = 1024
 pub const O_NONBLOCK: i32 = 2048
-pub const O_DIRECTORY: i32 = 65536
-pub const O_NOFOLLOW: i32 = 131072
 pub const O_CLOEXEC: i32 = 524288
 
 pub const AT_FDCWD: i32 = -100
@@ -92,18 +88,8 @@ pub const LOCK_EX: i32 = 2
 pub const LOCK_UN: i32 = 8
 pub const POLLIN: i16 = 1
 
-pub const STAT_BUF_SIZE: u64 = 144
 pub const STATFS_BUF_SIZE: u64 = 128
 pub const STATFS_TYPE_OFF: u64 = 0
-pub const STAT_DEV_OFF: u64 = 0
-pub const STAT_INO_OFF: u64 = 8
-pub const STAT_MODE_OFF: u64 = 24
-pub const STAT_RDEV_OFF: u64 = 40
-pub const STAT_SIZE_OFF: u64 = 48
-pub const STAT_ATIME_SEC_OFF: u64 = 72
-pub const STAT_ATIME_NSEC_OFF: u64 = 80
-pub const STAT_MTIME_SEC_OFF: u64 = 88
-pub const STAT_MTIME_NSEC_OFF: u64 = 96
 pub const DIRENT_RECLEN_OFF: u64 = 16
 pub const DIRENT_TYPE_OFF: u64 = 18
 pub const DIRENT_NAME_OFF: u64 = 19
@@ -185,6 +171,7 @@ pub shareable extern service Linux {
         len: std.ffi.CSize,
         flags: u32,
     ) -> std.ffi.CSsize fails { std.os.Errno } = "copy_file_range"
+    fn uname(@ptr mut buf: [u8]) -> i32 fails { std.os.Errno } = "uname"
 }
 
 priv fn keep<T>(_v: T) {}
@@ -339,9 +326,10 @@ priv fn write_file_create(path: str, content: str, mode: u32) needs { Linux } fa
 }
 
 priv fn write_file_create_excl(path: str, content: str, mode: u32) needs { Linux } fails { Error } {
+    let abi = host_abi()?
     provide { std.mem.Arena } {
         let cpath = cstr_or_err(path)?
-        let fd_res = try Linux.open(cpath, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, mode)
+        let fd_res = try Linux.open(cpath, O_CREAT | O_EXCL | O_WRONLY | abi.o_nofollow | O_CLOEXEC, mode)
         match fd_res {
             .Ok(fd) => {
                 defer close_quiet(fd)
@@ -417,8 +405,9 @@ priv fn bind_unix_socket(sock_fd: i32, sock_path: str) needs { Linux } fails { E
     let (dir, name) = split_dir_and_name(sock_path)?
     let addr = make_sockaddr_un(name)?
     defer keep(addr)
+    let abi = host_abi()?
     provide { std.mem.Arena } {
-        let saved_cwd = Linux.open(c".", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0) catch {
+        let saved_cwd = Linux.open(c".", O_RDONLY | abi.o_directory | O_CLOEXEC, 0) catch {
             e => fail errno_error("open(.)", e)
         }
         defer close_quiet(saved_cwd)
@@ -449,8 +438,9 @@ priv fn connect_unix_socket(sock_fd: i32, sock_path: str) -> bool needs { Linux 
     }
     let addr = make_sockaddr_un(name) catch { Error { .. } => return false }
     defer keep(addr)
+    let abi = host_abi() catch { Error { .. } => return false }
     provide { std.mem.Arena } {
-        let saved_cwd = Linux.open(c".", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0) catch {
+        let saved_cwd = Linux.open(c".", O_RDONLY | abi.o_directory | O_CLOEXEC, 0) catch {
             std.os.Errno { .. } => return false
         }
         defer close_quiet(saved_cwd)

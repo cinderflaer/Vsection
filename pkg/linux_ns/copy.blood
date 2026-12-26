@@ -65,18 +65,19 @@ priv fn copy_reg_at(
     cname: std.ffi.CStr,
     label: str,
 ) needs { Linux } fails { Error } {
-    let sfd = Linux.openat(src_dirfd, cname, O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+    let abi = host_abi()?
+    let sfd = Linux.openat(src_dirfd, cname, O_RDONLY | abi.o_nofollow | O_CLOEXEC, 0) catch {
         e => fail errno_error("openat(src, $label)", e)
     }
     defer close_quiet(sfd)
 
-    let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+    let st = Vec.filled<u8>(abi.stat_buf_size, 0u8)
     let _ = Linux.fstat(sfd, mut st) catch {
         e => fail errno_error("fstat($label)", e)
     }
-    let perm = read_u32_le(st, STAT_MODE_OFF) & 0o777
+    let perm = parse_stat_fields(abi, st).mode & 0o777
 
-    let dfd = Linux.openat(dst_dirfd, cname, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, perm) catch {
+    let dfd = Linux.openat(dst_dirfd, cname, O_WRONLY | O_CREAT | O_TRUNC | abi.o_nofollow | O_CLOEXEC, perm) catch {
         e => fail errno_error("openat(dst, $label)", e)
     }
     let cres = try copy_file_fd_data(sfd, dfd, label)
@@ -132,16 +133,17 @@ priv fn open_src_dir_for_copy(
     label: str,
     allow_chmod_recovery: bool,
 ) -> (i32, Option<u32>) needs { Linux } fails { Error } {
-    let first = try Linux.openat(parent_fd, cname, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0)
+    let abi = host_abi()?
+    let first = try Linux.openat(parent_fd, cname, O_RDONLY | abi.o_directory | abi.o_nofollow | O_CLOEXEC, 0)
     match first {
         .Ok(fd) => (fd, .None)
         .Err(e) => {
             if allow_chmod_recovery && e.code == std.os.EACCES {
-                let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+                let st = Vec.filled<u8>(abi.stat_buf_size, 0u8)
                 let _ = Linux.fstatat(parent_fd, cname, mut st, AT_SYMLINK_NOFOLLOW) catch {
                     se => fail errno_error("fstatat($label)", se)
                 }
-                let mode = read_u32_le(st, STAT_MODE_OFF)
+                let mode = parse_stat_fields(abi, st).mode
                 if (mode & S_IFMT) != S_IFDIR {
                     fail Error { code: std.os.ENOTDIR, msg: "not a directory: $label" }
                 }
@@ -149,7 +151,7 @@ priv fn open_src_dir_for_copy(
                 let _ = Linux.fchmodat(parent_fd, cname, orig_perm | 0o700, 0) catch {
                     ce => fail errno_error("fchmodat($label)", ce)
                 }
-                let fd = Linux.openat(parent_fd, cname, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+                let fd = Linux.openat(parent_fd, cname, O_RDONLY | abi.o_directory | abi.o_nofollow | O_CLOEXEC, 0) catch {
                     re => {
                         let _ = Linux.fchmodat(parent_fd, cname, orig_perm, 0) catch { std.os.Errno { .. } => 0i32 }
                         fail errno_error("openat(src_dir, $label)", re)
@@ -171,6 +173,7 @@ priv fn copy_entry_at(
     dtype: u8,
     skip_special: bool,
 ) needs { Linux } fails { Error } {
+    let abi = host_abi()?
     provide { std.mem.Arena } {
         let cname = cstr_or_err(name)?
         let kind: u8 = if dtype == DT_REG {
@@ -180,11 +183,11 @@ priv fn copy_entry_at(
         } else if dtype == DT_LNK {
             3
         } else if dtype == DT_UNKNOWN {
-            let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+            let st = Vec.filled<u8>(abi.stat_buf_size, 0u8)
             let _ = Linux.fstatat(src_fd, cname, mut st, AT_SYMLINK_NOFOLLOW) catch {
                 e => fail errno_error("fstatat($label/$name)", e)
             }
-            let ftype = read_u32_le(st, STAT_MODE_OFF) & S_IFMT
+            let ftype = parse_stat_fields(abi, st).mode & S_IFMT
             if ftype == S_IFREG {
                 1
             } else if ftype == S_IFDIR {
@@ -219,7 +222,7 @@ priv fn copy_entry_at(
                     fail errno_error("mkdirat($label/$name)", e)
                 }
             }
-            let child_dst = Linux.openat(dst_fd, cname, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+            let child_dst = Linux.openat(dst_fd, cname, O_RDONLY | abi.o_directory | abi.o_nofollow | O_CLOEXEC, 0) catch {
                 e => {
                     if restore_perm is .Some(orig) {
                         let _ = Linux.fchmod(child_src, orig) catch { std.os.Errno { .. } => 0i32 }
@@ -399,7 +402,8 @@ priv fn copy_dirfd_root(
                                 fail errno_error("mkdirat($label/$name)", e)
                             }
                         }
-                        let cdst = Linux.openat(dst_fd, cname, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+                        let abi = host_abi()?
+                        let cdst = Linux.openat(dst_fd, cname, O_RDONLY | abi.o_directory | abi.o_nofollow | O_CLOEXEC, 0) catch {
                             e => {
                                 if rperm is .Some(orig) {
                                     let _ = Linux.fchmod(csrc, orig) catch { std.os.Errno { .. } => 0i32 }
@@ -498,15 +502,16 @@ priv fn copy_dirfd_root(
 /// threads, strictly fork-safe).
 /// Preserves symlinks and executable permissions; rejects special files.
 pub fn copy_tree_cow(src: str, dst: str) needs { Linux } fails { Error } {
+    let abi = host_abi()?
     let ftype: u32 = 0
     let perm: u32 = 0o644
     provide { std.mem.Arena } {
         let csrc = cstr_or_err(src)?
-        let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+        let st = Vec.filled<u8>(abi.stat_buf_size, 0u8)
         let _ = Linux.lstat(csrc, mut st) catch {
             e => fail errno_error("lstat($src)", e)
         }
-        let mode = read_u32_le(st, STAT_MODE_OFF)
+        let mode = parse_stat_fields(abi, st).mode
         ftype = mode & S_IFMT
         perm = mode & 0o777
     }
@@ -515,11 +520,11 @@ pub fn copy_tree_cow(src: str, dst: str) needs { Linux } fails { Error } {
         provide { std.mem.Arena } {
             let csrc = cstr_or_err(src)?
             let cdst = cstr_or_err(dst)?
-            let sfd = Linux.open(csrc, O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+            let sfd = Linux.open(csrc, O_RDONLY | abi.o_nofollow | O_CLOEXEC, 0) catch {
                 e => fail errno_error("open($src)", e)
             }
             defer close_quiet(sfd)
-            let dfd = Linux.open(cdst, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, perm) catch {
+            let dfd = Linux.open(cdst, O_WRONLY | O_CREAT | O_TRUNC | abi.o_nofollow | O_CLOEXEC, perm) catch {
                 e => fail errno_error("open($dst)", e)
             }
             let cres = try copy_file_fd_data(sfd, dfd, src)
@@ -537,7 +542,7 @@ pub fn copy_tree_cow(src: str, dst: str) needs { Linux } fails { Error } {
         provide { std.mem.Arena } {
             let cdir = cstr_or_err(dir)?
             let cname = cstr_or_err(name)?
-            let dfd = Linux.open(cdir, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0) catch {
+            let dfd = Linux.open(cdir, O_RDONLY | abi.o_directory | O_CLOEXEC, 0) catch {
                 e => fail errno_error("open($dir)", e)
             }
             defer close_quiet(dfd)
@@ -567,10 +572,10 @@ pub fn copy_tree_cow(src: str, dst: str) needs { Linux } fails { Error } {
         provide { std.mem.Arena } {
             let csrc = cstr_or_err(src)?
             let cdst = cstr_or_err(dst)?
-            let sfd = Linux.open(csrc, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+            let sfd = Linux.open(csrc, O_RDONLY | abi.o_directory | abi.o_nofollow | O_CLOEXEC, 0) catch {
                 e => fail errno_error("open($src)", e)
             }
-            let dfd = Linux.open(cdst, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+            let dfd = Linux.open(cdst, O_RDONLY | abi.o_directory | abi.o_nofollow | O_CLOEXEC, 0) catch {
                 e => {
                     close_quiet(sfd)
                     fail errno_error("open($dst)", e)
@@ -595,16 +600,17 @@ pub fn copy_tree_cow(src: str, dst: str) needs { Linux } fails { Error } {
 /// directories cleanly while restoring original permissions, and skips special files (such as
 /// overlayfs `(0, 0)` char whiteouts, sockets, and FIFOs) instead of failing.
 pub fn copy_tree_snapshot(src: str, dst: str) needs { Linux } fails { Error } {
+    let abi = host_abi()?
     let exists = false
     let ftype: u32 = 0
     provide { std.mem.Arena } {
         let csrc = cstr_or_err(src)?
-        let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+        let st = Vec.filled<u8>(abi.stat_buf_size, 0u8)
         let res = try Linux.lstat(csrc, mut st)
         match res {
             .Ok(_) => {
                 exists = true
-                ftype = read_u32_le(st, STAT_MODE_OFF) & S_IFMT
+                ftype = parse_stat_fields(abi, st).mode & S_IFMT
             }
             .Err(e) => {
                 if e.code == std.os.ENOENT {
@@ -627,10 +633,10 @@ pub fn copy_tree_snapshot(src: str, dst: str) needs { Linux } fails { Error } {
     provide { std.mem.Arena } {
         let csrc = cstr_or_err(src)?
         let cdst = cstr_or_err(dst)?
-        let sfd = Linux.open(csrc, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+        let sfd = Linux.open(csrc, O_RDONLY | abi.o_directory | abi.o_nofollow | O_CLOEXEC, 0) catch {
             e => fail errno_error("open($src)", e)
         }
-        let dfd = Linux.open(cdst, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+        let dfd = Linux.open(cdst, O_RDONLY | abi.o_directory | abi.o_nofollow | O_CLOEXEC, 0) catch {
             e => {
                 close_quiet(sfd)
                 fail errno_error("open($dst)", e)

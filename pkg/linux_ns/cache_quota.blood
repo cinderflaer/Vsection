@@ -33,9 +33,9 @@ priv fn clone_segments(segs: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     out
 }
 
-priv fn make_ino_key(st: [u8]) -> str {
-    let dev = read_u64_le(st, STAT_DEV_OFF)
-    let ino = read_u64_le(st, STAT_INO_OFF)
+priv fn make_ino_key(st: StatFields) -> str {
+    let dev = st.dev
+    let ino = st.ino
     "$dev:$ino"
 }
 
@@ -66,6 +66,7 @@ priv fn cmp_evict_candidate(a: EvictCandidate, b: EvictCandidate) -> Ordering {
 }
 
 priv fn usage_dirfd_recursive(
+    abi: ArchAbi,
     dirfd: i32,
     label: str,
     mut seen_inodes: Set<str>,
@@ -75,7 +76,7 @@ priv fn usage_dirfd_recursive(
     for entry in entries {
         provide { std.mem.Arena } {
             let cname = cstr_bytes_or_err(entry.name_bytes.view_of())?
-            let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+            let st = Vec.filled<u8>(abi.stat_buf_size, 0u8)
             let sres = try Linux.fstatat(dirfd, cname, mut st, AT_SYMLINK_NOFOLLOW)
             if sres is .Err(e) {
                 if e.code == std.os.ENOENT || e.code == std.os.EACCES {
@@ -83,14 +84,15 @@ priv fn usage_dirfd_recursive(
                 }
                 fail errno_error("fstatat($label)", e)
             }
-            let ftype = read_u32_le(st, STAT_MODE_OFF) & S_IFMT
+            let sf = parse_stat_fields(abi, st)
+            let ftype = sf.mode & S_IFMT
             if ftype == S_IFREG {
-                let ino_key = make_ino_key(st)
+                let ino_key = make_ino_key(sf)
                 if seen_inodes.insert(ino_key) {
-                    total += read_u64_le(st, STAT_SIZE_OFF)
+                    total += sf.size
                 }
             } else if ftype == S_IFDIR {
-                let child_fd = Linux.openat(dirfd, cname, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+                let child_fd = Linux.openat(dirfd, cname, O_RDONLY | abi.o_directory | abi.o_nofollow | O_CLOEXEC, 0) catch {
                     e => {
                         if e.code == std.os.ENOENT || e.code == ELOOP_ERRNO || e.code == std.os.EACCES {
                             continue
@@ -99,7 +101,7 @@ priv fn usage_dirfd_recursive(
                     }
                 }
                 let child_name = format_lossy_utf8(entry.name_bytes.view_of())
-                let rres = try usage_dirfd_recursive(child_fd, "$label/$child_name", mut seen_inodes)
+                let rres = try usage_dirfd_recursive(abi, child_fd, "$label/$child_name", mut seen_inodes)
                 close_quiet(child_fd)
                 match rres {
                     .Ok(sub_bytes) => total += sub_bytes
@@ -114,17 +116,18 @@ priv fn usage_dirfd_recursive(
 /// Computes total regular-file bytes under `path`, deduplicating hardlinks by `(st_dev, st_ino)`.
 /// Never follows symlinks (`O_NOFOLLOW` / `AT_SYMLINK_NOFOLLOW`). Returns `0` if `path` does not exist.
 pub fn dir_disk_usage_bytes(path: str) -> u64 needs { Linux } fails { Error } {
+    let abi = host_abi()?
     provide { std.mem.Arena } {
         let croot = cstr_or_err(path)?
-        let rfd = Linux.open(croot, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+        let rfd = Linux.open(croot, O_RDONLY | abi.o_directory | abi.o_nofollow | O_CLOEXEC, 0) catch {
             e => {
                 if e.code == std.os.ENOENT {
                     return 0
                 }
                 if e.code == std.os.ENOTDIR {
-                    let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+                    let st = Vec.filled<u8>(abi.stat_buf_size, 0u8)
                     let lres = try Linux.lstat(croot, mut st)
-                    if lres.is_ok() && (read_u32_le(st, STAT_MODE_OFF) & S_IFMT) == S_IFLNK {
+                    if lres.is_ok() && (parse_stat_fields(abi, st).mode & S_IFMT) == S_IFLNK {
                         fail Error { code: ELOOP_ERRNO, msg: "refusing to measure symlink directory '$path'" }
                     }
                     return 0
@@ -136,7 +139,7 @@ pub fn dir_disk_usage_bytes(path: str) -> u64 needs { Linux } fails { Error } {
             }
         }
         let seen_inodes: Set<str> = Set.new()
-        let res = try usage_dirfd_recursive(rfd, path, mut seen_inodes)
+        let res = try usage_dirfd_recursive(abi, rfd, path, mut seen_inodes)
         close_quiet(rfd)
         match res {
             .Ok(n) => n
@@ -146,6 +149,7 @@ pub fn dir_disk_usage_bytes(path: str) -> u64 needs { Linux } fails { Error } {
 }
 
 priv fn collect_lru_recursive(
+    abi: ArchAbi,
     dirfd: i32,
     rel_segs: Vec<Vec<u8>>,
     prefix: str,
@@ -162,7 +166,7 @@ priv fn collect_lru_recursive(
         let rel_key = if prefix.is_empty() { disp } else { "$prefix/$disp" }
         provide { std.mem.Arena } {
             let cname = cstr_bytes_or_err(entry.name_bytes.view_of())?
-            let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+            let st = Vec.filled<u8>(abi.stat_buf_size, 0u8)
             let sres = try Linux.fstatat(dirfd, cname, mut st, AT_SYMLINK_NOFOLLOW)
             if sres is .Err(e) {
                 if e.code == std.os.ENOENT || e.code == std.os.EACCES {
@@ -170,15 +174,12 @@ priv fn collect_lru_recursive(
                 }
                 fail errno_error("fstatat($rel_key)", e)
             }
-            let ftype = read_u32_le(st, STAT_MODE_OFF) & S_IFMT
+            let sf = parse_stat_fields(abi, st)
+            let ftype = sf.mode & S_IFMT
             if ftype == S_IFREG {
-                let ino_key = make_ino_key(st)
-                let size = read_u64_le(st, STAT_SIZE_OFF)
-                let atime_sec = read_i64_le(st, STAT_ATIME_SEC_OFF)
-                let atime_nsec = read_i64_le(st, STAT_ATIME_NSEC_OFF)
-                let mtime_sec = read_i64_le(st, STAT_MTIME_SEC_OFF)
-                let mtime_nsec = read_i64_le(st, STAT_MTIME_NSEC_OFF)
-                let (lru_sec, lru_nsec) = max_timespec(atime_sec, atime_nsec, mtime_sec, mtime_nsec)
+                let ino_key = make_ino_key(sf)
+                let size = sf.size
+                let (lru_sec, lru_nsec) = max_timespec(sf.atime_sec, sf.atime_nsec, sf.mtime_sec, sf.mtime_nsec)
 
                 if seen_inodes.insert(ino_key.clone()) {
                     total_bytes += size
@@ -197,7 +198,7 @@ priv fn collect_lru_recursive(
                     lru_nsec: lru_nsec
                 })
             } else if ftype == S_IFDIR {
-                let child_fd = Linux.openat(dirfd, cname, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+                let child_fd = Linux.openat(dirfd, cname, O_RDONLY | abi.o_directory | abi.o_nofollow | O_CLOEXEC, 0) catch {
                     e => {
                         if e.code == std.os.ENOENT || e.code == ELOOP_ERRNO || e.code == std.os.EACCES {
                             continue
@@ -209,6 +210,7 @@ priv fn collect_lru_recursive(
                 child_segs.push(clone_u8_vec(entry.name_bytes.view_of()))
                 dirs.push(clone_segments(child_segs))
                 let rres = try collect_lru_recursive(
+                    abi,
                     child_fd,
                     child_segs,
                     rel_key,
@@ -227,7 +229,7 @@ priv fn collect_lru_recursive(
     }
 }
 
-priv fn unlink_rel_segments_safe(root_fd: i32, segs: Vec<Vec<u8>>, flags: i32) -> bool needs { Linux } {
+priv fn unlink_rel_segments_safe(abi: ArchAbi, root_fd: i32, segs: Vec<Vec<u8>>, flags: i32) -> bool needs { Linux } {
     if segs.is_empty() {
         return false
     }
@@ -238,7 +240,7 @@ priv fn unlink_rel_segments_safe(root_fd: i32, segs: Vec<Vec<u8>>, flags: i32) -
         let next_fd: Result<i32, Error> = try {
             provide { std.mem.Arena } {
                 let cseg = cstr_bytes_or_err(segs[i].view_of())?
-                Linux.openat(cur_fd, cseg, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+                Linux.openat(cur_fd, cseg, O_RDONLY | abi.o_directory | abi.o_nofollow | O_CLOEXEC, 0) catch {
                     e => fail errno_error("openat", e)
                 }
             }
@@ -263,10 +265,10 @@ priv fn unlink_rel_segments_safe(root_fd: i32, segs: Vec<Vec<u8>>, flags: i32) -
                     .Ok(_) => true
                     .Err(e) => {
                         if e.code == std.os.EACCES {
-                            let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+                            let st = Vec.filled<u8>(abi.stat_buf_size, 0u8)
                             let sres = try Linux.fstat(cur_fd, mut st)
                             if sres.is_ok() {
-                                let orig_mode = read_u32_le(st, STAT_MODE_OFF) & 0o7777
+                                let orig_mode = parse_stat_fields(abi, st).mode & 0o7777
                                 let chres = try Linux.fchmod(cur_fd, orig_mode | 0o700)
                                 if chres.is_ok() {
                                     let retry = try Linux.unlinkat(cur_fd, cleaf, flags)
@@ -306,13 +308,14 @@ pub fn evict_dir_lru(root_dir: str, max_bytes: u64) -> EvictReport needs { Linux
         }
     }
 
+    let abi = host_abi()?
     let before_bytes: u64 = 0
     let remaining_bytes: u64 = 0
     let files_removed: u64 = 0
 
     provide { std.mem.Arena } {
         let croot = cstr_or_err(root_dir)?
-        let rfd = Linux.open(croot, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+        let rfd = Linux.open(croot, O_RDONLY | abi.o_directory | abi.o_nofollow | O_CLOEXEC, 0) catch {
             e => {
                 if e.code == std.os.ENOENT {
                     return EvictReport {
@@ -323,9 +326,9 @@ pub fn evict_dir_lru(root_dir: str, max_bytes: u64) -> EvictReport needs { Linux
                     }
                 }
                 if e.code == std.os.ENOTDIR {
-                    let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+                    let st = Vec.filled<u8>(abi.stat_buf_size, 0u8)
                     let lres = try Linux.lstat(croot, mut st)
-                    if lres.is_ok() && (read_u32_le(st, STAT_MODE_OFF) & S_IFMT) == S_IFLNK {
+                    if lres.is_ok() && (parse_stat_fields(abi, st).mode & S_IFMT) == S_IFLNK {
                         fail Error { code: ELOOP_ERRNO, msg: "refusing to evict symlink directory '$root_dir'" }
                     }
                     return EvictReport {
@@ -349,6 +352,7 @@ pub fn evict_dir_lru(root_dir: str, max_bytes: u64) -> EvictReport needs { Linux
         let dirs: Vec<Vec<Vec<u8>>> = []
 
         collect_lru_recursive(
+            abi,
             rfd,
             [],
             "",
@@ -375,7 +379,7 @@ pub fn evict_dir_lru(root_dir: str, max_bytes: u64) -> EvictReport needs { Linux
             if remaining_bytes <= max_bytes {
                 break
             }
-            if unlink_rel_segments_safe(rfd, c.rel_segments, 0) {
+            if unlink_rel_segments_safe(abi, rfd, c.rel_segments, 0) {
                 files_removed += 1
                 let rc = inode_refcount.lookup(c.ino_key) ?? 1u64
                 if rc <= 1 {
@@ -402,7 +406,7 @@ pub fn evict_dir_lru(root_dir: str, max_bytes: u64) -> EvictReport needs { Linux
             }
         }
         for dsegs in dirs {
-            let _ = unlink_rel_segments_safe(rfd, dsegs, AT_REMOVEDIR)
+            let _ = unlink_rel_segments_safe(abi, rfd, dsegs, AT_REMOVEDIR)
         }
     }
 

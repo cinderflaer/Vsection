@@ -266,3 +266,24 @@ test "generate succeeds for all 5 starter templates" {
         assert gen.flake_lock.contains(HASH_A)
     }
 }
+
+test "generate_for_system supports aarch64-linux and rejects unsupported systems" {
+    let cfg = conf.scratch_config(REV_A, HASH_A, ["ripgrep"], true, false)
+    let out_x86 = generate_for_system(cfg, "x86_64-linux")?
+    let out_default = generate(cfg)?
+    assert out_x86.env_id == out_default.env_id
+    assert out_x86.flake_nix == out_default.flake_nix
+    assert out_x86.flake_nix.contains("system = \"x86_64-linux\";")
+    assert out_x86.flake_nix.contains("ld-linux-x86-64.so.2")
+
+    let out_arm = generate_for_system(cfg, "aarch64-linux")?
+    assert out_arm.env_id == conf.compute_env_id_for_system(cfg, "aarch64-linux")
+    assert out_arm.env_id != out_x86.env_id
+    assert out_arm.flake_nix.contains("system = \"aarch64-linux\";")
+    assert out_arm.flake_nix.contains("ld-linux-aarch64.so.1")
+    assert out_arm.flake_nix.contains("$$out/lib/ld-linux-aarch64.so.1")
+    assert !out_arm.flake_nix.contains("ld-linux-x86-64.so.2")
+
+    assert (try generate_for_system(cfg, "riscv64-linux")).is_err()
+    assert (try generate_for_system(cfg, "")).is_err()
+}

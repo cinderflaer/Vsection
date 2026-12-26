@@ -44,8 +44,21 @@ sequenceDiagram
 `conf.compute_env_id` hashes only `(base, nix.rev, nix.nar_hash, sorted devtools, sorted flakes)`. Per-session `hostname`, `shell`, and `workdir` are written into `<session>/upper/etc/{hosts,passwd,profile}` before mounting `overlayfs`, allowing projects with identical packages to share one `/nix/store` GC root (`0.98 ms` hit) without cross-project cache poisoning.
 
 ### 2. Zero-C Pure-Blood Linux FFI (`pkg/linux_ns`)
-All Linux syscalls bind directly to standard glibc symbols via Blood's `extern service Linux` with `c_sources: []` and zero `std.Unsafe`:
-- `SYS_PIVOT_ROOT` (`155`), `SYS_GETDENTS64` (`217`), `SYS_PIDFD_OPEN` (`434`) via `syscall`.
+All Linux syscalls bind directly to standard glibc symbols via Blood's `extern service Linux` with `c_sources: []` and zero `std.Unsafe`. Architecture-dependent constants are detected at runtime via `uname(2)` (`utsname.machine` at byte offset `260`) in [`/pkg/linux_ns/arch.blood`](/pkg/linux_ns/arch.blood):
+
+| Constant / Offset | `x86_64-linux` | `aarch64-linux` |
+| :--- | ---: | ---: |
+| `SYS_PIVOT_ROOT` | `155` | `41` |
+| `SYS_GETDENTS64` | `217` | `61` |
+| `SYS_PIDFD_OPEN` | `434` | `434` |
+| `O_DIRECTORY` | `65536` (`0o200000`) | `16384` (`0o40000`) |
+| `O_NOFOLLOW` | `131072` (`0o400000`) | `32768` (`0o100000`) |
+| `struct stat` size | `144` bytes | `128` bytes |
+| `st_mode` offset | `24` | `16` |
+| `st_rdev` offset | `40` | `32` |
+| `st_size` / `st_atime` / `st_mtime` | `48` / `72,80` / `88,96` | `48` / `72,80` / `88,96` |
+| Dynamic linker (`nixgen`) | `/lib64/ld-linux-x86-64.so.2` | `/lib/ld-linux-aarch64.so.1` |
+
 - `FICLONE` (`0x40049409`) via `ioctl` with automatic fallback to `copy_file_range` and 64 KB `read`/`write`.
 - Relative `*at` family (`openat`, `unlinkat`, `fstatat`, `fchmod`, `fchmodat`, `mkdirat`, `symlinkat`, `readlinkat`) for TOCTOU-resistant symlink-safe teardown and fast CoW copying.
 

@@ -60,6 +60,7 @@ Package {
             "getsockname"
             "shutdown"
             "copy_file_range"
+            "uname"
         ]
         common: Link {
             c_sources: []

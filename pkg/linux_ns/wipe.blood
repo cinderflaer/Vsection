@@ -1,9 +1,10 @@
 namespace linux_ns
 
 pub fn stat_path_kind(path: str) -> u8 needs { Linux } fails { Error } {
+    let abi = host_abi()?
     provide { std.mem.Arena } {
         let cpath = cstr_or_err(path)?
-        let buf = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+        let buf = Vec.filled<u8>(abi.stat_buf_size, 0u8)
         let r = Linux.stat(cpath, mut buf) catch {
             e => {
                 if e.code == std.os.ENOENT || e.code == std.os.ENOTDIR {
@@ -13,7 +14,7 @@ pub fn stat_path_kind(path: str) -> u8 needs { Linux } fails { Error } {
             }
         }
         let _ = r
-        let mode = read_u32_le(buf, STAT_MODE_OFF)
+        let mode = parse_stat_fields(abi, buf).mode
         if (mode & S_IFMT) == S_IFDIR {
             1
         } else {
@@ -105,12 +106,13 @@ priv struct DirEnt {
 }
 
 priv fn read_dirfd_entries(dirfd: i32, dir_label: str) -> Vec<DirEnt> needs { Linux } fails { Error } {
+    let abi = host_abi()?
     let entries: Vec<DirEnt> = []
     let buf = Vec.filled<u8>(32768, 0u8)
     let buf_len = buf.len()
     while true {
         let n_raw = Linux.getdents64_sys(
-            std.ffi.CLong.from_i64(SYS_GETDENTS64),
+            std.ffi.CLong.from_i64(abi.sys_getdents64),
             dirfd,
             mut buf,
             std.ffi.CSize.from_u64(buf_len),
@@ -211,14 +213,15 @@ priv fn rmdir_retry(cpath: std.ffi.CStr, label: str) needs { Linux } fails { Err
 }
 
 priv fn open_child_dir_writable(parent_fd: i32, cname: std.ffi.CStr, label: str) -> i32 needs { Linux } fails { Error } {
-    let first = try Linux.openat(parent_fd, cname, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0)
+    let abi = host_abi()?
+    let first = try Linux.openat(parent_fd, cname, O_RDONLY | abi.o_directory | abi.o_nofollow | O_CLOEXEC, 0)
     match first {
         .Ok(fd) => {
             // Ensure directory is writable/searchable so unlinkat inside succeeds on 0555 dirs.
-            let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+            let st = Vec.filled<u8>(abi.stat_buf_size, 0u8)
             let sres = try Linux.fstat(fd, mut st)
             if sres.is_ok() {
-                let mode = read_u32_le(st, STAT_MODE_OFF)
+                let mode = parse_stat_fields(abi, st).mode
                 if (mode & 0o700) != 0o700 {
                     let _ = Linux.fchmod(fd, 0o700) catch { std.os.Errno { .. } => 0i32 }
                 }
@@ -228,18 +231,18 @@ priv fn open_child_dir_writable(parent_fd: i32, cname: std.ffi.CStr, label: str)
         .Err(e) => {
             if e.code == std.os.EACCES {
                 // Verify via fstatat(AT_SYMLINK_NOFOLLOW) that target is truly a directory before fchmodat.
-                let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+                let st = Vec.filled<u8>(abi.stat_buf_size, 0u8)
                 let _ = Linux.fstatat(parent_fd, cname, mut st, AT_SYMLINK_NOFOLLOW) catch {
                     se => fail errno_error("fstatat($label)", se)
                 }
-                let mode = read_u32_le(st, STAT_MODE_OFF)
+                let mode = parse_stat_fields(abi, st).mode
                 if (mode & S_IFMT) != S_IFDIR {
                     fail Error { code: std.os.ENOTDIR, msg: "not a directory: $label" }
                 }
                 let _ = Linux.fchmodat(parent_fd, cname, 0o700, 0) catch {
                     ce => fail errno_error("fchmodat($label)", ce)
                 }
-                Linux.openat(parent_fd, cname, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+                Linux.openat(parent_fd, cname, O_RDONLY | abi.o_directory | abi.o_nofollow | O_CLOEXEC, 0) catch {
                     re => fail errno_error("openat($label)", re)
                 }
             } else {
@@ -273,7 +276,8 @@ priv fn wipe_entry_at(
         } else if dtype != DT_UNKNOWN {
             false
         } else {
-            let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+            let abi = host_abi()?
+            let st = Vec.filled<u8>(abi.stat_buf_size, 0u8)
             let _ = Linux.fstatat(dirfd, cname, mut st, AT_SYMLINK_NOFOLLOW) catch {
                 e => {
                     if e.code == std.os.ENOENT {
@@ -282,7 +286,7 @@ priv fn wipe_entry_at(
                     fail errno_error("fstatat($dir_label/$child_name)", e)
                 }
             }
-            (read_u32_le(st, STAT_MODE_OFF) & S_IFMT) == S_IFDIR
+            (parse_stat_fields(abi, st).mode & S_IFMT) == S_IFDIR
         }
 
         if !is_dir {
@@ -561,10 +565,11 @@ priv fn wipe_dirfd_root(root_fd: i32, root_label: str) needs { Linux } fails { E
 /// Fans out large multi-branch trees across a bounded `Linux.fork()` worker pool and reaps all
 /// workers via `waitpid` before returning (zero persistent threads, strictly fork-safe).
 pub fn wipe_dir_safe(path: str) needs { Linux } fails { Error } {
+    let abi = host_abi()?
     let is_dir = false
     provide { std.mem.Arena } {
         let cpath = cstr_or_err(path)?
-        let buf = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+        let buf = Vec.filled<u8>(abi.stat_buf_size, 0u8)
         let _ = Linux.lstat(cpath, mut buf) catch {
             e => {
                 if e.code == std.os.ENOENT {
@@ -573,7 +578,7 @@ pub fn wipe_dir_safe(path: str) needs { Linux } fails { Error } {
                 fail errno_error("lstat($path)", e)
             }
         }
-        let mode = read_u32_le(buf, STAT_MODE_OFF)
+        let mode = parse_stat_fields(abi, buf).mode
         if (mode & S_IFMT) != S_IFDIR {
             let _ = Linux.unlink(cpath) catch {
                 e => {
@@ -594,7 +599,7 @@ pub fn wipe_dir_safe(path: str) needs { Linux } fails { Error } {
     if is_dir {
         provide { std.mem.Arena } {
             let cpath = cstr_or_err(path)?
-            let root_fd = Linux.open(cpath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+            let root_fd = Linux.open(cpath, O_RDONLY | abi.o_directory | abi.o_nofollow | O_CLOEXEC, 0) catch {
                 e => {
                     if e.code == std.os.ENOENT {
                         return

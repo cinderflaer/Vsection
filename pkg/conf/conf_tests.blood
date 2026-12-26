@@ -1018,3 +1018,24 @@ test "host_matches_allowlist exact, wildcard, port, case-insensitivity, and nega
     assert is_explicit_host_rule(["localhost:3000"], "localhost", 3000)
     assert !is_explicit_host_rule(["localhost:3000"], "localhost", 8080)
 }
+
+test "compute_env_id_for_system separates x86_64-linux and aarch64-linux" {
+    let cfg = scratch_config(VALID_REV, VALID_HASH, ["ripgrep", "fd"], true, false)
+    let id_default = compute_env_id(cfg)
+    let id_x86 = compute_env_id_for_system(cfg, "x86_64-linux")
+    let id_arm = compute_env_id_for_system(cfg, "aarch64-linux")
+    assert id_x86 == id_default
+    assert id_arm.len() == 16
+    assert std.enc.is_lower_hex(id_arm)
+    assert id_arm != id_x86
+}
+
+test "blood template auto-detects x86_64 and aarch64 archives and SHA-256 sums" {
+    let blood_cfg = parse(render_template_toml("blood", "barch", VALID_REV, VALID_HASH, [])?)?
+    let script = blood_cfg.on_create[0]
+    assert script.contains("uname -m")
+    assert script.contains("linux-x86_64")
+    assert script.contains("22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a")
+    assert script.contains("linux-arm64")
+    assert script.contains("d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e")
+}

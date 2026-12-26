@@ -562,9 +562,18 @@ priv fn push_len_str(mut b: std.bytes.Bytes, s: str) {
 }
 
 pub fn compute_env_id(config: SystemConf) -> str {
+    compute_env_id_for_system(config, "x86_64-linux")
+}
+
+pub fn compute_env_id_for_system(config: SystemConf, system: str) -> str {
     let buf = std.bytes.Bytes.new()
     buf.push_str("venesection-env-v1")
     buf.push_byte(0)
+    if system != "x86_64-linux" {
+        buf.push_str("system:")
+        buf.push_str(system)
+        buf.push_str("\n")
+    }
     push_len_str(mut buf, config.base)
     push_len_str(mut buf, config.nix.rev)
     push_len_str(mut buf, config.nix.nar_hash)
