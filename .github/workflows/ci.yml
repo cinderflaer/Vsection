@@ -166,7 +166,7 @@ jobs:
       - name: Run adversarial FFI, isolation, proxy, and ABI probes (linux_ns)
         run: blood test pkg/linux_ns --show-output
 
-      - name: Run CLI, MCP, and env unit tests (non-Nix)
+      - name: Run CLI, MCP, and env unit tests
         run: |
           set -eu
           blood test venesection -k "venesection.cli " --show-output

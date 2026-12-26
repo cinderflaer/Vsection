@@ -8,11 +8,11 @@ All numbers below are measured directly on hardware — never estimated.
 - **Binary:** Pure Blood `v0.0.23`, compiled with `blood build venesection.main --release --opt 3`:
   - **Binary size:** `1.7 MB` (`1,767,184 bytes`)
   - **Peak child RSS (`warm_run`):** `14.30 MB` (`14,640 KB`)
-  - **Test suite:** `35/35` passing (`blood test`), `0` lint warnings/errors (`blood lint`), `0` `.c`/`.h` files, `0` `std.Unsafe`.
+  - **Test suite (as of `v0.1.1`):** `35/35` passing (`blood test`), `0` lint warnings/errors (`blood lint`), `0` `.c`/`.h` files, `0` `std.Unsafe`.
 
 ## `v0.1.1` vs `v0.1.0` Latency Comparison
 
-10-iteration medians (5-iteration medians for 2,000-file tree benchmarks) after 1 warmup iteration, using isolated `VENESECTION_STATE_DIR` and `VENESECTION_CACHE_DIR` on Btrfs with a minimal pinned `system.conf` (`devtools = ["git", "jq"]`, 1 shared `[[cache]]`, `on_create = []`):
+10-iteration medians (5-iteration medians for 2,000-file tree benchmarks) after 1 warmup iteration, using isolated `VENESECTION_STATE_DIR` and `VENESECTION_CACHE_DIR` on Btrfs with a minimal pinned `system.conf` (historical `v0.1.x` schema: `devtools = ["git", "jq"]`, now `apps = ["git", "jq"]`; 1 shared `[[cache]]`, `on_create = []`):
 
 | Operation | `v0.1.0` (`a5744df`) | `v0.1.1` (Optimized) | Min (`v0.1.1`) | Max (`v0.1.1`) | Speedup |
 | :--- | ---: | ---: | ---: | ---: | :--- |

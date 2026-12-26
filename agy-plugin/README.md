@@ -9,5 +9,5 @@ Integrates [Venesection](https://github.com/cinderflaer/venesection) — a pure-
 
 ## Prerequisites
 
-- `venesection` binary on `$PATH` (installed at `~/.local/bin/venesection`, built from `/mnt/bigdrive/Projects/venesection`).
-- Linux (`x86_64-linux`) with unprivileged user namespaces, userns `overlayfs`, and Nix flakes enabled.
+- `venesection` binary on `$PATH` (installed at `~/.local/bin/venesection`, built from [https://github.com/cinderflaer/venesection](https://github.com/cinderflaer/venesection)).
+- Linux (`x86_64-linux` / `aarch64-linux`) with unprivileged user namespaces, userns `overlayfs`, and `curl` (zero Nix required).
