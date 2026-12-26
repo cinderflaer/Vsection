@@ -102,9 +102,10 @@ test "live rootless namespace anchor, overlayfs, pivot_root, setns, and shutdown
             let _ = try wipe_dir_safe(root)
         }
 
-        // Minimal lowerdir rootfs
+        // Minimal lowerdir rootfs (with read-only 0555 etc/ to mirror /nix/store perms)
         let rootfs = std.path.join(root, "rootfs")
-        mkdir_p(std.path.join(rootfs, "etc"), 0o755)?
+        let rootfs_etc = std.path.join(rootfs, "etc")
+        mkdir_p(rootfs_etc, 0o755)?
         mkdir_p(std.path.join(rootfs, "tmp"), 0o755)?
         mkdir_p(std.path.join(rootfs, "run"), 0o755)?
         mkdir_p(std.path.join(rootfs, "dev"), 0o755)?
@@ -112,6 +113,10 @@ test "live rootless namespace anchor, overlayfs, pivot_root, setns, and shutdown
         mkdir_p(std.path.join(rootfs, "work"), 0o755)?
         mkdir_p(std.path.join(rootfs, "nix/store"), 0o755)?
         write_test_file(std.path.join(rootfs, "marker.txt"), "hello-from-lower")?
+        provide { std.mem.Arena } {
+            let cetc = cstr_or_err(rootfs_etc)?
+            let _ = Linux.chmod(cetc, 0o555) catch { e => fail errno_error("chmod(etc)", e) }
+        }
 
         let session_dir = std.path.join(root, "session")
         let work_dir = std.path.join(session_dir, "work")

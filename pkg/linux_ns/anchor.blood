@@ -115,6 +115,54 @@ priv fn join_guest(merged: str, guest_abs: str) -> str {
     std.path.join(merged, trimmed)
 }
 
+priv fn seed_upper_dirs(upper: str, cfg: AnchorConfig) needs { Linux } fails { Error } {
+    // /nix/store lowerdir dirs are owned by unmapped host uid 0 (0555), so pre-seed
+    // writable upperdir directories owned by mapped guest uid 0 before mounting overlayfs.
+    let base_dirs: Vec<str> = [
+        "etc",
+        "etc/ssl/certs",
+        "root",
+        "var",
+        "tmp",
+        "run",
+        "dev",
+        "proc",
+        "sys",
+        "usr",
+        "usr/bin",
+        "usr/sbin",
+        "usr/lib",
+        "usr/lib64",
+        "usr/local/bin",
+        "bin",
+        "sbin",
+        "lib",
+        "lib64",
+        "nix/store",
+    ]
+    for rel in base_dirs {
+        mkdir_p(std.path.join(upper, rel), 0o755)?
+    }
+    mkdir_p(join_guest(upper, cfg.workdir_guest), 0o755)?
+    for c in cfg.caches {
+        mkdir_p(join_guest(upper, c.guest_path), 0o755)?
+    }
+    for m in cfg.mounts {
+        let up_target = join_guest(upper, m.guest_path)
+        let kind = stat_path_kind(m.host_path)?
+        if kind == 1 {
+            mkdir_p(up_target, 0o755)?
+        } else {
+            let parent_res = try std.path.parent(up_target)
+            if parent_res is .Ok(parent) {
+                if !parent.is_empty() && parent != "/" {
+                    mkdir_p(parent, 0o755)?
+                }
+            }
+        }
+    }
+}
+
 priv fn anchor_pid1_setup(session_dir: str, cfg: AnchorConfig) needs { Linux } fails { Error } {
     // 1. Hostname + private mount propagation
     let hbytes = std.bytes.of_str(cfg.hostname)
@@ -125,16 +173,17 @@ priv fn anchor_pid1_setup(session_dir: str, cfg: AnchorConfig) needs { Linux } f
         e => fail errno_error("mount(MS_PRIVATE)", e)
     }
 
-    // 2. OverlayFS onto <session_dir>/merged
+    // 2. OverlayFS onto <session_dir>/merged (with userxattr + pre-seeded writable upperdir)
     let upper = std.path.join(session_dir, "upper")
     let ovl_work = std.path.join(session_dir, "ovl_work")
     let merged = std.path.join(session_dir, "merged")
     mkdir_p(upper, 0o755)?
     mkdir_p(ovl_work, 0o755)?
     mkdir_p(merged, 0o755)?
+    seed_upper_dirs(upper, cfg)?
 
     let rootfs = cfg.rootfs_path
-    let ovl_opts = "lowerdir=$rootfs,upperdir=$upper,workdir=$ovl_work"
+    let ovl_opts = "userxattr,lowerdir=$rootfs,upperdir=$upper,workdir=$ovl_work"
     mount_fs("overlay", merged, "overlay", 0, .Some(ovl_opts))?
 
     // 3. tmpfs on /tmp and /run BEFORE work/cache/user/gui mounts
