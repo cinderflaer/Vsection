@@ -1,16 +1,17 @@
-# Venesection Roadmap
+# Roadmap
 
-The full milestone roadmap with shipped `v0.1.x` benchmarks and `v0.2`–`v1.0` exit criteria lives at [`/docs/ROADMAP.md`](/docs/ROADMAP.md).
+What is still missing:
 
-## Milestone Overview
-
-| Release | Status | Highlights |
-| :--- | :--- | :--- |
-| **`v0.1.0`** | **Shipped** | 100% Pure Blood `v0.0.23` engine (`0` `.c`/`.h`, `0` `std.Unsafe`), pinned `system.conf`, rootless userns + `overlayfs` + `pivot_root`, host `work/`, TTL caches, zero-config `run`, self-hosting + Antigravity plugin |
-| **`v0.1.1`** | **Shipped** | Sub-10 ms `warm_run` (`9.81 ms`), `5.12x` faster `warm_down` (`pidfd_open`), `1.93x` faster `warm_up` (`spawn_anchor_direct`), `2.17x` faster Btrfs `FICLONE` `--copy`, `*at` + `d_type` wipe, `>107 B` `anchor.sock` fix, full Quarz-style docs & vector SVG graphics |
-| **`v0.2`** | Planned | `diff`/`export`, parallel wipe/copy (`std.sys.Threads`), rootless cgroups v2 `[limits]`, `--user` non-root mode, cache `max_size` quotas, `init --template` |
-| **`v0.3`** | Planned | Btrfs CoW `snapshot`/`reset`, allowlist network proxy, NixOS/Home Manager flake module, `aarch64-linux` support |
-| **`v0.4`** | Planned | Pluggable `nspawn` and KVM microVM backends, native Pure-Blood `venesection mcp` server |
-| **`v1.0`** | Planned | Frozen `system.conf` v1 spec, cross-host reproducibility conformance suite, full CI matrix |
-
-See [`/docs/ROADMAP.md`](/docs/ROADMAP.md) for full goals and exit criteria, and [`/docs/BENCHMARKS.md`](/docs/BENCHMARKS.md) for measured performance data.
+- [ ] `venesection diff` / `venesection export` — inspect changes in `work/` or `upper/` and copy files out safely without following guest symlinks
+- [ ] Parallel directory wipe and CoW copy (`std.sys.Threads`) for 10k+ file trees (`node_modules`, Rust `target/`)
+- [ ] Rootless cgroups v2 resource limits (`[limits]` in `system.conf`: `memory_max`, `pids_max`, `cpu_quota`)
+- [ ] Non-root `--user` execution option for tools that refuse UID 0 (Chromium, Playwright, `makepkg`)
+- [ ] Per-cache `max_size` quotas with LRU eviction and byte disk-usage reporting in `ls` / `cache ls`
+- [ ] Starter `system.conf` templates (`init --template blood|rust|go|python|node`)
+- [ ] Instant Btrfs CoW session snapshots and rollback (`venesection snapshot` / `reset`)
+- [ ] Outbound network allowlist / proxy mode (`network = "host" | "none" | "allowlist"`)
+- [ ] NixOS & Home Manager flake outputs (`packages.default`, `homeManagerModules.default`, periodic `cache prune` timer)
+- [ ] `aarch64-linux` support (syscall numbers, `struct stat` layout, `ld-linux-aarch64.so.1`, Nix system)
+- [ ] Optional heavier backends (`mode = "nspawn"` and `mode = "vm"` KVM microVM + `virtiofs`)
+- [ ] Native Pure-Blood MCP server mode (`venesection mcp`)
+- [ ] GitHub Actions CI matrix (unit tests, adversarial FFI/isolation probes, flake checks)

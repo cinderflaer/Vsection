@@ -502,12 +502,39 @@ priv fn run_anchor_main_inner(session_dir: str, config: AnchorConfig, ready_fd: 
     let _ = Linux.unshare(ns_flags) catch {
         e => {
             close_quiet(sock_fd)
+            if e.code == std.os.EPERM || e.code == std.os.EACCES {
+                let aa_res = try read_file_fd_text("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+                if aa_res is .Ok(aa_val) {
+                    if aa_val.trim() == "1" {
+                        fail Error {
+                            code: e.code
+                            msg: "unshare blocked by AppArmor (kernel.apparmor_restrict_unprivileged_userns=1): add an AppArmor profile for venesection or run 'sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0'"
+                        }
+                    }
+                }
+            }
             fail errno_error("unshare", e)
         }
     }
 
     // Map root (0) inside userns to current host uid/gid
-    write_file_raw("/proc/self/setgroups", "deny")?
+    write_file_raw("/proc/self/setgroups", "deny") catch {
+        err => {
+            close_quiet(sock_fd)
+            if err.code == std.os.EPERM || err.code == std.os.EACCES {
+                let aa_res = try read_file_fd_text("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+                if aa_res is .Ok(aa_val) {
+                    if aa_val.trim() == "1" {
+                        fail Error {
+                            code: err.code
+                            msg: "user namespace uid mapping blocked by AppArmor (kernel.apparmor_restrict_unprivileged_userns=1): add an AppArmor profile for venesection or run 'sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0'"
+                        }
+                    }
+                }
+            }
+            fail err
+        }
+    }
     write_file_raw("/proc/self/uid_map", "0 $host_uid 1\n")?
     write_file_raw("/proc/self/gid_map", "0 $host_gid 1\n")?
 
@@ -834,11 +861,11 @@ pub fn stop_anchor(sock_path: str, pid: u64, start_ticks: u64) needs { Linux } f
     send_shutdown_sock(sock_path)
 
     if pidfd >= 0 {
-        let _ = wait_pidfd_exit(pidfd, 2000)
+        let _ = wait_pidfd_exit(pidfd, 5000)
         if !is_anchor_alive(pid, start_ticks) {
             return
         }
-    } else if wait_exit_adaptive(pid, start_ticks, 2000) {
+    } else if wait_exit_adaptive(pid, start_ticks, 5000) {
         return
     }
 
@@ -856,11 +883,11 @@ pub fn stop_anchor(sock_path: str, pid: u64, start_ticks: u64) needs { Linux } f
     }
 
     if pidfd >= 0 {
-        let _ = wait_pidfd_exit(pidfd, 2000)
+        let _ = wait_pidfd_exit(pidfd, 5000)
         if !is_anchor_alive(pid, start_ticks) {
             return
         }
-    } else if wait_exit_adaptive(pid, start_ticks, 2000) {
+    } else if wait_exit_adaptive(pid, start_ticks, 5000) {
         return
     }
 

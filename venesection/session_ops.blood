@@ -164,7 +164,9 @@ priv fn load_conf_file(path: str) -> ResolvedConfig needs { std.sys.Fs } fails {
 }
 
 pub fn resolve_config_for_session(
+    layout: state.Layout,
     opts: UpOptions,
+    now: u64,
 ) -> ResolvedConfig needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
     let resolved = if opts.conf_path is .Some(p) {
         load_conf_file(p)?
@@ -201,7 +203,7 @@ pub fn resolve_config_for_session(
         if loaded_default is .Some(r) {
             r
         } else {
-            let pin = discover_host_nixpkgs()?
+            let pin = discover_host_nixpkgs(layout.cache_dir, now)?
             let sc = conf.scratch_config(pin.rev, pin.nar_hash, [], true, false)
             ResolvedConfig { cfg: sc, conf_path: "" }
         }
@@ -367,7 +369,7 @@ pub fn create_session(
     maybe_auto_prune(layout, now)
 
     // 2. Resolve project or scratch config + build/reuse rootfs.
-    let resolved = resolve_config_for_session(opts)?
+    let resolved = resolve_config_for_session(layout, opts, now)?
     let cfg = resolved.cfg
     let built = ensure_rootfs_built(layout, cfg, now)?
     let rootfs_path = built.store_path

@@ -2,9 +2,11 @@
 
 ## Prerequisites
 
-- **OS & Architecture:** Linux `x86_64-linux` with unprivileged user namespaces (`CLONE_NEWUSER`) and userns `overlayfs` support (verified on Linux `7.3.10`, Btrfs and tmpfs).
-- **Nix:** Nix with `flakes` and `nix-command` enabled (`experimental-features = fetch-tree flakes nix-command`).
-- **Blood `v0.0.23`:** Supplied automatically via [`/flake.nix`](/flake.nix) (`nix develop`) or [`/system.conf`](/system.conf).
+- **OS & Architecture:** Linux `x86_64-linux` with unprivileged user namespaces (`CLONE_NEWUSER`) and userns `overlayfs` support (verified end-to-end `35/35` on NixOS 26.05, Ubuntu 24.04.5 LTS, Debian 13 Trixie, Fedora 43 Cloud with SELinux Enforcing, and Arch Linux — across `btrfs` and `ext4`).
+- **Nix:** NixOS or stock single-user/multi-user standalone Nix (Venesection passes `--extra-experimental-features "nix-command flakes"` automatically, so editing `nix.conf` is not required).
+- **Blood `v0.0.23`:** Supplied automatically via [`/flake.nix`](/flake.nix) (`nix develop`) or [`/system.conf`](/system.conf), or installed with Clang 18+ and `lld` on non-NixOS distros.
+
+> **Ubuntu 24.04+ AppArmor note:** Ubuntu restricts unprivileged user namespaces by default (`kernel.apparmor_restrict_unprivileged_userns=1`). Venesection detects this and reports an actionable message; either add an AppArmor profile permitting `userns` for `venesection` or run `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`.
 
 ## Build & Install
 
@@ -48,7 +50,7 @@ To customize your global scratch defaults, place a pinned TOML config at `~/.con
 
 ## Workflow 2: Per-Project Reproducible `system.conf`
 
-1. Initialize a pinned `system.conf` (auto-reads `/etc/nixos/flake.lock` in `<1 ms`, falling back to `nix flake metadata nixpkgs --json`):
+1. Initialize a pinned `system.conf` (reads `/etc/nixos/flake.lock` in `<1 ms` on NixOS, or resolves `github:NixOS/nixpkgs/nixos-unstable` and caches the pin for 24h in `<cache_dir>/host-nixpkgs-pin.json` on non-NixOS hosts):
    ```sh
    venesection init --name myproj --packages git,ripgrep,fd,jq,cargo,rustc
    ```

@@ -57,6 +57,14 @@ priv fn exit_code_of(out: std.sys.Output) -> u8 {
     }
 }
 
+priv fn assert_cmd_ok(label: str, out: std.sys.Output) needs { std.sys.Stdio } {
+    let code = exit_code_of(out)
+    if code != 0 {
+        std.sys.Stdio.eprintln("E2E FAIL [$label] exit=$code\nstdout: ${out.stdout}\nstderr: ${out.stderr}")
+        assert false
+    }
+}
+
 priv fn find_release_binary() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     if std.sys.Env.var("VENESECTION_BIN") is .Some(p) {
         if !p.is_empty() && (std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }) {
@@ -314,7 +322,7 @@ test "live e2e full suite against release binary" {
         let t_down = std.time.Timer.start()
         let down1 = run_bin(bin, ["down", "sess1"], work_proj, env)
         let warm_down_ms = t_down.elapsed_ms()
-        assert exit_code_of(down1) == 0
+        assert_cmd_ok("down1", down1)
 
         // Session dir wiped, anchor dead, host sentinel intact!
         let sess1_still_exists = std.sys.Fs.exists(std.path.join(state_dir, "sessions/sess1")) catch { std.sys.IoError { .. } => false }
@@ -399,12 +407,13 @@ test "live e2e full suite against release binary" {
             timeout_ns: 0
         }
         let pty_out = std.sys.Process.run_status(pty_cmd) catch {
-            std.sys.IoError { .. } => {
+            e => {
+                std.sys.Stdio.eprintln("E2E FAIL [pty script]: ${e.kind}")
                 assert false
                 std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "" }
             }
         }
-        assert exit_code_of(pty_out) == 0
+        assert_cmd_ok("pty_enter", pty_out)
         assert pty_out.stdout.contains("ENTER_OK:root")
 
         // Tear down sess2, then prune should now delete the expired mycache

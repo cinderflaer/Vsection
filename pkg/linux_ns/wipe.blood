@@ -152,6 +152,64 @@ priv fn read_dirfd_entries(dirfd: i32, dir_label: str) -> Vec<DirEnt> needs { Li
     entries
 }
 
+const EBUSY_ERRNO: i32 = 16
+
+priv fn unlinkat_dir_retry(dirfd: i32, cname: std.ffi.CStr, label: str) needs { Linux } fails { Error } {
+    let waited_us: u64 = 0
+    let delay_us: u32 = 1000
+    while true {
+        let res = try Linux.unlinkat(dirfd, cname, AT_REMOVEDIR)
+        match res {
+            .Ok(_) => return
+            .Err(e) => {
+                if e.code == std.os.ENOENT {
+                    return
+                }
+                if e.code == EBUSY_ERRNO && waited_us < 2000000 {
+                    let _ = Linux.usleep(delay_us)
+                    waited_us += delay_us.to_u64()
+                    if delay_us < 50000 {
+                        delay_us = delay_us * 2
+                        if delay_us > 50000 {
+                            delay_us = 50000
+                        }
+                    }
+                    continue
+                }
+                fail errno_error("unlinkat(AT_REMOVEDIR, $label)", e)
+            }
+        }
+    }
+}
+
+priv fn rmdir_retry(cpath: std.ffi.CStr, label: str) needs { Linux } fails { Error } {
+    let waited_us: u64 = 0
+    let delay_us: u32 = 1000
+    while true {
+        let res = try Linux.rmdir(cpath)
+        match res {
+            .Ok(_) => return
+            .Err(e) => {
+                if e.code == std.os.ENOENT {
+                    return
+                }
+                if e.code == EBUSY_ERRNO && waited_us < 2000000 {
+                    let _ = Linux.usleep(delay_us)
+                    waited_us += delay_us.to_u64()
+                    if delay_us < 50000 {
+                        delay_us = delay_us * 2
+                        if delay_us > 50000 {
+                            delay_us = 50000
+                        }
+                    }
+                    continue
+                }
+                fail errno_error("rmdir($label)", e)
+            }
+        }
+    }
+}
+
 priv fn open_child_dir_writable(parent_fd: i32, cname: std.ffi.CStr, label: str) -> i32 needs { Linux } fails { Error } {
     let first = try Linux.openat(parent_fd, cname, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0)
     match first {
@@ -232,14 +290,7 @@ priv fn wipe_dirfd_contents(dirfd: i32, dir_label: str) needs { Linux } fails { 
                 if wres is .Err(err) {
                     fail err
                 }
-                let _ = Linux.unlinkat(dirfd, cname, AT_REMOVEDIR) catch {
-                    e => {
-                        if e.code != std.os.ENOENT {
-                            fail errno_error("unlinkat(AT_REMOVEDIR, $dir_label/$child_name)", e)
-                        }
-                        0i32
-                    }
-                }
+                unlinkat_dir_retry(dirfd, cname, "$dir_label/$child_name")?
             }
         }
     }
@@ -293,14 +344,7 @@ pub fn wipe_dir_safe(path: str) needs { Linux } fails { Error } {
             if wres is .Err(err) {
                 fail err
             }
-            let _ = Linux.rmdir(cpath) catch {
-                e => {
-                    if e.code != std.os.ENOENT {
-                        fail errno_error("rmdir($path)", e)
-                    }
-                    0i32
-                }
-            }
+            rmdir_retry(cpath, path)?
         }
     }
 }

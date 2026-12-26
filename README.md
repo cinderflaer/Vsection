@@ -5,7 +5,7 @@
 [![Pure Blood v0.0.23](https://img.shields.io/badge/Pure%20Blood-v0.0.23-b85c38)](/flake.nix)
 [![License: MIT](https://img.shields.io/badge/License-MIT-3a7ca5)](/LICENSE)
 [![Sandbox: Rootless Userns + OverlayFS](https://img.shields.io/badge/Sandbox-Rootless%20Userns%20%2B%20OverlayFS-2f855a)](#architecture)
-[![Platform: Linux x86_64](https://img.shields.io/badge/Platform-Linux%20x86__64-4a5568)](#requirements)
+[![Platform: Linux x86_64](https://img.shields.io/badge/Platform-Linux%20x86__64-4a5568)](#requirements--verified-distributions)
 
 Venesection is a reproducible, rootless, disposable Linux FHS workspace runner written in **100% Pure Blood (`v0.0.23`)**. Instead of letting coding agents or ad-hoc experiments pile up caches, stray packages, and scratch folders on your host machine, Venesection spawns a clean isolated Linux filesystem from one pinned `system.conf` (or zero-config scratch mode), exposes its `work/` directory directly to host agents and MCP servers with zero UID friction, gives you `uid 0` (`root`) inside, and wipes 100% of the session on teardown while preserving configured persistent caches on their TTLs. The repository holds only `.blood` source files (`5` packages, `21` source files, `0` `.c`/`.h` files, `0` `std.Unsafe`).
 
@@ -116,11 +116,21 @@ flowchart LR
   DOWN["venesection down"] -->|"anchor.sock SHUTDOWN + pidfd_open + unlinkat wipe"| ANCHOR
 ```
 
-## Requirements
+## Requirements & Verified Distributions
 
 - Linux (`x86_64-linux`) with unprivileged user namespaces and userns `overlayfs` support
-- Nix with `flakes` and `nix-command` enabled
+- Nix (Venesection passes `--extra-experimental-features "nix-command flakes"` automatically — works with stock standalone Nix without editing `nix.conf`)
 - Blood `0.0.23` (provided automatically by [`/flake.nix`](/flake.nix) and [`/system.conf`](/system.conf))
+
+Verified end-to-end (native Pure-Blood `--release --opt 3` build, `35/35` unit + live namespace + live CLI E2E tests, plus zero-config `venesection run --with jq` smoke test):
+
+| Distribution | Kernel | glibc | Clang | Root FS | LSM / Notes | Tests |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **NixOS 26.05** (`xenoo`) | `7.3.10` | `2.42` | `21` | `btrfs` | Native host, `<1 ms` `/etc/nixos/flake.lock` | `35/35` |
+| **Ubuntu 24.04.5 LTS** | `6.8.0-155` | `2.39` | `18.1.3` | `ext4` | AppArmor `userns=1` detected with hint; passes with profile or `sysctl=0` | `35/35` |
+| **Debian 13 (Trixie)** | `6.12.122` | `2.41` | `19.1.7` | `ext4` | Stock standalone Nix, out of the box | `35/35` |
+| **Fedora 43 (Cloud)** | `6.17.1` | `2.42` | `21.1.8` | `btrfs` | **SELinux Enforcing**, out of the box | `35/35` |
+| **Arch Linux** | `7.3.8` | `2.44` | `23.1.7` | `btrfs` | Stock standalone Nix, out of the box | `35/35` |
 
 ## Documentation Index
 
@@ -129,6 +139,6 @@ flowchart LR
 - [`/docs/CLI_REFERENCE.md`](/docs/CLI_REFERENCE.md) - Complete CLI subcommands, aliases, flags, exit codes, and environment variables
 - [`/docs/SYSTEM_CONF.md`](/docs/SYSTEM_CONF.md) - `system.conf` TOML schema, inline flake locking, persistent cache TTLs, mounts, and language recipes
 - [`/docs/BENCHMARKS.md`](/docs/BENCHMARKS.md) - Verified `v0.1.1` vs `v0.1.0` benchmarks, memory/binary footprint, and optimization methodology
-- [`/docs/ROADMAP.md`](/docs/ROADMAP.md) - Shipped `v0.1.x` milestones and `v0.2`–`v1.0` engineering roadmap (also linked at [`/ROADMAP.md`](/ROADMAP.md))
+- [`/ROADMAP.md`](/ROADMAP.md) - List of what is still missing
 - [`/AGENTS.md`](/AGENTS.md) - Repository map and verification gates for coding agents
 - [`/LICENSE`](/LICENSE) - MIT License
