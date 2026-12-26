@@ -16,7 +16,7 @@ Zero `.c` or `.h` files; all Linux syscalls live in `pkg/linux_ns` via Blood `ex
 
 ## Requirements
 
-- Linux (`x86_64-linux` / `aarch64-linux`) with unprivileged user namespaces and userns `overlayfs` support
+- Linux (`x86_64-linux`) with unprivileged user namespaces and userns `overlayfs` support
 - Nix with `flakes` and `nix-command` enabled
 - Blood `0.0.23` (provided by `flake.nix`)
 
