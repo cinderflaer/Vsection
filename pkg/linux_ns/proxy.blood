@@ -1134,7 +1134,7 @@ priv fn handle_proxy_client(client_fd: i32, allow: Vec<str>) needs { Linux } {
     }
 
     if !proxy_host_allowed(allow, parsed.host, parsed.port) {
-        send_http_error(client_fd, "403 Forbidden", "blocked by venesection network allowlist\n")
+        send_http_error(client_fd, "403 Forbidden", "blocked by vsection network allowlist\n")
         return
     }
 

@@ -1,17 +1,17 @@
-namespace venesection
+namespace vsection
 
 pub fn resolve_layout_from_env() -> state.Layout needs { std.sys.Env } fails { CliError } {
     let home = std.sys.Env.var("HOME") ?? ""
     if home.is_empty() {
-        let env_state = std.sys.Env.var("VENESECTION_STATE_DIR")
-        let env_cache = std.sys.Env.var("VENESECTION_CACHE_DIR")
+        let env_state = std.sys.Env.var("VSECTION_STATE_DIR")
+        let env_cache = std.sys.Env.var("VSECTION_CACHE_DIR")
         if env_state.is_none() || env_cache.is_none() {
-            fail cli_err("HOME is not set and VENESECTION_STATE_DIR/VENESECTION_CACHE_DIR are unset")
+            fail cli_err("HOME is not set and VSECTION_STATE_DIR/VSECTION_CACHE_DIR are unset")
         }
     }
     state.resolve_layout(
-        std.sys.Env.var("VENESECTION_STATE_DIR"),
-        std.sys.Env.var("VENESECTION_CACHE_DIR"),
+        std.sys.Env.var("VSECTION_STATE_DIR"),
+        std.sys.Env.var("VSECTION_CACHE_DIR"),
         std.sys.Env.var("XDG_STATE_HOME"),
         std.sys.Env.var("XDG_CACHE_HOME"),
         home,
@@ -330,16 +330,16 @@ pub fn resolve_config_for_session(
     } else if (std.sys.Fs.exists("system.conf") catch { std.sys.IoError { .. } => false }) {
         load_conf_file("system.conf")?
     } else {
-        // Zero-config scratch mode: check ~/.config/venesection/default.conf first.
+        // Zero-config scratch mode: check ~/.config/vsection/default.conf first.
         let default_conf_opt: Option<str> = if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
             if !xdg.is_empty() {
-                .Some(std.path.join(xdg, "venesection/default.conf"))
+                .Some(std.path.join(xdg, "vsection/default.conf"))
             } else {
                 .None
             }
         } else if std.sys.Env.var("HOME") is .Some(home) {
             if !home.is_empty() {
-                .Some(std.path.join(home, ".config/venesection/default.conf"))
+                .Some(std.path.join(home, ".config/vsection/default.conf"))
             } else {
                 .None
             }
@@ -493,7 +493,7 @@ pub fn build_guest_env(rec: state.SessionRecord, user: conf.UserSpec) -> Vec<str
 
     if rec.gui {
         keys.push("WAYLAND_DISPLAY")
-        vals.push("venesection-wayland")
+        vals.push("vsection-wayland")
         keys.push("XDG_RUNTIME_DIR")
         vals.push("/run")
     }
@@ -613,12 +613,12 @@ priv struct NspawnPrereqs {
 }
 
 priv fn preflight_nspawn() -> NspawnPrereqs needs { std.sys.Env, linux_ns.Linux } fails { CliError } {
-    if std.sys.Env.var("VENESECTION_NSPAWN_BIN") is .Some(ov) {
+    if std.sys.Env.var("VSECTION_NSPAWN_BIN") is .Some(ov) {
         if !ov.is_empty() {
             if resolve_executable_candidate(ov) is .Some(found) {
                 return NspawnPrereqs { bin: found, is_shim: true }
             }
-            fail cli_err("VENESECTION_NSPAWN_BIN='$ov' does not exist or is not executable")
+            fail cli_err("VSECTION_NSPAWN_BIN='$ov' does not exist or is not executable")
         }
     }
     let found = find_in_path_or_fallbacks(
@@ -649,13 +649,13 @@ priv fn preflight_vm(vm_cfg: conf.VmConfig) -> VmPrereqs needs { std.sys.Env, li
     }
     let is_shim = false
     let qemu_bin = ""
-    if std.sys.Env.var("VENESECTION_QEMU_BIN") is .Some(ov) {
+    if std.sys.Env.var("VSECTION_QEMU_BIN") is .Some(ov) {
         if !ov.is_empty() {
             if resolve_executable_candidate(ov) is .Some(found) {
                 qemu_bin = found
                 is_shim = true
             } else {
-                fail cli_err("VENESECTION_QEMU_BIN='$ov' does not exist or is not executable")
+                fail cli_err("VSECTION_QEMU_BIN='$ov' does not exist or is not executable")
             }
         }
     }
@@ -672,12 +672,12 @@ priv fn preflight_vm(vm_cfg: conf.VmConfig) -> VmPrereqs needs { std.sys.Env, li
     }
 
     let virtiofsd_bin = ""
-    if std.sys.Env.var("VENESECTION_VIRTIOFSD_BIN") is .Some(ov) {
+    if std.sys.Env.var("VSECTION_VIRTIOFSD_BIN") is .Some(ov) {
         if !ov.is_empty() {
             if resolve_executable_candidate(ov) is .Some(found) {
                 virtiofsd_bin = found
             } else {
-                fail cli_err("VENESECTION_VIRTIOFSD_BIN='$ov' does not exist or is not executable")
+                fail cli_err("VSECTION_VIRTIOFSD_BIN='$ov' does not exist or is not executable")
             }
         }
     }
@@ -710,11 +710,11 @@ priv fn preflight_vm(vm_cfg: conf.VmConfig) -> VmPrereqs needs { std.sys.Env, li
             fail cli_err("[vm].kernel '${vm_cfg.kernel}' does not exist")
         }
         kernel = vm_cfg.kernel.clone()
-    } else if std.sys.Env.var("VENESECTION_VM_KERNEL") is .Some(ov) {
+    } else if std.sys.Env.var("VSECTION_VM_KERNEL") is .Some(ov) {
         if !ov.is_empty() {
             let kind = linux_ns.stat_path_kind(ov) catch { linux_ns.Error { .. } => 0u8 }
             if kind != 2 {
-                fail cli_err("VENESECTION_VM_KERNEL='$ov' does not exist")
+                fail cli_err("VSECTION_VM_KERNEL='$ov' does not exist")
             }
             kernel = ov
         }
@@ -730,7 +730,7 @@ priv fn preflight_vm(vm_cfg: conf.VmConfig) -> VmPrereqs needs { std.sys.Env, li
         }
     }
     if kernel.is_empty() {
-        fail cli_err("mode = \"vm\" requires a Linux kernel image (set [vm].kernel or VENESECTION_VM_KERNEL)")
+        fail cli_err("mode = \"vm\" requires a Linux kernel image (set [vm].kernel or VSECTION_VM_KERNEL)")
     }
 
     let initrd = vm_cfg.initrd.clone()
@@ -890,7 +890,7 @@ priv fn run_join_request(
     req: linux_ns.ExecRequest,
     err_prefix: str,
 ) -> u8 needs { std.sys.Env, std.sys.Fs, linux_ns.Linux } fails { CliError } {
-    let already_bridged = std.sys.Env.var("VENESECTION_CGROUP_BRIDGED") == .Some("1")
+    let already_bridged = std.sys.Env.var("VSECTION_CGROUP_BRIDGED") == .Some("1")
     if !req.cgroup_path.is_empty() && !already_bridged {
         let self_cg = linux_ns.read_proc_cgroup_path(linux_ns.current_pid())
         if linux_ns.needs_systemd_user_scope_bridge(self_cg, req.cgroup_path) {
@@ -1017,7 +1017,7 @@ priv fn start_anchor_with_limits(
         return (h, "")
     }
 
-    let cg_root_opt = std.sys.Env.var("VENESECTION_CGROUP_ROOT")
+    let cg_root_opt = std.sys.Env.var("VSECTION_CGROUP_ROOT")
     let use_direct = if cg_root_opt is .Some(r) { !r.is_empty() } else { false }
     if use_direct {
         let cg_root = cg_root_opt ?? ""
@@ -1465,7 +1465,7 @@ pub fn create_session(
     }
 
     // 8b. If network = "allowlist", start the host-side Pure-Blood allowlist proxy BEFORE the anchor
-    //    so its Unix socket exists to bind-mount into guest /run/venesection-proxy.sock.
+    //    so its Unix socket exists to bind-mount into guest /run/vsection-proxy.sock.
     let proxy_sock_host = ""
     let proxy_pid: Option<u64> = .None
     let proxy_start_ticks: Option<u64> = .None
@@ -1709,7 +1709,7 @@ pub fn cmd_enter(
     if mode == "nspawn" {
         let prereqs = preflight_nspawn()?
         if prereqs.is_shim {
-            let argv: Vec<str> = [prereqs.bin.clone(), "--machine=venesection-${linux_ns.sanitize_machine_name(rec.id)}", "--", rec.shell.clone(), "-l"]
+            let argv: Vec<str> = [prereqs.bin.clone(), "--machine=vsection-${linux_ns.sanitize_machine_name(rec.id)}", "--", rec.shell.clone(), "-l"]
             return linux_ns.spawn_foreground_command(prereqs.bin, argv, host_env_passthrough()) catch {
                 e => fail cli_err("enter failed: ${e.msg}")
             }
@@ -1747,7 +1747,7 @@ pub fn cmd_exec(
     let rec = pick_live_session(layout, opts.session)?
     let mode = state.effective_mode(rec)
     if mode == "vm" {
-        if std.sys.Env.var("VENESECTION_QEMU_BIN") is .Some(ov) {
+        if std.sys.Env.var("VSECTION_QEMU_BIN") is .Some(ov) {
             if !ov.is_empty() && resolve_executable_candidate(ov) is .Some(qbin) {
                 let esc_qmp = linux_ns.qemu_escape_opt(rec.vm_qmp_sock)
                 let argv: Vec<str> = [qbin.clone(), "-qmp", "unix:$esc_qmp", "--"]
@@ -1767,7 +1767,7 @@ pub fn cmd_exec(
     if mode == "nspawn" {
         let prereqs = preflight_nspawn()?
         if prereqs.is_shim {
-            let argv: Vec<str> = [prereqs.bin.clone(), "--machine=venesection-${linux_ns.sanitize_machine_name(rec.id)}", "--chdir=$cwd", "--"]
+            let argv: Vec<str> = [prereqs.bin.clone(), "--machine=vsection-${linux_ns.sanitize_machine_name(rec.id)}", "--chdir=$cwd", "--"]
             for a in opts.cmd {
                 argv.push(a.clone())
             }
@@ -2180,7 +2180,7 @@ pub fn cmd_run(
     if cfg.mode == "vm" {
         let prereqs = preflight_vm(cfg.vm)?
         if !prereqs.is_shim {
-            fail cli_err("one-shot `venesection run --mode vm` requires a guest agent/SSH; use `venesection up --mode vm` and inspect vm-console.log / QMP socket, or use default mode = \"ns\"")
+            fail cli_err("one-shot `vsection run --mode vm` requires a guest agent/SSH; use `vsection up --mode vm` and inspect vm-console.log / QMP socket, or use default mode = \"ns\"")
         }
         let rec = create_session(layout, opts.up)?
         defer {

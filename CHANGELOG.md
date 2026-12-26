@@ -1,8 +1,20 @@
 # Changelog
 
-All notable changes to Venesection are documented in this file.
+All notable changes to Vsection are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.0.3] - 2026-12-26
+
+Complete rename of the project from Venesection to **Vsection** (`cinderflaer/Vsection`).
+
+### Changed
+
+- **Project, CLI & repository rename:** Renamed repository references to `cinderflaer/Vsection`, workspace member directory `venesection/` -> `vsection/`, CLI binary `venesection` -> `vsection` (`vsection 0.0.3`), release tarballs `vsection-<tag>-linux-<arch>.tar.gz`, and SVG branding assets (`vsection-header.svg`, `vsection-arch.svg`).
+- **Environment variables & host paths:** Renamed all `VENESECTION_*` environment variables to `VSECTION_*` (`VSECTION_BIN`, `VSECTION_STATE_DIR`, `VSECTION_CACHE_DIR`, `VSECTION_CGROUP_ROOT`, `VSECTION_CGROUP_BRIDGED`, `VSECTION_NO_HOST_STORE`, `VSECTION_SESSION`) and default XDG paths to `~/.local/state/vsection`, `~/.cache/vsection`, and `~/.config/vsection/default.conf`.
+- **Runtime & closure identifiers:** Updated systemd scope prefix to `vsection-` (fallback `vsection-session`), `/etc/os-release` metadata to `ID=vsection` / `VERSION_ID="0.0.3"`, and closure hash domain to `vsection-closure-v3`.
+- **MCP server & Antigravity plugin:** Updated `serverInfo` to `name: "vsection"`, `version: "0.0.3"`, renamed all 16 MCP tools from `venesection_*` to `vsection_*`, and renamed the plugin (`agy-plugin/`) and skill (`agy-plugin/skills/vsection/`).
+- **Nix flake modules:** Renamed Nix outputs and module options to `packages.vsection`, `nixosModules.vsection` (`programs.vsection`), `homeManagerModules.vsection` (`programs.vsection`), and `checks.vsection-build`.
 
 ## [0.0.2] - 2026-12-26
 

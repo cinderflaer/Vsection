@@ -289,7 +289,7 @@ priv fn seed_upper_dirs(upper: str, cfg: AnchorConfig) needs { Linux } fails { E
     }
 
     // Write per-session /etc/{hosts,passwd,group,profile} into upper/etc/ so shared rootfs stays generic.
-    let host = if cfg.hostname.is_empty() { "venesection" } else { cfg.hostname.clone() }
+    let host = if cfg.hostname.is_empty() { "vsection" } else { cfg.hostname.clone() }
     let shell = if cfg.shell.is_empty() { "/bin/bash" } else { cfg.shell.clone() }
     let is_nonroot = cfg.user_uid != 0 || cfg.user_gid != 0
     let uname = if cfg.user_name.is_empty() { "root" } else { cfg.user_name.clone() }
@@ -549,7 +549,7 @@ priv fn anchor_pid1_setup(session_dir: str, cfg: AnchorConfig) needs { Linux } f
     if cfg.gui {
         if cfg.wayland_host_sock is .Some(ws) {
             if !ws.is_empty() && stat_path_kind(ws)? == 2 {
-                let wayland_dst = std.path.join(merged, "run/venesection-wayland")
+                let wayland_dst = std.path.join(merged, "run/vsection-wayland")
                 touch_file(wayland_dst)?
                 bind_mount_impl(ws, wayland_dst, false, false)?
             }
@@ -571,10 +571,10 @@ priv fn anchor_pid1_setup(session_dir: str, cfg: AnchorConfig) needs { Linux } f
     }
 
     // 10b. Allowlist proxy mode: bring up isolated loopback `lo` and bind-mount host proxy socket
-    //      into /run/venesection-proxy.sock (guest stays inside CLONE_NEWNET with zero direct egress).
+    //      into /run/vsection-proxy.sock (guest stays inside CLONE_NEWNET with zero direct egress).
     if !cfg.proxy_sock_host.is_empty() {
         bring_up_loopback()?
-        let proxy_dst = std.path.join(merged, "run/venesection-proxy.sock")
+        let proxy_dst = std.path.join(merged, "run/vsection-proxy.sock")
         touch_file(proxy_dst)?
         bind_mount_impl(cfg.proxy_sock_host, proxy_dst, false, false)?
     }
@@ -686,7 +686,7 @@ priv fn anchor_control_loop(sock_fd: i32, proxy_tcp_fd: i32) needs { Linux } {
                         if bpid == 0 {
                             close_quiet(sock_fd)
                             close_quiet(proxy_tcp_fd)
-                            bridge_guest_conn_to_proxy(pconn, "/run/venesection-proxy.sock")
+                            bridge_guest_conn_to_proxy(pconn, "/run/vsection-proxy.sock")
                             Linux.exit_raw(0)
                         } else {
                             if bpid > 0 {
@@ -743,7 +743,7 @@ priv fn run_anchor_main_inner(session_dir: str, config: AnchorConfig, ready_fd: 
                     if aa_val.trim() == "1" {
                         fail Error {
                             code: e.code
-                            msg: "unshare blocked by AppArmor (kernel.apparmor_restrict_unprivileged_userns=1): add an AppArmor profile for venesection or run 'sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0'"
+                            msg: "unshare blocked by AppArmor (kernel.apparmor_restrict_unprivileged_userns=1): add an AppArmor profile for vsection or run 'sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0'"
                         }
                     }
                 }
@@ -762,7 +762,7 @@ priv fn run_anchor_main_inner(session_dir: str, config: AnchorConfig, ready_fd: 
                     if aa_val.trim() == "1" {
                         fail Error {
                             code: err.code
-                            msg: "user namespace uid mapping blocked by AppArmor (kernel.apparmor_restrict_unprivileged_userns=1): add an AppArmor profile for venesection or run 'sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0'"
+                            msg: "user namespace uid mapping blocked by AppArmor (kernel.apparmor_restrict_unprivileged_userns=1): add an AppArmor profile for vsection or run 'sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0'"
                         }
                     }
                 }

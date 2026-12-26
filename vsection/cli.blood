@@ -1,4 +1,4 @@
-namespace venesection
+namespace vsection
 
 pub struct CliError {
     pub code: u8
@@ -126,14 +126,14 @@ pub enum Command {
 }
 
 pub fn version_text() -> str {
-    "venesection 0.0.2\n"
+    "vsection 0.0.3\n"
 }
 
 pub fn usage_text() -> str {
     let out = ""
-    out.push("venesection — reproducible, rootless, disposable Linux FHS workspaces\n\n")
+    out.push("vsection — reproducible, rootless, disposable Linux FHS workspaces\n\n")
     out.push("USAGE:\n")
-    out.push("  venesection <command> [options]\n\n")
+    out.push("  vsection <command> [options]\n\n")
     out.push("COMMANDS:\n")
     out.push("  init [--name NAME] [--template T] [--apps a,b] [--channel C] [--no-lock] [PATH]\n")
     out.push("                                                 Scaffold a zero-Nix system.conf (+ system.lock)\n")
@@ -277,7 +277,7 @@ priv fn parse_apps_mutation(args: Vec<str>, is_add: bool) -> Command fails { Cli
     }
     if apps.is_empty() {
         let label = if is_add { "add" } else { "remove" }
-        fail usage_err("venesection $label requires at least one app name")
+        fail usage_err("vsection $label requires at least one app name")
     }
     if is_add {
         .Add { conf_path: conf_path, apps: apps }
@@ -379,7 +379,7 @@ priv fn parse_up_or_run(args: Vec<str>, is_run: bool) -> Command fails { CliErro
         let a = args[i]
         if a == "--" {
             if !is_run {
-                fail usage_err("unexpected '--' in up (did you mean 'venesection run'?)")
+                fail usage_err("unexpected '--' in up (did you mean 'vsection run'?)")
             }
             i += 1
             while i < args.len() {
@@ -633,7 +633,7 @@ priv fn parse_exec(args: Vec<str>) -> Command fails { CliError } {
     }
 
     if cmd.is_empty() {
-        fail usage_err("exec requires a command (e.g. 'venesection exec [SESSION] -- <CMD...>')")
+        fail usage_err("exec requires a command (e.g. 'vsection exec [SESSION] -- <CMD...>')")
     }
 
     .Exec {
@@ -733,7 +733,7 @@ priv fn parse_export(args: Vec<str>) -> Command fails { CliError } {
             }
         }
     }
-    fail usage_err("usage: venesection export [SESSION] <SRC_PATH> <DEST_PATH> [--upper] [--force]")
+    fail usage_err("usage: vsection export [SESSION] <SRC_PATH> <DEST_PATH> [--upper] [--force]")
 }
 
 priv fn parse_ls(args: Vec<str>) -> Command fails { CliError } {
@@ -805,7 +805,7 @@ priv fn parse_snapshot_target(args: Vec<str>, start_idx: u64, usage_msg: str) ->
 
 priv fn parse_snapshot(args: Vec<str>) -> Command fails { CliError } {
     if args.len() < 2 {
-        fail usage_err("usage: venesection snapshot [create|ls|rm] [SESSION] <NAME>")
+        fail usage_err("usage: vsection snapshot [create|ls|rm] [SESSION] <NAME>")
     }
     let first = args[1]
     if first == "-h" || first == "--help" {
@@ -815,7 +815,7 @@ priv fn parse_snapshot(args: Vec<str>) -> Command fails { CliError } {
         let (session, name) = parse_snapshot_target(
             args,
             2,
-            "usage: venesection snapshot create [SESSION] <NAME>",
+            "usage: vsection snapshot create [SESSION] <NAME>",
         )?
         return .Snapshot { sub: .Create { session: session, name: name } }
     }
@@ -843,15 +843,15 @@ priv fn parse_snapshot(args: Vec<str>) -> Command fails { CliError } {
         let (session, name) = parse_snapshot_target(
             args,
             2,
-            "usage: venesection snapshot rm [SESSION] <NAME>",
+            "usage: vsection snapshot rm [SESSION] <NAME>",
         )?
         return .Snapshot { sub: .Rm { session: session, name: name } }
     }
-    // Shorthand: `venesection snapshot [SESSION] <NAME>`
+    // Shorthand: `vsection snapshot [SESSION] <NAME>`
     let (session, name) = parse_snapshot_target(
         args,
         1,
-        "usage: venesection snapshot [SESSION] <NAME>",
+        "usage: vsection snapshot [SESSION] <NAME>",
     )?
     if name == "create" || name == "ls" || name == "rm" || name == "list" || name == "remove" {
         fail usage_err("snapshot name '$name' is reserved")
@@ -866,7 +866,7 @@ priv fn parse_reset(args: Vec<str>) -> Command fails { CliError } {
     let (session, name) = parse_snapshot_target(
         args,
         1,
-        "usage: venesection reset [SESSION] <NAME>",
+        "usage: vsection reset [SESSION] <NAME>",
     )?
     .Reset { session: session, name: name }
 }
@@ -898,7 +898,7 @@ priv fn parse_cache(args: Vec<str>) -> Command fails { CliError } {
         return .Cache { sub: .Prune { dry_run: dry_run } }
     } else if sub == "rm" || sub == "remove" {
         if args.len() != 3 {
-            fail usage_err("usage: venesection cache rm <SCOPE/NAME>")
+            fail usage_err("usage: vsection cache rm <SCOPE/NAME>")
         }
         return .Cache { sub: .Rm { key: args[2].clone() } }
     } else if sub == "clear" {
@@ -1041,7 +1041,7 @@ pub fn parse_args(args: Vec<str>) -> Command fails { CliError } {
     if cmd == "__join" {
         return parse_join(args)?
     }
-    fail usage_err("unknown command '$cmd' (run 'venesection --help')")
+    fail usage_err("unknown command '$cmd' (run 'vsection --help')")
 }
 
 test "cli parse subcommands and aliases" {

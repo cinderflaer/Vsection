@@ -94,11 +94,11 @@ pub fn needs_systemd_user_scope_bridge(self_cgroup: Option<str>, target_cgroup: 
 priv fn with_cgroup_bridged_env(host_env: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []
     for entry in host_env {
-        if !entry.starts_with("VENESECTION_CGROUP_BRIDGED=") {
+        if !entry.starts_with("VSECTION_CGROUP_BRIDGED=") {
             out.push(entry.clone())
         }
     }
-    out.push("VENESECTION_CGROUP_BRIDGED=1")
+    out.push("VSECTION_CGROUP_BRIDGED=1")
     out
 }
 
@@ -125,7 +125,7 @@ pub fn run_in_systemd_user_scope(
 
 pub fn sanitize_systemd_unit(session_id: str) -> str {
     let out = std.bytes.Bytes.new()
-    out.push_str("venesection-")
+    out.push_str("vsection-")
     for i in 0..session_id.len() {
         let b = session_id.byte(i)
         let ok = (b >= 'a' && b <= 'z')
@@ -140,7 +140,7 @@ pub fn sanitize_systemd_unit(session_id: str) -> str {
             out.push_byte('-')
         }
     }
-    out.to_str() catch { std.Malformed { .. } => "venesection-session" }
+    out.to_str() catch { std.Malformed { .. } => "vsection-session" }
 }
 
 priv fn add_div_step_ns(acc: u64, add: u64, denom: u64) -> (u64, u64) {
@@ -263,7 +263,7 @@ pub fn create_direct_cgroup(
     limits: CgroupLimits,
 ) -> str needs { Linux } fails { Error } {
     if !is_valid_cgroup_path(cgroup_root, true) {
-        fail Error { code: -1, msg: "invalid VENESECTION_CGROUP_ROOT '$cgroup_root': must be '/sys/fs/cgroup' or a normalized subpath under it" }
+        fail Error { code: -1, msg: "invalid VSECTION_CGROUP_ROOT '$cgroup_root': must be '/sys/fs/cgroup' or a normalized subpath under it" }
     }
     if session_id.is_empty() || session_id.contains("/") || session_id.contains("..") {
         fail Error { code: -1, msg: "invalid session id for cgroup: '$session_id'" }
@@ -392,7 +392,7 @@ priv fn find_systemd_run(env: Vec<str>) -> str needs { Linux } fails { Error } {
     }
     fail Error {
         code: std.os.ENOENT
-        msg: "[limits] requires either a delegated cgroup v2 root (VENESECTION_CGROUP_ROOT) or 'systemd-run --user --scope', but systemd-run was not found"
+        msg: "[limits] requires either a delegated cgroup v2 root (VSECTION_CGROUP_ROOT) or 'systemd-run --user --scope', but systemd-run was not found"
     }
 }
 

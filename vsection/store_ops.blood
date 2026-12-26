@@ -1,4 +1,4 @@
-namespace venesection
+namespace vsection
 
 pub const ROOTFS_DEFAULT_TTL_SECS: i64 = 2592000
 pub const HYDRA_CACHE_TTL_SECS: u64 = 86400
@@ -183,7 +183,7 @@ priv fn fetch_hydra_outputs(
         }
     }
     let .Some(raw) = raw_found else {
-        fail cli_err("unknown app '$attr' — try 'venesection search $attr'")
+        fail cli_err("unknown app '$attr' — try 'vsection search $attr'")
     }
     let outputs = store.parse_hydra_build_json(raw) catch {
         e => fail cli_err("failed to parse Hydra metadata for '$attr': ${e.msg}")
@@ -629,7 +629,7 @@ pub fn ensure_store_materialized(
     std.sys.Fs.make_dir_all(sdir) catch {
         e => fail cli_err("failed to create store cache dir '$sdir': ${e.kind}")
     }
-    let no_host_store = (std.sys.Env.var("VENESECTION_NO_HOST_STORE") ?? "") == "1"
+    let no_host_store = (std.sys.Env.var("VSECTION_NO_HOST_STORE") ?? "") == "1"
     let pid = std.sys.Process.pid()
 
     for item in closure.items {
@@ -652,7 +652,7 @@ pub fn ensure_store_materialized(
             remove_if_present(tmp_dst)
         }
 
-        // Local host /nix/store CoW reflink fast-path (disabled when VENESECTION_NO_HOST_STORE=1).
+        // Local host /nix/store CoW reflink fast-path (disabled when VSECTION_NO_HOST_STORE=1).
         let copied_from_host = false
         if !no_host_store {
             let host_src = "/nix/store/$base"
@@ -997,7 +997,7 @@ pub fn ensure_rootfs_built(
             }
             l
         } else if frozen {
-            fail cli_err("$lock_path is missing or out of date with $conf_path (--frozen); run 'venesection lock'")
+            fail cli_err("$lock_path is missing or out of date with $conf_path (--frozen); run 'vsection lock'")
         } else {
             let fresh = resolve_system_lock(
                 layout,
@@ -1219,7 +1219,7 @@ pub fn cmd_add(
     now: u64,
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, linux_ns.Linux } fails { CliError } {
     if apps.is_empty() {
-        fail usage_err("venesection add requires at least one app name")
+        fail usage_err("vsection add requires at least one app name")
     }
     let raw = std.sys.Fs.read_text(conf_path) catch {
         std.sys.IoError { kind, .. } => fail cli_err("failed to read '$conf_path': $kind")
@@ -1239,7 +1239,7 @@ pub fn cmd_remove(
     now: u64,
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, linux_ns.Linux } fails { CliError } {
     if apps.is_empty() {
-        fail usage_err("venesection remove requires at least one app name")
+        fail usage_err("vsection remove requires at least one app name")
     }
     let raw = std.sys.Fs.read_text(conf_path) catch {
         std.sys.IoError { kind, .. } => fail cli_err("failed to read '$conf_path': $kind")
@@ -1275,7 +1275,7 @@ pub fn cmd_search(query: str, as_json: bool) needs { std.sys.Stdio } fails { Cli
         return
     }
     if matches.is_empty() {
-        write_stdout("No catalog matches for '$query' (you can still pass any nixpkgs attribute name directly to 'venesection add').\n")?
+        write_stdout("No catalog matches for '$query' (you can still pass any nixpkgs attribute name directly to 'vsection add').\n")?
         return
     }
     let out = "NAME\tSUMMARY\tATTRS\n"

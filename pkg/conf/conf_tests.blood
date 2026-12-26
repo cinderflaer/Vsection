@@ -39,7 +39,7 @@ priv fn sample_full_toml() -> str {
 
     [[mount]]
     host = "/tmp/sock"
-    target = "/run/venesection-wayland"
+    target = "/run/vsection-wayland"
     mode = "rw"
     optional = true
     """

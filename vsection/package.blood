@@ -1,6 +1,6 @@
 Package {
-    name: "venesection"
-    entry: "venesection.main"
+    name: "vsection"
+    entry: "vsection.main"
     deps: [
         Dep { name: "conf", source: .Path { path: "../pkg/conf" }, caps: [] }
         Dep { name: "store", source: .Path { path: "../pkg/store" }, caps: [] }

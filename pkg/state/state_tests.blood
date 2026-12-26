@@ -51,41 +51,41 @@ test "resolve_layout priority" {
         .Some("/xdg/cache"),
         "/home/cinder",
     )
-    assert l2.state_dir == "/xdg/state/venesection"
-    assert l2.cache_dir == "/xdg/cache/venesection"
+    assert l2.state_dir == "/xdg/state/vsection"
+    assert l2.cache_dir == "/xdg/cache/vsection"
 
     let l3 = resolve_layout(.None, .None, .None, .None, "/home/cinder")
-    assert l3.state_dir == "/home/cinder/.local/state/venesection"
-    assert l3.cache_dir == "/home/cinder/.cache/venesection"
+    assert l3.state_dir == "/home/cinder/.local/state/vsection"
+    assert l3.cache_dir == "/home/cinder/.cache/vsection"
 
     // Empty env vars fall back to XDG / HOME.
     let l4 = resolve_layout(.Some(""), .Some(""), .Some(""), .Some(""), "/home/cinder")
-    assert l4.state_dir == "/home/cinder/.local/state/venesection"
-    assert l4.cache_dir == "/home/cinder/.cache/venesection"
+    assert l4.state_dir == "/home/cinder/.local/state/vsection"
+    assert l4.cache_dir == "/home/cinder/.cache/vsection"
 }
 
 test "layout paths and cache_key" {
     let layout = Layout {
-        state_dir: "/var/state/venesection"
-        cache_dir: "/var/cache/venesection"
+        state_dir: "/var/state/vsection"
+        cache_dir: "/var/cache/vsection"
     }
-    assert session_dir(layout, "demo-123456") == "/var/state/venesection/sessions/demo-123456"
-    assert session_work_dir(layout, "demo-123456") == "/var/state/venesection/sessions/demo-123456/work"
-    assert session_json_path(layout, "demo-123456") == "/var/state/venesection/sessions/demo-123456/session.json"
-    assert session_sock_path(layout, "demo-123456") == "/var/state/venesection/sessions/demo-123456/anchor.sock"
-    assert session_proxy_sock_path(layout, "demo-123456") == "/var/state/venesection/sessions/demo-123456/proxy.sock"
-    assert build_dir(layout, "deadbeef01234567") == "/var/cache/venesection/builds/deadbeef01234567"
-    assert gc_root_path(layout, "deadbeef01234567") == "/var/cache/venesection/gc-roots/deadbeef01234567"
+    assert session_dir(layout, "demo-123456") == "/var/state/vsection/sessions/demo-123456"
+    assert session_work_dir(layout, "demo-123456") == "/var/state/vsection/sessions/demo-123456/work"
+    assert session_json_path(layout, "demo-123456") == "/var/state/vsection/sessions/demo-123456/session.json"
+    assert session_sock_path(layout, "demo-123456") == "/var/state/vsection/sessions/demo-123456/anchor.sock"
+    assert session_proxy_sock_path(layout, "demo-123456") == "/var/state/vsection/sessions/demo-123456/proxy.sock"
+    assert build_dir(layout, "deadbeef01234567") == "/var/cache/vsection/builds/deadbeef01234567"
+    assert gc_root_path(layout, "deadbeef01234567") == "/var/cache/vsection/gc-roots/deadbeef01234567"
 
     let k_shared = cache_key("projA", "shared", "cargo")
     assert k_shared == "shared/cargo"
-    assert cache_data_dir(layout, k_shared) == "/var/cache/venesection/caches/shared/cargo"
-    assert cache_meta_path(layout, k_shared) == "/var/cache/venesection/caches/shared/cargo.meta.json"
+    assert cache_data_dir(layout, k_shared) == "/var/cache/vsection/caches/shared/cargo"
+    assert cache_meta_path(layout, k_shared) == "/var/cache/vsection/caches/shared/cargo.meta.json"
 
     let k_proj = cache_key("projA", "project", "npm")
     assert k_proj == "project/projA/npm"
-    assert cache_data_dir(layout, k_proj) == "/var/cache/venesection/caches/project/projA/npm"
-    assert cache_meta_path(layout, k_proj) == "/var/cache/venesection/caches/project/projA/npm.meta.json"
+    assert cache_data_dir(layout, k_proj) == "/var/cache/vsection/caches/project/projA/npm"
+    assert cache_meta_path(layout, k_proj) == "/var/cache/vsection/caches/project/projA/npm.meta.json"
 }
 
 test "merge_shared_ttl and is_expired (Review Focus #3)" {
@@ -112,7 +112,7 @@ test "merge_shared_ttl and is_expired (Review Focus #3)" {
 
 test "parse_proc_stat_start_ticks handles spaces and nested parens (Review Focus #4)" {
     // Standard comm
-    let s1 = "1234 (venesection) S 1 1234 1234 0 -1 4194304 100 0 0 0 10 5 0 0 20 0 1 0 987654321 10000 500 18446744073709551615"
+    let s1 = "1234 (vsection) S 1 1234 1234 0 -1 4194304 100 0 0 0 10 5 0 0 20 0 1 0 987654321 10000 500 18446744073709551615"
     assert parse_proc_stat_start_ticks(s1)? == 987654321
 
     // Comm with spaces
@@ -168,7 +168,7 @@ test "select_session resolution rules" {
 
 test "JSON round-trips for SessionRecord, CacheMeta, GcRootMeta" {
     let rec = sample_session("demo-abcdef", "demo", 4242, 99999)
-    rec.cgroup_path = "/sys/fs/cgroup/user.slice/venesection-demo.scope"
+    rec.cgroup_path = "/sys/fs/cgroup/user.slice/vsection-demo.scope"
     rec.user = "builder:1500:1500"
     let rec_json = encode_session(rec)
     assert rec_json.contains("cgroup_path")
@@ -180,7 +180,7 @@ test "JSON round-trips for SessionRecord, CacheMeta, GcRootMeta" {
     assert rec2.env_keys.len() == 1
     assert rec2.env_vals[0] == "C.UTF-8"
     assert rec2.cache_keys[0] == "shared/cargo"
-    assert rec2.cgroup_path == "/sys/fs/cgroup/user.slice/venesection-demo.scope"
+    assert rec2.cgroup_path == "/sys/fs/cgroup/user.slice/vsection-demo.scope"
     assert rec2.user == "builder:1500:1500"
 
     // Empty cgroup_path and user are omitted and old session.json files lacking them decode cleanly.
@@ -296,13 +296,13 @@ test "merge_shared_max_size and format_bytes" {
 
 test "snapshot paths, fs_backend_name, and SnapshotMeta JSON round-trip" {
     let layout = Layout {
-        state_dir: "/var/state/venesection"
-        cache_dir: "/var/cache/venesection"
+        state_dir: "/var/state/vsection"
+        cache_dir: "/var/cache/vsection"
     }
-    assert anchor_config_path(layout, "demo-123") == "/var/state/venesection/sessions/demo-123/anchor_config.json"
-    assert snapshots_dir(layout, "demo-123") == "/var/state/venesection/sessions/demo-123/snapshots"
-    assert snapshot_dir(layout, "demo-123", "snap1") == "/var/state/venesection/sessions/demo-123/snapshots/snap1"
-    assert snapshot_meta_path(layout, "demo-123", "snap1") == "/var/state/venesection/sessions/demo-123/snapshots/snap1/meta.json"
+    assert anchor_config_path(layout, "demo-123") == "/var/state/vsection/sessions/demo-123/anchor_config.json"
+    assert snapshots_dir(layout, "demo-123") == "/var/state/vsection/sessions/demo-123/snapshots"
+    assert snapshot_dir(layout, "demo-123", "snap1") == "/var/state/vsection/sessions/demo-123/snapshots/snap1"
+    assert snapshot_meta_path(layout, "demo-123", "snap1") == "/var/state/vsection/sessions/demo-123/snapshots/snap1/meta.json"
 
     assert fs_backend_name(BTRFS_SUPER_MAGIC) == "btrfs-cow"
     assert fs_backend_name(0x9123683E) == "btrfs-cow"
@@ -341,11 +341,11 @@ test "snapshot paths, fs_backend_name, and SnapshotMeta JSON round-trip" {
 
 test "SessionRecord round-trips mode, helper_pids, helper_start_ticks, and vm_qmp_sock" {
     let layout = Layout {
-        state_dir: "/var/state/venesection"
-        cache_dir: "/var/cache/venesection"
+        state_dir: "/var/state/vsection"
+        cache_dir: "/var/cache/vsection"
     }
-    assert session_vm_qmp_sock_path(layout, "vm-1") == "/var/state/venesection/sessions/vm-1/vm-qmp.sock"
-    assert session_vm_console_log_path(layout, "vm-1") == "/var/state/venesection/sessions/vm-1/vm-console.log"
+    assert session_vm_qmp_sock_path(layout, "vm-1") == "/var/state/vsection/sessions/vm-1/vm-qmp.sock"
+    assert session_vm_console_log_path(layout, "vm-1") == "/var/state/vsection/sessions/vm-1/vm-console.log"
 
     let rec = sample_session("vm-1", "vm", 9001, 55555)
     assert effective_mode(rec) == "ns"
@@ -357,7 +357,7 @@ test "SessionRecord round-trips mode, helper_pids, helper_start_ticks, and vm_qm
     vm_rec.mode = "vm"
     vm_rec.helper_pids = [101, 102, 103]
     vm_rec.helper_start_ticks = [1001, 1002, 1003]
-    vm_rec.vm_qmp_sock = "/var/state/venesection/sessions/vm-1/vm-qmp.sock"
+    vm_rec.vm_qmp_sock = "/var/state/vsection/sessions/vm-1/vm-qmp.sock"
     let encoded = encode_session(vm_rec)
     assert encoded.contains("\"mode\":\"vm\"")
     assert encoded.contains("helper_pids")
@@ -369,5 +369,5 @@ test "SessionRecord round-trips mode, helper_pids, helper_start_ticks, and vm_qm
     assert decoded.helper_pids[2] == 103
     assert decoded.helper_start_ticks.len() == 3
     assert decoded.helper_start_ticks[1] == 1002
-    assert decoded.vm_qmp_sock == "/var/state/venesection/sessions/vm-1/vm-qmp.sock"
+    assert decoded.vm_qmp_sock == "/var/state/vsection/sessions/vm-1/vm-qmp.sock"
 }

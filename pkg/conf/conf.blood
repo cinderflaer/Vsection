@@ -293,7 +293,7 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
     }
     // Reject legacy Nix-era tables with an explicit migration error.
     if root.get("nix").is_some() || root.get("flake").is_some() || root.get("packages").is_some() {
-        fail err("legacy [nix] / [packages] config was replaced by a plain app list — use top-level apps = [...] (Venesection manages system.lock automatically)")
+        fail err("legacy [nix] / [packages] config was replaced by a plain app list — use top-level apps = [...] (Vsection manages system.lock automatically)")
     }
     check_allowed_keys(
         root,

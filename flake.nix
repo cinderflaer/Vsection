@@ -1,5 +1,5 @@
 {
-  description = "Venesection — pure-Blood reproducible rootless Linux FHS workspaces";
+  description = "Vsection — pure-Blood reproducible rootless Linux FHS workspaces";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -126,9 +126,9 @@
             rm -f package.lock
           '';
 
-          venesectionPkg = pkgs.stdenvNoCC.mkDerivation {
-            pname = "venesection";
-            version = "0.0.2";
+          vsectionPkg = pkgs.stdenvNoCC.mkDerivation {
+            pname = "vsection";
+            version = "0.0.3";
             src = self;
             nativeBuildInputs = [ bloodCc nativeClang llvm.lld ];
             dontConfigure = true;
@@ -146,27 +146,27 @@
               mkdir -p "$HOME" "$BLOOD_CACHE_DIR"
 
               "${bloodSandbox}/bin/blood" check
-              "${bloodSandbox}/bin/blood" build venesection.main --release --opt 3 -o "$TMPDIR/venesection"
+              "${bloodSandbox}/bin/blood" build vsection.main --release --opt 3 -o "$TMPDIR/vsection"
               runHook postBuild
             '';
 
             installPhase = ''
               runHook preInstall
-              install -Dm755 "$TMPDIR/venesection" "$out/bin/venesection"
+              install -Dm755 "$TMPDIR/vsection" "$out/bin/vsection"
               runHook postInstall
             '';
 
             meta = with pkgs.lib; {
               description = "Reproducible, rootless, disposable Linux FHS workspace runner written in Pure Blood";
-              homepage = "https://github.com/cinderflaer/venesection";
+              homepage = "https://github.com/cinderflaer/Vsection";
               license = licenses.mit;
-              mainProgram = "venesection";
+              mainProgram = "vsection";
               platforms = [ "x86_64-linux" "aarch64-linux" ];
             };
           };
         in
         {
-          inherit pkgs llvm nativeClang srcInfo bloodTarball bloodSrc bloodPkg bloodSandbox bloodCc vendorTomlPatch venesectionPkg;
+          inherit pkgs llvm nativeClang srcInfo bloodTarball bloodSrc bloodPkg bloodSandbox bloodCc vendorTomlPatch vsectionPkg;
         };
     in
     {
@@ -175,30 +175,30 @@
           h = mkHelpers system;
         in
         {
-          venesection = h.venesectionPkg;
-          default = h.venesectionPkg;
+          vsection = h.vsectionPkg;
+          default = h.vsectionPkg;
         });
 
       apps = forAllSystems (system: {
         default = {
           type = "app";
-          program = "${self.packages.${system}.default}/bin/venesection";
+          program = "${self.packages.${system}.default}/bin/vsection";
           meta = self.packages.${system}.default.meta;
         };
       });
 
       overlays.default = final: prev: {
-        venesection = self.packages.${final.stdenv.hostPlatform.system}.default;
+        vsection = self.packages.${final.stdenv.hostPlatform.system}.default;
       };
 
       homeManagerModules = {
-        venesection = import ./nix/home-manager-module.nix self;
-        default = self.homeManagerModules.venesection;
+        vsection = import ./nix/home-manager-module.nix self;
+        default = self.homeManagerModules.vsection;
       };
 
       nixosModules = {
-        venesection = import ./nix/nixos-module.nix self;
-        default = self.nixosModules.venesection;
+        vsection = import ./nix/nixos-module.nix self;
+        default = self.nixosModules.vsection;
       };
 
       devShells = forAllSystems (system:
@@ -250,17 +250,17 @@
           lib = pkgs.lib;
         in
         {
-          venesection-build = pkgs.runCommand "venesection-build-check" { } ''
-            "${self.packages.${system}.default}/bin/venesection" --version | tee "$TMPDIR/version.txt"
-            grep -q "venesection " "$TMPDIR/version.txt"
-            "${self.packages.${system}.default}/bin/venesection" --help | grep -q "cache prune"
+          vsection-build = pkgs.runCommand "vsection-build-check" { } ''
+            "${self.packages.${system}.default}/bin/vsection" --version | tee "$TMPDIR/version.txt"
+            grep -q "vsection " "$TMPDIR/version.txt"
+            "${self.packages.${system}.default}/bin/vsection" --help | grep -q "cache prune"
             mkdir -p "$out"
             cp "$TMPDIR/version.txt" "$out/version.txt"
           '';
 
           unit-tests = pkgs.stdenvNoCC.mkDerivation {
-            pname = "venesection-unit-tests";
-            version = "0.0.2";
+            pname = "vsection-unit-tests";
+            version = "0.0.3";
             src = self;
             nativeBuildInputs = [ h.bloodCc h.nativeClang h.llvm.lld ];
             dontConfigure = true;
@@ -293,7 +293,7 @@
                       device = "none";
                       fsType = "tmpfs";
                     };
-                    programs.venesection = {
+                    programs.vsection = {
                       enable = true;
                       autoPrune = {
                         enable = true;
@@ -303,11 +303,11 @@
                   }
                 ];
               };
-              svc = eval.config.systemd.user.services.venesection-cache-prune;
-              tmr = eval.config.systemd.user.timers.venesection-cache-prune;
+              svc = eval.config.systemd.user.services.vsection-cache-prune;
+              tmr = eval.config.systemd.user.timers.vsection-cache-prune;
             in
             assert lib.elem self.packages.${system}.default eval.config.environment.systemPackages;
-            assert svc.serviceConfig.ExecStart == "${self.packages.${system}.default}/bin/venesection cache prune";
+            assert svc.serviceConfig.ExecStart == "${self.packages.${system}.default}/bin/vsection cache prune";
             assert tmr.timerConfig.OnCalendar == "weekly";
             pkgs.writeText "nixos-module-eval-ok" "ok\n";
 
@@ -352,7 +352,7 @@
                   { _module.args = { inherit pkgs; }; }
                   self.homeManagerModules.default
                   {
-                    programs.venesection = {
+                    programs.vsection = {
                       enable = true;
                       defaultConfig = ''
                         [sandbox]
@@ -372,14 +372,14 @@
                   }
                 ];
               };
-              svc = eval.config.systemd.user.services.venesection-cache-prune;
-              tmr = eval.config.systemd.user.timers.venesection-cache-prune;
+              svc = eval.config.systemd.user.services.vsection-cache-prune;
+              tmr = eval.config.systemd.user.timers.vsection-cache-prune;
             in
             assert lib.elem self.packages.${system}.default eval.config.home.packages;
-            assert eval.config.home.sessionVariables.VENESECTION_STATE_DIR == "/tmp/v-state";
-            assert eval.config.home.sessionVariables.VENESECTION_CACHE_DIR == "/tmp/v-cache";
-            assert eval.config.xdg.configFile."venesection/default.conf".text != null;
-            assert svc.Service.ExecStart == "${self.packages.${system}.default}/bin/venesection cache prune";
+            assert eval.config.home.sessionVariables.VSECTION_STATE_DIR == "/tmp/v-state";
+            assert eval.config.home.sessionVariables.VSECTION_CACHE_DIR == "/tmp/v-cache";
+            assert eval.config.xdg.configFile."vsection/default.conf".text != null;
+            assert svc.Service.ExecStart == "${self.packages.${system}.default}/bin/vsection cache prune";
             assert tmr.Timer.OnCalendar == "hourly";
             assert tmr.Timer.RandomizedDelaySec == "5m";
             assert tmr.Timer.Persistent == false;

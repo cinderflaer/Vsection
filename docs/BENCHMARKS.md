@@ -1,19 +1,19 @@
 # Benchmarks
 
-All numbers below are measured directly on hardware — never estimated or extrapolated.
+All numbers below are measured directly on hardware — never estimated or extrapolated. The `v0.0.1` baseline below was measured prior to the `v0.0.3` rename to Vsection.
 
 ## Test Environment (`v0.0.1`)
 
 - **Host:** Linux `7.3.10` `x86_64` (AMD Ryzen 5 7600 6-Core Processor), Btrfs.
-- **Binary:** Pure Blood `v0.0.24`, compiled with `blood build venesection.main --release --opt 3 -o target/venesection`:
-  - **Version:** `venesection 0.0.1`
+- **Binary:** Pure Blood `v0.0.24`, compiled with `blood build vsection.main --release --opt 3 -o target/vsection`:
+  - **Version:** `vsection 0.0.1`
   - **Binary size:** `3.01 MiB` (`3,153,208 bytes`)
   - **Peak child RSS:** `15.90 MB` (`16,284 KB`, measured via `resource.getrusage(RUSAGE_CHILDREN).ru_maxrss` across `build --frozen` + `run --frozen`)
-  - **Test suite:** `93/93` passing (`VENESECTION_BIN="$PWD/target/venesection" blood test --timeout 300 --show-output`), `0` lint findings (`blood lint`), `0` `.c`/`.h`/`.py`/`.js` files, `0` `std.Unsafe`.
+  - **Test suite:** `93/93` passing (`VSECTION_BIN="$PWD/target/vsection" blood test --timeout 300 --show-output`), `0` lint findings (`blood lint`), `0` `.c`/`.h`/`.py`/`.js` files, `0` `std.Unsafe`.
 
 ## `v0.0.1` Latency Measurements
 
-10-iteration medians after 1 warmup iteration, using isolated `VENESECTION_STATE_DIR` and `VENESECTION_CACHE_DIR` on Btrfs with the repository's own [`/system.conf`](/system.conf) and [`/system.lock`](/system.lock) (`channel = "26.05"`, `9` apps, `126` store items, `on_create = []`):
+10-iteration medians after 1 warmup iteration, using isolated `VSECTION_STATE_DIR` and `VSECTION_CACHE_DIR` on Btrfs with the repository's own [`/system.conf`](/system.conf) and [`/system.lock`](/system.lock) (`channel = "26.05"`, `9` apps, `126` store items, `on_create = []`):
 
 | Operation | Median | Min | Max |
 | :--- | ---: | ---: | ---: |
@@ -36,6 +36,6 @@ All numbers below are measured directly on hardware — never estimated or extra
 ## Reproducing Locally
 
 ```sh
-blood build venesection.main --release --opt 3 -o target/venesection
-VENESECTION_BIN="$PWD/target/venesection" blood test --timeout 300 --show-output
+blood build vsection.main --release --opt 3 -o target/vsection
+VSECTION_BIN="$PWD/target/vsection" blood test --timeout 300 --show-output
 ```

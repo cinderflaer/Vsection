@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
-  <title>Venesection</title>
+  <title>Vsection</title>
   <rect x="12" y="12" width="104" height="104" rx="22" fill="#181715" stroke="#dc1f3a" stroke-width="4"/>
   <rect x="28" y="28" width="72" height="72" rx="10" fill="none" stroke="#d97757" stroke-width="3.5" stroke-dasharray="10 6"/>
   <path d="M64 36 C64 36 84 60 84 74 A20 20 0 1 1 44 74 C44 60 64 36 64 36 Z" fill="#dc1f3a"/>

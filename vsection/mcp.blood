@@ -1,6 +1,6 @@
-namespace venesection
+namespace vsection
 
-// Native Pure-Blood MCP stdio JSON-RPC 2.0 server (`venesection mcp`).
+// Native Pure-Blood MCP stdio JSON-RPC 2.0 server (`vsection mcp`).
 //
 // Transport: newline-delimited JSON-RPC 2.0 over stdin/stdout.
 // Stdout invariant: ONLY valid single-line JSON-RPC 2.0 messages are written
@@ -131,7 +131,7 @@ priv fn mcp_format_tool_result(text: str, is_error: bool) -> str {
     w.finish()
 }
 
-/// Arguments for `venesection_up`.
+/// Arguments for `vsection_up`.
 @derive(std.Json, std.JsonSchema)
 pub struct McpUpArgs {
     /// Explicit session ID ([a-zA-Z0-9._-]{1,64}, no leading dot).
@@ -168,7 +168,7 @@ pub struct McpUpArgs {
     pub cwd: Option<str>
 }
 
-/// Arguments for `venesection_exec`.
+/// Arguments for `vsection_exec`.
 @derive(std.Json, std.JsonSchema)
 pub struct McpExecArgs {
     /// Session ID (auto-selected when omitted).
@@ -183,7 +183,7 @@ pub struct McpExecArgs {
     pub timeout_secs: Option<i64>
 }
 
-/// Arguments for `venesection_run`.
+/// Arguments for `vsection_run`.
 @derive(std.Json, std.JsonSchema)
 pub struct McpRunArgs {
     /// Command argv array to execute inside the disposable session.
@@ -222,7 +222,7 @@ pub struct McpRunArgs {
     pub timeout_secs: Option<i64>
 }
 
-/// Arguments for `venesection_down`.
+/// Arguments for `vsection_down`.
 @derive(std.Json, std.JsonSchema)
 pub struct McpDownArgs {
     /// Session ID to destroy.
@@ -231,19 +231,19 @@ pub struct McpDownArgs {
     pub all: Option<bool>
 }
 
-/// Arguments for `venesection_ls`.
+/// Arguments for `vsection_ls`.
 @derive(Copy, std.Json, std.JsonSchema)
 pub struct McpLsArgs {
 }
 
-/// Arguments for `venesection_path`.
+/// Arguments for `vsection_path`.
 @derive(std.Json, std.JsonSchema)
 pub struct McpPathArgs {
     /// Session ID (auto-selected when omitted).
     pub session: Option<str>
 }
 
-/// Arguments for `venesection_diff`.
+/// Arguments for `vsection_diff`.
 @derive(std.Json, std.JsonSchema)
 pub struct McpDiffArgs {
     /// Session ID (auto-selected when omitted).
@@ -252,7 +252,7 @@ pub struct McpDiffArgs {
     pub scope: Option<str>
 }
 
-/// Arguments for `venesection_export`.
+/// Arguments for `vsection_export`.
 @derive(std.Json, std.JsonSchema)
 pub struct McpExportArgs {
     /// Session ID (auto-selected when omitted).
@@ -267,7 +267,7 @@ pub struct McpExportArgs {
     pub force: Option<bool>
 }
 
-/// Arguments for `venesection_snapshot`.
+/// Arguments for `vsection_snapshot`.
 @derive(std.Json, std.JsonSchema)
 pub struct McpSnapshotArgs {
     /// Snapshot action: create, ls, or rm.
@@ -278,7 +278,7 @@ pub struct McpSnapshotArgs {
     pub name: Option<str>
 }
 
-/// Arguments for `venesection_reset`.
+/// Arguments for `vsection_reset`.
 @derive(std.Json, std.JsonSchema)
 pub struct McpResetArgs {
     /// Session ID (auto-selected when omitted).
@@ -287,19 +287,19 @@ pub struct McpResetArgs {
     pub name: str
 }
 
-/// Arguments for `venesection_cache_ls`.
+/// Arguments for `vsection_cache_ls`.
 @derive(Copy, std.Json, std.JsonSchema)
 pub struct McpCacheLsArgs {
 }
 
-/// Arguments for `venesection_cache_prune`.
+/// Arguments for `vsection_cache_prune`.
 @derive(Copy, std.Json, std.JsonSchema)
 pub struct McpCachePruneArgs {
     /// Report what would be pruned without deleting.
     pub dry_run: Option<bool>
 }
 
-/// Arguments for `venesection_add`.
+/// Arguments for `vsection_add`.
 @derive(std.Json, std.JsonSchema)
 pub struct McpAddArgs {
     /// Path to system.conf.
@@ -310,7 +310,7 @@ pub struct McpAddArgs {
     pub cwd: Option<str>
 }
 
-/// Arguments for `venesection_remove`.
+/// Arguments for `vsection_remove`.
 @derive(std.Json, std.JsonSchema)
 pub struct McpRemoveArgs {
     /// Path to system.conf.
@@ -321,14 +321,14 @@ pub struct McpRemoveArgs {
     pub cwd: Option<str>
 }
 
-/// Arguments for `venesection_search`.
+/// Arguments for `vsection_search`.
 @derive(std.Json, std.JsonSchema)
 pub struct McpSearchArgs {
     /// Search substring (omit or empty to list all curated apps).
     pub query: Option<str>
 }
 
-/// Arguments for `venesection_update`.
+/// Arguments for `vsection_update`.
 @derive(std.Json, std.JsonSchema)
 pub struct McpUpdateArgs {
     /// Path to system.conf.
@@ -378,28 +378,28 @@ priv fn mcp_normalize_property(tool_name: str, prop_name: str, move prop: std.js
                     out_values.push(values[i].clone())
                 }
             }
-            if (tool_name == "venesection_up" || tool_name == "venesection_run") && prop_name == "network" {
+            if (tool_name == "vsection_up" || tool_name == "vsection_run") && prop_name == "network" {
                 out_keys.push("enum")
                 out_values.push(json_str_list(["host", "none", "allowlist"]))
-            } else if (tool_name == "venesection_up" || tool_name == "venesection_run") && prop_name == "mode" {
+            } else if (tool_name == "vsection_up" || tool_name == "vsection_run") && prop_name == "mode" {
                 out_keys.push("enum")
                 out_values.push(json_str_list(["ns", "nspawn", "vm"]))
-            } else if tool_name == "venesection_diff" && prop_name == "scope" {
+            } else if tool_name == "vsection_diff" && prop_name == "scope" {
                 out_keys.push("enum")
                 out_values.push(json_str_list(["work", "upper", "all"]))
-            } else if tool_name == "venesection_snapshot" && prop_name == "action" {
+            } else if tool_name == "vsection_snapshot" && prop_name == "action" {
                 out_keys.push("enum")
                 out_values.push(json_str_list(["create", "ls", "rm"]))
-            } else if (tool_name == "venesection_up" || tool_name == "venesection_run") && prop_name == "pids_max" {
+            } else if (tool_name == "vsection_up" || tool_name == "vsection_run") && prop_name == "pids_max" {
                 out_keys.push("minimum")
                 out_values.push(.Number { value: std.json.Number { text: "1" } })
-            } else if (tool_name == "venesection_exec" || tool_name == "venesection_run") && prop_name == "timeout_secs" {
+            } else if (tool_name == "vsection_exec" || tool_name == "vsection_run") && prop_name == "timeout_secs" {
                 out_keys.push("minimum")
                 out_values.push(.Number { value: std.json.Number { text: "0" } })
-            } else if (tool_name == "venesection_exec" || tool_name == "venesection_run") && prop_name == "command" {
+            } else if (tool_name == "vsection_exec" || tool_name == "vsection_run") && prop_name == "command" {
                 out_keys.push("minItems")
                 out_values.push(.Number { value: std.json.Number { text: "1" } })
-            } else if (tool_name == "venesection_add" || tool_name == "venesection_remove") && prop_name == "apps" {
+            } else if (tool_name == "vsection_add" || tool_name == "vsection_remove") && prop_name == "apps" {
                 out_keys.push("minItems")
                 out_values.push(.Number { value: std.json.Number { text: "1" } })
             }
@@ -498,22 +498,22 @@ pub fn mcp_tools_list_json() -> str {
     w.begin_object()
     w.key("tools")
     w.begin_array()
-    write_mcp_tool(mut w, "venesection_up", "Spawn a disposable, rootless Linux FHS workspace session.", McpUpArgs.json_schema())
-    write_mcp_tool(mut w, "venesection_exec", "Execute a command inside a running Venesection session.", McpExecArgs.json_schema())
-    write_mcp_tool(mut w, "venesection_run", "One-shot workspace: spawn, execute command, and wipe completely on exit.", McpRunArgs.json_schema())
-    write_mcp_tool(mut w, "venesection_down", "Terminate a session and wipe its work/ and overlayfs directories.", McpDownArgs.json_schema())
-    write_mcp_tool(mut w, "venesection_ls", "List active and stale Venesection sessions as JSON.", McpLsArgs.json_schema())
-    write_mcp_tool(mut w, "venesection_path", "Return the absolute host path to a session's work/ directory.", McpPathArgs.json_schema())
-    write_mcp_tool(mut w, "venesection_diff", "Safely inspect modified files and whiteouts in work/ or upper/ as JSON.", McpDiffArgs.json_schema())
-    write_mcp_tool(mut w, "venesection_export", "Safely copy a file or directory out of a session without following guest symlinks.", McpExportArgs.json_schema())
-    write_mcp_tool(mut w, "venesection_snapshot", "Create, list, or remove CoW snapshots of a session.", McpSnapshotArgs.json_schema())
-    write_mcp_tool(mut w, "venesection_reset", "Roll back a session to a previously created snapshot.", McpResetArgs.json_schema())
-    write_mcp_tool(mut w, "venesection_cache_ls", "List persistent caches and Nix build GC roots as JSON.", McpCacheLsArgs.json_schema())
-    write_mcp_tool(mut w, "venesection_cache_prune", "Prune expired persistent caches and unused rootfs entries.", McpCachePruneArgs.json_schema())
-    write_mcp_tool(mut w, "venesection_add", "Add apps to system.conf and update system.lock.", McpAddArgs.json_schema())
-    write_mcp_tool(mut w, "venesection_remove", "Remove apps from system.conf and update system.lock.", McpRemoveArgs.json_schema())
-    write_mcp_tool(mut w, "venesection_search", "Search the curated Venesection app catalog.", McpSearchArgs.json_schema())
-    write_mcp_tool(mut w, "venesection_update", "Force-refresh system.lock from Hydra and cache.nixos.org.", McpUpdateArgs.json_schema())
+    write_mcp_tool(mut w, "vsection_up", "Spawn a disposable, rootless Linux FHS workspace session.", McpUpArgs.json_schema())
+    write_mcp_tool(mut w, "vsection_exec", "Execute a command inside a running Vsection session.", McpExecArgs.json_schema())
+    write_mcp_tool(mut w, "vsection_run", "One-shot workspace: spawn, execute command, and wipe completely on exit.", McpRunArgs.json_schema())
+    write_mcp_tool(mut w, "vsection_down", "Terminate a session and wipe its work/ and overlayfs directories.", McpDownArgs.json_schema())
+    write_mcp_tool(mut w, "vsection_ls", "List active and stale Vsection sessions as JSON.", McpLsArgs.json_schema())
+    write_mcp_tool(mut w, "vsection_path", "Return the absolute host path to a session's work/ directory.", McpPathArgs.json_schema())
+    write_mcp_tool(mut w, "vsection_diff", "Safely inspect modified files and whiteouts in work/ or upper/ as JSON.", McpDiffArgs.json_schema())
+    write_mcp_tool(mut w, "vsection_export", "Safely copy a file or directory out of a session without following guest symlinks.", McpExportArgs.json_schema())
+    write_mcp_tool(mut w, "vsection_snapshot", "Create, list, or remove CoW snapshots of a session.", McpSnapshotArgs.json_schema())
+    write_mcp_tool(mut w, "vsection_reset", "Roll back a session to a previously created snapshot.", McpResetArgs.json_schema())
+    write_mcp_tool(mut w, "vsection_cache_ls", "List persistent caches and Nix build GC roots as JSON.", McpCacheLsArgs.json_schema())
+    write_mcp_tool(mut w, "vsection_cache_prune", "Prune expired persistent caches and unused rootfs entries.", McpCachePruneArgs.json_schema())
+    write_mcp_tool(mut w, "vsection_add", "Add apps to system.conf and update system.lock.", McpAddArgs.json_schema())
+    write_mcp_tool(mut w, "vsection_remove", "Remove apps from system.conf and update system.lock.", McpRemoveArgs.json_schema())
+    write_mcp_tool(mut w, "vsection_search", "Search the curated Vsection app catalog.", McpSearchArgs.json_schema())
+    write_mcp_tool(mut w, "vsection_update", "Force-refresh system.lock from Hydra and cache.nixos.org.", McpUpdateArgs.json_schema())
     w.end_array()
     w.end_object()
     w.finish()
@@ -533,12 +533,12 @@ priv fn mcp_initialize_json(requested_version: str) -> str {
     w.end_object()
     w.key("serverInfo")
     w.begin_object()
-    w.field_str("name", "venesection")
-    w.field_str("version", "0.0.2")
+    w.field_str("name", "vsection")
+    w.field_str("version", "0.0.3")
     w.end_object()
     w.field_str(
         "instructions",
-        "Use venesection_up or venesection_run to spawn disposable rootless Linux FHS workspaces; edit files on the host via the returned work/ path, run commands with venesection_exec, and tear down with venesection_down.",
+        "Use vsection_up or vsection_run to spawn disposable rootless Linux FHS workspaces; edit files on the host via the returned work/ path, run commands with vsection_exec, and tear down with vsection_down.",
     )
     w.end_object()
     w.finish()
@@ -767,7 +767,7 @@ pub fn mcp_build_tool_spec(tool_name: str, args_opt: Option<std.json.Cursor>) ->
     let host_cwd = ""
     let timeout_ns: u64 = 0
 
-    if tool_name == "venesection_up" {
+    if tool_name == "vsection_up" {
         argv.push("up")
         if checked is .Some(c) {
             let iter = c
@@ -786,7 +786,7 @@ pub fn mcp_build_tool_spec(tool_name: str, args_opt: Option<std.json.Cursor>) ->
                 } else {
                     let (handled, next_cwd) = push_up_or_run_arg(k, f.value, mut argv, move host_cwd)?
                     if !handled {
-                        fail mcp_err(-32602, "unknown argument '$k' for venesection_up")
+                        fail mcp_err(-32602, "unknown argument '$k' for vsection_up")
                     }
                     host_cwd = next_cwd
                 }
@@ -795,7 +795,7 @@ pub fn mcp_build_tool_spec(tool_name: str, args_opt: Option<std.json.Cursor>) ->
         return McpToolCallSpec { argv: argv, host_cwd: host_cwd, timeout_ns: 0 }
     }
 
-    if tool_name == "venesection_exec" {
+    if tool_name == "vsection_exec" {
         let session: Option<str> = .None
         let guest_cwd: Option<str> = .None
         let user: Option<str> = .None
@@ -821,12 +821,12 @@ pub fn mcp_build_tool_spec(tool_name: str, args_opt: Option<std.json.Cursor>) ->
                 } else if k == "timeout_secs" {
                     timeout_ns = timeout_secs_to_ns(expect_int_value(f.value, k)?)?
                 } else {
-                    fail mcp_err(-32602, "unknown argument '$k' for venesection_exec")
+                    fail mcp_err(-32602, "unknown argument '$k' for vsection_exec")
                 }
             }
         }
         let .Some(cmd_vec) = cmd_args else {
-            fail mcp_err(-32602, "missing required argument 'command' for venesection_exec")
+            fail mcp_err(-32602, "missing required argument 'command' for vsection_exec")
         }
         argv.push("exec")
         if session is .Some(s) {
@@ -847,7 +847,7 @@ pub fn mcp_build_tool_spec(tool_name: str, args_opt: Option<std.json.Cursor>) ->
         return McpToolCallSpec { argv: argv, host_cwd: "", timeout_ns: timeout_ns }
     }
 
-    if tool_name == "venesection_run" {
+    if tool_name == "vsection_run" {
         let cmd_args: Option<Vec<str>> = .None
         argv.push("run")
         if checked is .Some(c) {
@@ -867,14 +867,14 @@ pub fn mcp_build_tool_spec(tool_name: str, args_opt: Option<std.json.Cursor>) ->
                 } else {
                     let (handled, next_cwd) = push_up_or_run_arg(k, f.value, mut argv, move host_cwd)?
                     if !handled {
-                        fail mcp_err(-32602, "unknown argument '$k' for venesection_run")
+                        fail mcp_err(-32602, "unknown argument '$k' for vsection_run")
                     }
                     host_cwd = next_cwd
                 }
             }
         }
         let .Some(cmd_vec) = cmd_args else {
-            fail mcp_err(-32602, "missing required argument 'command' for venesection_run")
+            fail mcp_err(-32602, "missing required argument 'command' for vsection_run")
         }
         argv.push("--")
         for part in cmd_vec {
@@ -883,7 +883,7 @@ pub fn mcp_build_tool_spec(tool_name: str, args_opt: Option<std.json.Cursor>) ->
         return McpToolCallSpec { argv: argv, host_cwd: host_cwd, timeout_ns: timeout_ns }
     }
 
-    if tool_name == "venesection_down" {
+    if tool_name == "vsection_down" {
         let session: Option<str> = .None
         let all = false
         if checked is .Some(c) {
@@ -901,7 +901,7 @@ pub fn mcp_build_tool_spec(tool_name: str, args_opt: Option<std.json.Cursor>) ->
                 } else if k == "all" {
                     all = expect_bool_value(f.value, k)?
                 } else {
-                    fail mcp_err(-32602, "unknown argument '$k' for venesection_down")
+                    fail mcp_err(-32602, "unknown argument '$k' for vsection_down")
                 }
             }
         }
@@ -917,7 +917,7 @@ pub fn mcp_build_tool_spec(tool_name: str, args_opt: Option<std.json.Cursor>) ->
         return McpToolCallSpec { argv: argv, host_cwd: "", timeout_ns: 0 }
     }
 
-    if tool_name == "venesection_ls" {
+    if tool_name == "vsection_ls" {
         if checked is .Some(c) {
             let iter = c
             let next = iter.next_field() catch {
@@ -927,13 +927,13 @@ pub fn mcp_build_tool_spec(tool_name: str, args_opt: Option<std.json.Cursor>) ->
                 let k = f.key_str() catch {
                     std.json.Bad { .. } => fail mcp_err(-32602, "malformed argument key")
                 }
-                fail mcp_err(-32602, "unknown argument '$k' for venesection_ls")
+                fail mcp_err(-32602, "unknown argument '$k' for vsection_ls")
             }
         }
         return McpToolCallSpec { argv: ["ls", "--json"], host_cwd: "", timeout_ns: 0 }
     }
 
-    if tool_name == "venesection_path" {
+    if tool_name == "vsection_path" {
         let session: Option<str> = .None
         if checked is .Some(c) {
             let iter = c
@@ -948,7 +948,7 @@ pub fn mcp_build_tool_spec(tool_name: str, args_opt: Option<std.json.Cursor>) ->
                 if k == "session" {
                     session = .Some(expect_ident_value(f.value, k)?)
                 } else {
-                    fail mcp_err(-32602, "unknown argument '$k' for venesection_path")
+                    fail mcp_err(-32602, "unknown argument '$k' for vsection_path")
                 }
             }
         }
@@ -959,7 +959,7 @@ pub fn mcp_build_tool_spec(tool_name: str, args_opt: Option<std.json.Cursor>) ->
         return McpToolCallSpec { argv: argv, host_cwd: "", timeout_ns: 0 }
     }
 
-    if tool_name == "venesection_diff" {
+    if tool_name == "vsection_diff" {
         let session: Option<str> = .None
         let scope = "work"
         if checked is .Some(c) {
@@ -981,7 +981,7 @@ pub fn mcp_build_tool_spec(tool_name: str, args_opt: Option<std.json.Cursor>) ->
                     }
                     scope = s
                 } else {
-                    fail mcp_err(-32602, "unknown argument '$k' for venesection_diff")
+                    fail mcp_err(-32602, "unknown argument '$k' for vsection_diff")
                 }
             }
         }
@@ -994,7 +994,7 @@ pub fn mcp_build_tool_spec(tool_name: str, args_opt: Option<std.json.Cursor>) ->
         return McpToolCallSpec { argv: argv, host_cwd: "", timeout_ns: 0 }
     }
 
-    if tool_name == "venesection_export" {
+    if tool_name == "vsection_export" {
         let session: Option<str> = .None
         let src_path: Option<str> = .None
         let dest_path: Option<str> = .None
@@ -1021,15 +1021,15 @@ pub fn mcp_build_tool_spec(tool_name: str, args_opt: Option<std.json.Cursor>) ->
                 } else if k == "force" {
                     force = expect_bool_value(f.value, k)?
                 } else {
-                    fail mcp_err(-32602, "unknown argument '$k' for venesection_export")
+                    fail mcp_err(-32602, "unknown argument '$k' for vsection_export")
                 }
             }
         }
         let .Some(src) = src_path else {
-            fail mcp_err(-32602, "missing required argument 'src_path' for venesection_export")
+            fail mcp_err(-32602, "missing required argument 'src_path' for vsection_export")
         }
         let .Some(dest) = dest_path else {
-            fail mcp_err(-32602, "missing required argument 'dest_path' for venesection_export")
+            fail mcp_err(-32602, "missing required argument 'dest_path' for vsection_export")
         }
         argv.push("export")
         if session is .Some(s) {
@@ -1046,7 +1046,7 @@ pub fn mcp_build_tool_spec(tool_name: str, args_opt: Option<std.json.Cursor>) ->
         return McpToolCallSpec { argv: argv, host_cwd: "", timeout_ns: 0 }
     }
 
-    if tool_name == "venesection_snapshot" {
+    if tool_name == "vsection_snapshot" {
         let action: Option<str> = .None
         let session: Option<str> = .None
         let name: Option<str> = .None
@@ -1071,12 +1071,12 @@ pub fn mcp_build_tool_spec(tool_name: str, args_opt: Option<std.json.Cursor>) ->
                 } else if k == "name" {
                     name = .Some(expect_ident_value(f.value, k)?)
                 } else {
-                    fail mcp_err(-32602, "unknown argument '$k' for venesection_snapshot")
+                    fail mcp_err(-32602, "unknown argument '$k' for vsection_snapshot")
                 }
             }
         }
         let .Some(act) = action else {
-            fail mcp_err(-32602, "missing required argument 'action' for venesection_snapshot")
+            fail mcp_err(-32602, "missing required argument 'action' for vsection_snapshot")
         }
         argv.push("snapshot")
         argv.push(act.clone())
@@ -1100,7 +1100,7 @@ pub fn mcp_build_tool_spec(tool_name: str, args_opt: Option<std.json.Cursor>) ->
         return McpToolCallSpec { argv: argv, host_cwd: "", timeout_ns: 0 }
     }
 
-    if tool_name == "venesection_reset" {
+    if tool_name == "vsection_reset" {
         let session: Option<str> = .None
         let name: Option<str> = .None
         if checked is .Some(c) {
@@ -1118,12 +1118,12 @@ pub fn mcp_build_tool_spec(tool_name: str, args_opt: Option<std.json.Cursor>) ->
                 } else if k == "name" {
                     name = .Some(expect_ident_value(f.value, k)?)
                 } else {
-                    fail mcp_err(-32602, "unknown argument '$k' for venesection_reset")
+                    fail mcp_err(-32602, "unknown argument '$k' for vsection_reset")
                 }
             }
         }
         let .Some(snap_name) = name else {
-            fail mcp_err(-32602, "missing required argument 'name' for venesection_reset")
+            fail mcp_err(-32602, "missing required argument 'name' for vsection_reset")
         }
         argv.push("reset")
         if session is .Some(s) {
@@ -1133,7 +1133,7 @@ pub fn mcp_build_tool_spec(tool_name: str, args_opt: Option<std.json.Cursor>) ->
         return McpToolCallSpec { argv: argv, host_cwd: "", timeout_ns: 0 }
     }
 
-    if tool_name == "venesection_cache_ls" {
+    if tool_name == "vsection_cache_ls" {
         if checked is .Some(c) {
             let iter = c
             let next = iter.next_field() catch {
@@ -1143,13 +1143,13 @@ pub fn mcp_build_tool_spec(tool_name: str, args_opt: Option<std.json.Cursor>) ->
                 let k = f.key_str() catch {
                     std.json.Bad { .. } => fail mcp_err(-32602, "malformed argument key")
                 }
-                fail mcp_err(-32602, "unknown argument '$k' for venesection_cache_ls")
+                fail mcp_err(-32602, "unknown argument '$k' for vsection_cache_ls")
             }
         }
         return McpToolCallSpec { argv: ["cache", "ls", "--json"], host_cwd: "", timeout_ns: 0 }
     }
 
-    if tool_name == "venesection_cache_prune" {
+    if tool_name == "vsection_cache_prune" {
         let dry_run = false
         if checked is .Some(c) {
             let iter = c
@@ -1164,7 +1164,7 @@ pub fn mcp_build_tool_spec(tool_name: str, args_opt: Option<std.json.Cursor>) ->
                 if k == "dry_run" {
                     dry_run = expect_bool_value(f.value, k)?
                 } else {
-                    fail mcp_err(-32602, "unknown argument '$k' for venesection_cache_prune")
+                    fail mcp_err(-32602, "unknown argument '$k' for vsection_cache_prune")
                 }
             }
         }
@@ -1176,8 +1176,8 @@ pub fn mcp_build_tool_spec(tool_name: str, args_opt: Option<std.json.Cursor>) ->
         return McpToolCallSpec { argv: argv, host_cwd: "", timeout_ns: 0 }
     }
 
-    if tool_name == "venesection_add" || tool_name == "venesection_remove" {
-        let is_add = tool_name == "venesection_add"
+    if tool_name == "vsection_add" || tool_name == "vsection_remove" {
+        let is_add = tool_name == "vsection_add"
         let conf_path: Option<str> = .None
         let apps_opt: Option<Vec<str>> = .None
         if checked is .Some(c) {
@@ -1218,7 +1218,7 @@ pub fn mcp_build_tool_spec(tool_name: str, args_opt: Option<std.json.Cursor>) ->
         return McpToolCallSpec { argv: argv, host_cwd: host_cwd, timeout_ns: 0 }
     }
 
-    if tool_name == "venesection_search" {
+    if tool_name == "vsection_search" {
         let query: Option<str> = .None
         if checked is .Some(c) {
             let iter = c
@@ -1233,7 +1233,7 @@ pub fn mcp_build_tool_spec(tool_name: str, args_opt: Option<std.json.Cursor>) ->
                 if k == "query" {
                     query = .Some(expect_str_value(f.value, k, true)?)
                 } else {
-                    fail mcp_err(-32602, "unknown argument '$k' for venesection_search")
+                    fail mcp_err(-32602, "unknown argument '$k' for vsection_search")
                 }
             }
         }
@@ -1250,7 +1250,7 @@ pub fn mcp_build_tool_spec(tool_name: str, args_opt: Option<std.json.Cursor>) ->
         return McpToolCallSpec { argv: argv, host_cwd: "", timeout_ns: 0 }
     }
 
-    if tool_name == "venesection_update" {
+    if tool_name == "vsection_update" {
         let conf_path: Option<str> = .None
         if checked is .Some(c) {
             let iter = c
@@ -1267,7 +1267,7 @@ pub fn mcp_build_tool_spec(tool_name: str, args_opt: Option<std.json.Cursor>) ->
                 } else if k == "cwd" {
                     host_cwd = expect_str_value(f.value, k, false)?
                 } else {
-                    fail mcp_err(-32602, "unknown argument '$k' for venesection_update")
+                    fail mcp_err(-32602, "unknown argument '$k' for vsection_update")
                 }
             }
         }
@@ -1284,7 +1284,7 @@ pub fn mcp_build_tool_spec(tool_name: str, args_opt: Option<std.json.Cursor>) ->
 
 priv fn mcp_run_self(spec: McpToolCallSpec) -> McpCallOutput needs { std.sys.Fs, std.sys.Process } {
     let self_bin = std.sys.Fs.resolve("/proc/self/exe") catch {
-        std.sys.IoError { .. } => "venesection"
+        std.sys.IoError { .. } => "vsection"
     }
     let cmd = std.sys.Command {
         program: self_bin
@@ -1298,7 +1298,7 @@ priv fn mcp_run_self(spec: McpToolCallSpec) -> McpCallOutput needs { std.sys.Fs,
     let out = std.sys.Process.run_status(cmd) catch {
         e => {
             return McpCallOutput {
-                text: "failed to execute venesection: ${e.kind}"
+                text: "failed to execute vsection: ${e.kind}"
                 is_error: true
             }
         }

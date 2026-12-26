@@ -36,11 +36,11 @@ jobs:
       - name: Assert zero std.Unsafe usage
         run: |
           set -eu
-          if grep -rn 'std\.Unsafe' pkg/ venesection/; then
+          if grep -rn 'std\.Unsafe' pkg/ vsection/; then
             echo "Forbidden std.Unsafe usage found." >&2
             exit 1
           fi
-          echo "OK: 0 std.Unsafe occurrences in pkg/ and venesection/."
+          echo "OK: 0 std.Unsafe occurrences in pkg/ and vsection/."
 
       - name: Assert package capability and c_sources invariants
         run: |
@@ -57,14 +57,14 @@ jobs:
           fi
           echo "OK: caps: [] on conf/store/state and c_sources: [] on linux_ns."
 
-      - name: Assert zero Nix CLI invocations in pkg/ and venesection/
+      - name: Assert zero Nix CLI invocations in pkg/ and vsection/
         run: |
           set -eu
-          if grep -rnE 'nix build|nix flake|run_nix_cmd' pkg/ venesection/; then
-            echo "Forbidden Nix CLI invocation found in pkg/ or venesection/." >&2
+          if grep -rnE 'nix build|nix flake|run_nix_cmd' pkg/ vsection/; then
+            echo "Forbidden Nix CLI invocation found in pkg/ or vsection/." >&2
             exit 1
           fi
-          echo "OK: 0 nix build / nix flake / run_nix_cmd calls in pkg/ and venesection/."
+          echo "OK: 0 nix build / nix flake / run_nix_cmd calls in pkg/ and vsection/."
 
       - name: Assert repo-root Markdown links resolve
         run: |
@@ -137,8 +137,8 @@ jobs:
           blood pkg fetch
           blood check
           blood lint
-          blood build venesection.main --release --opt 3 -o target/venesection
-          ./target/venesection --version
+          blood build vsection.main --release --opt 3 -o target/vsection
+          ./target/vsection --version
 
       - name: Verify AppArmor hint and enable unprivileged userns (Ubuntu 24.04)
         run: |
@@ -169,9 +169,9 @@ jobs:
       - name: Run CLI, MCP, and env unit tests
         run: |
           set -eu
-          blood test venesection -k "venesection.cli " --show-output
-          blood test venesection -k "venesection.mcp " --show-output
-          blood test venesection -k "venesection.guest env" --show-output
+          blood test vsection -k "vsection.cli " --show-output
+          blood test vsection -k "vsection.mcp " --show-output
+          blood test vsection -k "vsection.guest env" --show-output
 
   live-e2e:
     name: Live E2E & Smoke Tests (ubuntu-24.04)
@@ -222,16 +222,16 @@ jobs:
         run: |
           set -eu
           blood pkg fetch
-          blood build venesection.main --release --opt 3 -o target/venesection
-          ./target/venesection --version
+          blood build vsection.main --release --opt 3 -o target/vsection
+          ./target/vsection --version
 
       - name: Run full workspace test suite (live CLI, MCP, proxy, snapshot, user, diff/export, backends)
-        run: VENESECTION_BIN="$PWD/target/venesection" blood test --timeout 300 --show-output
+        run: VSECTION_BIN="$PWD/target/vsection" blood test --timeout 300 --show-output
 
-      - name: Zero-config smoke test (venesection run --with jq)
+      - name: Zero-config smoke test (vsection run --with jq)
         run: |
           set -eu
-          out=$(./target/venesection run --with jq -- sh -c 'id -u && jq -n 1+1')
+          out=$(./target/vsection run --with jq -- sh -c 'id -u && jq -n 1+1')
           echo "$out"
           test "$(printf '%s\n' "$out" | sed -n '1p')" = "0"
           test "$(printf '%s\n' "$out" | sed -n '2p')" = "2"

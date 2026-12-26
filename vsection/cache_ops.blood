@@ -1,4 +1,4 @@
-namespace venesection
+namespace vsection
 
 pub struct PruneReport {
     pub pruned_caches: Vec<str>

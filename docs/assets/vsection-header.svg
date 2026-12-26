@@ -1,8 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="Venesection: Reproducible, rootless, disposable Linux FHS workspaces in Pure Blood.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="Vsection: Reproducible, rootless, disposable Linux FHS workspaces in Pure Blood.">
   <rect width="1200" height="320" rx="12" fill="#090909"/>
 
   <!-- Clean faceted crimson blood-drop inside a geometric sandbox frame -->
-  <g transform="translate(195 66) scale(2.125)">
+  <g transform="translate(284 66) scale(2.125)">
     <!-- Outer containment frame (isolated disposable rootfs) -->
     <polygon points="32,2 60,18 60,46 32,62 4,46 4,18" fill="none" stroke="#2c1216" stroke-width="2.2"/>
     <path d="M 14 12 L 4 18 L 4 30 M 50 12 L 60 18 L 60 30 M 4 36 L 4 46 L 14 52 M 60 36 L 60 46 L 50 52" fill="none" stroke="#b8142c" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" opacity="0.85"/>
@@ -19,30 +19,24 @@
     <path d="M 23 28 L 32 33 L 41 28" fill="none" stroke="#ff6b81" stroke-width="0.9" stroke-linecap="round" stroke-linejoin="round" opacity="0.78"/>
   </g>
 
-  <!-- Pure vector condensed VENESECTION wordmark (zero system font reliance) -->
-  <g transform="translate(369 79)" fill="#e51e3b">
+  <!-- Pure vector condensed VSECTION wordmark (zero system font reliance) -->
+  <g transform="translate(458 79)" fill="#e51e3b">
     <!-- V -->
     <path d="M 0 0 H 16 L 25 82 L 34 0 H 50 L 34 110 H 16 Z"/>
-    <!-- E -->
-    <path d="M 62 0 H 112 V 16 H 78 V 47 H 106 V 63 H 78 V 94 H 112 V 110 H 62 Z"/>
-    <!-- N -->
-    <path d="M 124 0 H 140 L 158 76 V 0 H 174 V 110 H 158 L 140 34 V 110 H 124 Z"/>
-    <!-- E -->
-    <path d="M 186 0 H 236 V 16 H 202 V 47 H 230 V 63 H 202 V 94 H 236 V 110 H 186 Z"/>
     <!-- S -->
-    <path d="M 264 0 H 298 V 16 H 268 A 4 4 0 0 0 264 20 V 43 A 4 4 0 0 0 268 47 H 282 A 16 16 0 0 1 298 63 V 94 A 16 16 0 0 1 282 110 H 248 V 94 H 278 A 4 4 0 0 0 282 90 V 67 A 4 4 0 0 0 278 63 H 264 A 16 16 0 0 1 248 47 V 16 A 16 16 0 0 1 264 0 Z"/>
+    <path transform="translate(-186 0)" d="M 264 0 H 298 V 16 H 268 A 4 4 0 0 0 264 20 V 43 A 4 4 0 0 0 268 47 H 282 A 16 16 0 0 1 298 63 V 94 A 16 16 0 0 1 282 110 H 248 V 94 H 278 A 4 4 0 0 0 282 90 V 67 A 4 4 0 0 0 278 63 H 264 A 16 16 0 0 1 248 47 V 16 A 16 16 0 0 1 264 0 Z"/>
     <!-- E -->
-    <path d="M 310 0 H 360 V 16 H 326 V 47 H 354 V 63 H 326 V 94 H 360 V 110 H 310 Z"/>
+    <path transform="translate(-186 0)" d="M 310 0 H 360 V 16 H 326 V 47 H 354 V 63 H 326 V 94 H 360 V 110 H 310 Z"/>
     <!-- C -->
-    <path d="M 388 0 H 422 V 16 H 392 A 4 4 0 0 0 388 20 V 90 A 4 4 0 0 0 392 94 H 422 V 110 H 388 A 16 16 0 0 1 372 94 V 16 A 16 16 0 0 1 388 0 Z"/>
+    <path transform="translate(-186 0)" d="M 388 0 H 422 V 16 H 392 A 4 4 0 0 0 388 20 V 90 A 4 4 0 0 0 392 94 H 422 V 110 H 388 A 16 16 0 0 1 372 94 V 16 A 16 16 0 0 1 388 0 Z"/>
     <!-- T -->
-    <path d="M 434 0 H 484 V 16 H 467 V 110 H 451 V 16 H 434 Z"/>
+    <path transform="translate(-186 0)" d="M 434 0 H 484 V 16 H 467 V 110 H 451 V 16 H 434 Z"/>
     <!-- I -->
-    <path d="M 496 0 H 512 V 110 H 496 Z"/>
+    <path transform="translate(-186 0)" d="M 496 0 H 512 V 110 H 496 Z"/>
     <!-- O -->
-    <path fill-rule="evenodd" d="M 540 0 H 558 A 16 16 0 0 1 574 16 V 94 A 16 16 0 0 1 558 110 H 540 A 16 16 0 0 1 524 94 V 16 A 16 16 0 0 1 540 0 Z M 544 16 H 554 A 4 4 0 0 1 558 20 V 90 A 4 4 0 0 1 554 94 H 544 A 4 4 0 0 1 540 90 V 20 A 4 4 0 0 1 544 16 Z"/>
+    <path transform="translate(-186 0)" fill-rule="evenodd" d="M 540 0 H 558 A 16 16 0 0 1 574 16 V 94 A 16 16 0 0 1 558 110 H 540 A 16 16 0 0 1 524 94 V 16 A 16 16 0 0 1 540 0 Z M 544 16 H 554 A 4 4 0 0 1 558 20 V 90 A 4 4 0 0 1 554 94 H 544 A 4 4 0 0 1 540 90 V 20 A 4 4 0 0 1 544 16 Z"/>
     <!-- N -->
-    <path d="M 586 0 H 602 L 620 76 V 0 H 636 V 110 H 620 L 602 34 V 110 H 586 Z"/>
+    <path transform="translate(-186 0)" d="M 586 0 H 602 L 620 76 V 0 H 636 V 110 H 620 L 602 34 V 110 H 586 Z"/>
   </g>
 
   <text x="600" y="252" text-anchor="middle" fill="#a3a3a3" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="18">Reproducible, rootless, disposable Linux FHS workspaces in Pure Blood</text>

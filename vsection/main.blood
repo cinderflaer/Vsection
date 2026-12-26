@@ -1,4 +1,4 @@
-namespace venesection
+namespace vsection
 
 priv fn run_anchor_cmd(args: AnchorArgs) -> u8 needs { std.sys.Fs, linux_ns.Linux } fails { CliError } {
     let raw = std.sys.Fs.read_text(args.cfg_path) catch {
@@ -175,13 +175,13 @@ pub fn main() -> u8 {
         let args = std.os.args()
         let cmd = parse_args(args) catch {
             e => {
-                std.sys.Stdio.eprintln("venesection: ${e.msg}")
+                std.sys.Stdio.eprintln("vsection: ${e.msg}")
                 return e.code
             }
         }
         dispatch(cmd) catch {
             e => {
-                std.sys.Stdio.eprintln("venesection: ${e.msg}")
+                std.sys.Stdio.eprintln("vsection: ${e.msg}")
                 e.code
             }
         }

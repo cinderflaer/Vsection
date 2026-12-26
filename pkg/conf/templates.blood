@@ -58,7 +58,7 @@ priv fn blood_on_create_script() -> str {
 
 pub fn render_app_conf_toml(name: str, channel: str, apps: Vec<str>) -> str {
     let out = ""
-    out.push("# Venesection workspace configuration\n")
+    out.push("# Vsection workspace configuration\n")
     out.push("name = ")
     out.push(toml.format_toml_string(name))
     out.push("\n")
@@ -279,7 +279,7 @@ pub fn render_app_template_toml(
     }
 
     let out = ""
-    out.push("# Venesection workspace configuration (template: ")
+    out.push("# Vsection workspace configuration (template: ")
     out.push(template)
     out.push(")\n")
     out.push("name = ")

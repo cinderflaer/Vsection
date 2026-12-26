@@ -76,11 +76,11 @@ jobs:
             unset BLOOD_CPU
           fi
           mkdir -p target
-          blood build venesection.main --release --opt 3 -o target/venesection
-          ver_out="$(./target/venesection --version)"
+          blood build vsection.main --release --opt 3 -o target/vsection
+          ver_out="$(./target/vsection --version)"
           echo "$ver_out"
           if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME:-}" == v* ]]; then
-            expected="venesection ${GITHUB_REF_NAME#v}"
+            expected="vsection ${GITHUB_REF_NAME#v}"
             if [[ "$ver_out" != "$expected" ]]; then
               echo "version mismatch: got '$ver_out', expected '$expected'" >&2
               exit 1
@@ -94,15 +94,15 @@ jobs:
           set -euo pipefail
           tag="${GITHUB_REF_NAME:-dev}"
           if [[ "$tag" != v* ]]; then
-            tag="v0.0.2"
+            tag="v0.0.3"
           fi
-          archive="venesection-${tag}-linux-${ARCH}.tar.gz"
+          archive="vsection-${tag}-linux-${ARCH}.tar.gz"
           mkdir -p dist/pkg
-          install -m 755 target/venesection dist/pkg/venesection
+          install -m 755 target/vsection dist/pkg/vsection
           install -m 644 LICENSE dist/pkg/LICENSE
           install -m 644 README.md dist/pkg/README.md
           install -m 644 CHANGELOG.md dist/pkg/CHANGELOG.md
-          tar -C dist/pkg -czf "dist/${archive}" venesection LICENSE README.md CHANGELOG.md
+          tar -C dist/pkg -czf "dist/${archive}" vsection LICENSE README.md CHANGELOG.md
           (
             cd dist
             sha256sum "$archive" > "${archive}.sha256"
@@ -112,7 +112,7 @@ jobs:
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: venesection-${{ matrix.arch }}
+          name: vsection-${{ matrix.arch }}
           path: |
             dist/*.tar.gz
             dist/*.tar.gz.sha256
@@ -163,8 +163,8 @@ jobs:
               printf '```sh\n'
               printf 'ver=%s\n' "$tag"
               printf 'arch=$(uname -m)\n'
-              printf 'archive="venesection-${ver}-linux-${arch}.tar.gz"\n'
-              printf 'base="https://github.com/cinderflaer/venesection/releases/download/${ver}"\n'
+              printf 'archive="vsection-${ver}-linux-${arch}.tar.gz"\n'
+              printf 'base="https://github.com/cinderflaer/Vsection/releases/download/${ver}"\n'
               printf 'tmp=$(mktemp -d)\n'
               printf 'trap '\''rm -rf "$tmp"'\'' EXIT\n'
               printf 'curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"\n'
@@ -172,8 +172,8 @@ jobs:
               printf '(cd "$tmp" && grep -F "  ${archive}" SHA256SUMS.txt | sha256sum -c -)\n'
               printf 'tar -xzf "${tmp}/${archive}" -C "$tmp"\n'
               printf 'mkdir -p "$HOME/.local/bin"\n'
-              printf 'install -m 755 "${tmp}/venesection" "$HOME/.local/bin/venesection"\n'
-              printf 'venesection --version\n'
+              printf 'install -m 755 "${tmp}/vsection" "$HOME/.local/bin/vsection"\n'
+              printf 'vsection --version\n'
               printf '```\n\n'
               printf '## SHA256SUMS\n\n'
               printf '```text\n'

@@ -138,17 +138,17 @@ pub fn resolve_layout(
     let state_dir = if non_empty_opt(env_state) is .Some(s) {
         s
     } else if non_empty_opt(xdg_state) is .Some(x) {
-        std.path.join(x, "venesection")
+        std.path.join(x, "vsection")
     } else {
-        std.path.join(home, ".local/state/venesection")
+        std.path.join(home, ".local/state/vsection")
     }
 
     let cache_dir = if non_empty_opt(env_cache) is .Some(c) {
         c
     } else if non_empty_opt(xdg_cache) is .Some(x) {
-        std.path.join(x, "venesection")
+        std.path.join(x, "vsection")
     } else {
-        std.path.join(home, ".cache/venesection")
+        std.path.join(home, ".cache/vsection")
     }
 
     Layout {

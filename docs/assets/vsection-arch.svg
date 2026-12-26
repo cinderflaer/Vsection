@@ -1,8 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" width="1200" height="420" role="img" aria-label="Venesection Architecture: Host Agent and MCPs share work/ with a rootless Linux namespace anchor backed by a zero-Nix Ed25519-verified cache.nixos.org FHS rootfs and TTL-managed caches.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" width="1200" height="420" role="img" aria-label="Vsection Architecture: Host Agent and MCPs share work/ with a rootless Linux namespace anchor backed by a zero-Nix Ed25519-verified cache.nixos.org FHS rootfs and TTL-managed caches.">
   <rect width="1200" height="420" rx="12" fill="#090909"/>
 
   <!-- Title -->
-  <text x="40" y="42" fill="#f5f2eb" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="16" font-weight="700">VENESECTION RUNTIME ARCHITECTURE</text>
+  <text x="40" y="42" fill="#f5f2eb" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="16" font-weight="700">VSECTION RUNTIME ARCHITECTURE</text>
   <text x="1160" y="42" text-anchor="end" fill="#737373" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">Pure Blood v0.0.24 · Zero-Nix · Rootless Linux</text>
   <line x1="40" y1="56" x2="1160" y2="56" stroke="#222222" stroke-width="1"/>
 

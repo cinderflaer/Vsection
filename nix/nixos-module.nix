@@ -2,18 +2,18 @@ self:
 { config, lib, pkgs, ... }:
 
 let
-  cfg = config.programs.venesection;
+  cfg = config.programs.vsection;
   defaultPackage = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
 in
 {
-  options.programs.venesection = {
-    enable = lib.mkEnableOption "Venesection reproducible rootless Linux FHS workspace runner";
+  options.programs.vsection = {
+    enable = lib.mkEnableOption "Vsection reproducible rootless Linux FHS workspace runner";
 
     package = lib.mkOption {
       type = lib.types.package;
       default = defaultPackage;
       defaultText = lib.literalExpression "self.packages.\${pkgs.stdenv.hostPlatform.system}.default";
-      description = "The Venesection package to install into `environment.systemPackages`.";
+      description = "The Vsection package to install into `environment.systemPackages`.";
     };
 
     autoPrune = {
@@ -21,8 +21,8 @@ in
         type = lib.types.bool;
         default = false;
         description = ''
-          Whether to install system-wide systemd user units (`venesection-cache-prune.service`
-          and `venesection-cache-prune.timer`) that periodically run `venesection cache prune`
+          Whether to install system-wide systemd user units (`vsection-cache-prune.service`
+          and `vsection-cache-prune.timer`) that periodically run `vsection cache prune`
           for user sessions.
         '';
       };
@@ -53,16 +53,16 @@ in
     }
 
     (lib.mkIf cfg.autoPrune.enable {
-      systemd.user.services.venesection-cache-prune = {
-        description = "Prune expired Venesection caches and build GC roots";
+      systemd.user.services.vsection-cache-prune = {
+        description = "Prune expired Vsection caches and build GC roots";
         serviceConfig = {
           Type = "oneshot";
-          ExecStart = "${cfg.package}/bin/venesection cache prune";
+          ExecStart = "${cfg.package}/bin/vsection cache prune";
         };
       };
 
-      systemd.user.timers.venesection-cache-prune = {
-        description = "Periodic Venesection cache prune timer";
+      systemd.user.timers.vsection-cache-prune = {
+        description = "Periodic Vsection cache prune timer";
         wantedBy = [ "timers.target" ];
         timerConfig = {
           OnCalendar = cfg.autoPrune.interval;

@@ -8,4 +8,4 @@
 
 - [ ] A reduced case that fails before and passes after
 - [ ] `blood check && blood lint`
-- [ ] `blood build venesection.main --release --opt 3 -o target/venesection && VENESECTION_BIN="$PWD/target/venesection" blood test`
+- [ ] `blood build vsection.main --release --opt 3 -o target/vsection && VSECTION_BIN="$PWD/target/vsection" blood test`

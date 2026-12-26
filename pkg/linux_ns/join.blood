@@ -254,7 +254,7 @@ pub fn join_and_exec(req: ExecRequest) -> u8 needs { Linux } fails { Error } {
         if !req.cgroup_path.is_empty() {
             write_cgroup_procs(req.cgroup_path, 0) catch {
                 err => {
-                    let msg = "venesection: failed to join cgroup '${req.cgroup_path}': ${err.msg}\n"
+                    let msg = "vsection: failed to join cgroup '${req.cgroup_path}': ${err.msg}\n"
                     let _ = try_write_all_fd(2, std.bytes.of_str(msg))
                     Linux.exit_raw(126)
                 }
@@ -326,7 +326,7 @@ pub fn join_and_exec(req: ExecRequest) -> u8 needs { Linux } fails { Error } {
                 if req.user_uid != 0 || req.user_gid != 0 {
                     setup_nested_nonroot_user(req) catch {
                         err => {
-                            let msg = "venesection: failed to switch to non-root user '${req.user_name}': ${err.msg}\n"
+                            let msg = "vsection: failed to switch to non-root user '${req.user_name}': ${err.msg}\n"
                             let _ = try_write_all_fd(2, std.bytes.of_str(msg))
                             Linux.exit_raw(126)
                         }

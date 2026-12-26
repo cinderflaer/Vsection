@@ -4,7 +4,7 @@ Workspace {
         "pkg/state"
         "pkg/store"
         "pkg/linux_ns"
-        "venesection"
+        "vsection"
     ]
     toolchain: "0.0.24"
 }

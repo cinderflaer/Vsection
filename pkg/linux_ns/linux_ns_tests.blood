@@ -13,7 +13,7 @@ priv fn write_test_file(path: str, content: str) needs { Linux } fails { Error }
 
 priv fn make_test_root(tag: str) -> str needs { Linux } fails { Error } {
     let pid = Linux.getpid()
-    let dir = "/tmp/venesection-ns-test-$tag-$pid"
+    let dir = "/tmp/vsection-ns-test-$tag-$pid"
     wipe_dir_safe(dir)?
     mkdir_p(dir, 0o755)?
     dir
@@ -90,7 +90,7 @@ test "PID-reuse guard via start_ticks (Review Focus #4)" {
         assert !is_anchor_alive(999999999, 1)
 
         // stop_anchor with mismatched start_ticks MUST NOT signal our process!
-        stop_anchor("/tmp/venesection-nonexistent.sock", my_pid, my_ticks + 9999)?
+        stop_anchor("/tmp/vsection-nonexistent.sock", my_pid, my_ticks + 9999)?
         assert is_anchor_alive(my_pid, my_ticks)
     }
 }
@@ -134,7 +134,7 @@ test "live rootless namespace anchor, overlayfs, pivot_root, setns, and shutdown
         }
 
         // B1 regression: mount a file from /dev/shm (nosuid,nodev tmpfs) read-only and verify EROFS.
-        let shm_probe = "/dev/shm/venesection-ro-probe-${Linux.getpid()}.txt"
+        let shm_probe = "/dev/shm/vsection-ro-probe-${Linux.getpid()}.txt"
         let has_shm = stat_path_kind("/dev/shm")? == 1
         if has_shm {
             write_test_file(shm_probe, "host-ro-original")?
@@ -155,7 +155,7 @@ test "live rootless namespace anchor, overlayfs, pivot_root, setns, and shutdown
             rootfs_path: rootfs
             workdir_host: work_dir.clone()
             workdir_guest: "/work"
-            hostname: "venesection-smoke"
+            hostname: "vsection-smoke"
             shell: "/bin/sh"
             network: true
             gui: false
@@ -254,7 +254,7 @@ test "live rootless namespace anchor, overlayfs, pivot_root, setns, and shutdown
                 program: "/bin/sh"
                 args: [
                     "-c",
-                    "grep -q venesection-smoke /etc/hosts && grep -q '^root:.*:/bin/sh$' /etc/passwd && grep -q '@venesection-smoke:' /etc/profile",
+                    "grep -q vsection-smoke /etc/hosts && grep -q '^root:.*:/bin/sh$' /etc/passwd && grep -q '@vsection-smoke:' /etc/profile",
                 ]
                 env: ["PATH=/bin", "HOME=/root", "USER=root"]
                 cgroup_path: ""
@@ -334,7 +334,7 @@ test "run_anchor_main writes ERR to ready_fd on early failure" {
 
 test "unix socket bind and connect work when path exceeds 107 bytes" {
     provide { Linux } {
-        let base = "/tmp/venesection-longsock-${Linux.getpid()}"
+        let base = "/tmp/vsection-longsock-${Linux.getpid()}"
         let deep = "$base/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/cccccccccccccccc"
         mkdir_p(deep, 0o755)?
         defer {
@@ -357,7 +357,7 @@ test "unix socket bind and connect work when path exceeds 107 bytes" {
 
 test "copy_tree_cow preserves contents, executable mode, symlinks, and CoW independence" {
     provide { Linux } {
-        let base = "/tmp/venesection-cow-${Linux.getpid()}"
+        let base = "/tmp/vsection-cow-${Linux.getpid()}"
         let src = "$base/src"
         let dst = "$base/dst"
         mkdir_p("$src/sub", 0o755)?
@@ -393,7 +393,7 @@ test "copy_tree_cow preserves contents, executable mode, symlinks, and CoW indep
 
 test "wipe_dir_safe removes 0555 and 0000 dirs without following symlinks" {
     provide { Linux } {
-        let base = "/tmp/venesection-wipe-perm-${Linux.getpid()}"
+        let base = "/tmp/vsection-wipe-perm-${Linux.getpid()}"
         let victim = "$base/victim"
         let sentinel = "$base/sentinel"
         mkdir_p("$victim/ro/locked", 0o755)?
@@ -697,8 +697,8 @@ test "parallel worker pool propagates errors cleanly and reaps all workers" {
 }
 
 test "cgroup v2 helpers: parse_proc_cgroup_path, sanitize_systemd_unit, format_cpu_quota_pct_ns" {
-    let cg1 = parse_proc_cgroup_path("0::/user.slice/user-1000.slice/venesection-demo.scope\n")
-    assert cg1 == .Some("/sys/fs/cgroup/user.slice/user-1000.slice/venesection-demo.scope")
+    let cg1 = parse_proc_cgroup_path("0::/user.slice/user-1000.slice/vsection-demo.scope\n")
+    assert cg1 == .Some("/sys/fs/cgroup/user.slice/user-1000.slice/vsection-demo.scope")
 
     let cg_root = parse_proc_cgroup_path("0::/\n")
     assert cg_root == .Some("/sys/fs/cgroup")
@@ -709,8 +709,8 @@ test "cgroup v2 helpers: parse_proc_cgroup_path, sanitize_systemd_unit, format_c
     let cg_v1 = parse_proc_cgroup_path("1:name=systemd:/user.slice\n")
     assert cg_v1.is_none()
 
-    assert sanitize_systemd_unit("demo-123") == "venesection-demo-123"
-    assert sanitize_systemd_unit("a/b c:d") == "venesection-a-b-c-d"
+    assert sanitize_systemd_unit("demo-123") == "vsection-demo-123"
+    assert sanitize_systemd_unit("a/b c:d") == "vsection-a-b-c-d"
 
     assert format_cpu_quota_pct_ns(50000, 100000) == "50%"
     assert format_cpu_quota_pct_ns(150000, 100000) == "150%"
@@ -723,7 +723,7 @@ test "cgroup v2 helpers: parse_proc_cgroup_path, sanitize_systemd_unit, format_c
     // Strict cgroup v2 path validation
     assert is_valid_cgroup_path("/sys/fs/cgroup", true)
     assert !is_valid_cgroup_path("/sys/fs/cgroup", false)
-    assert is_valid_cgroup_path("/sys/fs/cgroup/user.slice/venesection-demo.scope", false)
+    assert is_valid_cgroup_path("/sys/fs/cgroup/user.slice/vsection-demo.scope", false)
     assert !is_valid_cgroup_path("/sys/fs/cgroup/../tmp", true)
     assert !is_valid_cgroup_path("/sys/fs/cgroup/a/../b", false)
     assert !is_valid_cgroup_path("/sys/fs/cgroup/./a", false)
@@ -1253,7 +1253,7 @@ test "build_nspawn_argv emits expected overlay, binds, network, user, env, and c
     assert argv.contains("--quiet")
     assert argv.contains("--register=no")
     assert argv.contains("--keep-unit")
-    assert argv.contains("--machine=venesection-demo-app-1-")
+    assert argv.contains("--machine=vsection-demo-app-1-")
     assert argv.contains("--hostname=demo-box")
     assert argv.contains("--directory=/nix/store/abc-rootfs")
     assert argv.contains("--overlay=/nix/store/abc-rootfs:/state/sessions/demo/upper:/")
@@ -1346,7 +1346,7 @@ test "build_qemu_vm_argv supports x86_64 and aarch64 with virtiofs, memfd, QMP, 
     assert x86.contains("/boot/bzImage")
     assert x86.contains("-initrd")
     assert x86.contains("/boot/initrd")
-    assert x86.contains("rootfstype=virtiofs root=rootfs rw console=ttyS0 quiet venesection.hostname=vm-x86 venesection.workdir=/work")
+    assert x86.contains("rootfstype=virtiofs root=rootfs rw console=ttyS0 quiet vsection.hostname=vm-x86 vsection.workdir=/work")
     assert x86.contains("-nographic")
     assert x86.contains("file:/s/vm-console.log")
     assert x86.contains("unix:/s/vm-qmp.sock,server=on,wait=off")
@@ -1372,7 +1372,7 @@ test "build_qemu_vm_argv supports x86_64 and aarch64 with virtiofs, memfd, QMP, 
     assert arm.contains("128M")
     assert arm.contains("memory-backend-memfd,id=mem,size=128M,share=on")
     assert !arm.contains("-initrd")
-    assert arm.contains("rootfstype=virtiofs root=rootfs rw console=ttyAMA0 quiet venesection.hostname=vm-arm venesection.workdir=/workspace")
+    assert arm.contains("rootfstype=virtiofs root=rootfs rw console=ttyAMA0 quiet vsection.hostname=vm-arm vsection.workdir=/workspace")
     assert arm.contains("-nic")
     assert arm.contains("none")
 }
@@ -1467,14 +1467,14 @@ test "lstat_path_kind detects dangling symlinks without following them" {
 }
 
 test "systemd_user_service_prefix and needs_systemd_user_scope_bridge" {
-    let target = "/sys/fs/cgroup/user.slice/user-1001.slice/user@1001.service/app.slice/venesection-cg_lim_test-10584.scope"
+    let target = "/sys/fs/cgroup/user.slice/user-1001.slice/user@1001.service/app.slice/vsection-cg_lim_test-10584.scope"
     let expected_prefix = "/sys/fs/cgroup/user.slice/user-1001.slice/user@1001.service"
 
     assert systemd_user_service_prefix(target) == .Some(expected_prefix.clone())
     assert systemd_user_service_prefix(expected_prefix) == .Some(expected_prefix.clone())
 
-    // Non-systemd / direct VENESECTION_CGROUP_ROOT paths
-    assert systemd_user_service_prefix("/sys/fs/cgroup/venesection-foo") == .None
+    // Non-systemd / direct VSECTION_CGROUP_ROOT paths
+    assert systemd_user_service_prefix("/sys/fs/cgroup/vsection-foo") == .None
     assert systemd_user_service_prefix("/sys/fs/cgroup") == .None
     assert systemd_user_service_prefix("/sys/fs/cgroup/system.slice/actions.runner.service") == .None
 
@@ -1517,7 +1517,7 @@ test "systemd_user_service_prefix and needs_systemd_user_scope_bridge" {
     assert !needs_systemd_user_scope_bridge(.None, target)
     assert !needs_systemd_user_scope_bridge(
         .Some("/sys/fs/cgroup/system.slice/actions.runner.service"),
-        "/sys/fs/cgroup/venesection-direct",
+        "/sys/fs/cgroup/vsection-direct",
     )
     assert !needs_systemd_user_scope_bridge(
         .Some("/sys/fs/cgroup/system.slice/actions.runner.service"),
@@ -1527,7 +1527,7 @@ test "systemd_user_service_prefix and needs_systemd_user_scope_bridge" {
 
 test "canonicalize_existing_path resolves symlinked directory and nested child" {
     provide { std.sys.Host, Linux } {
-        let tmp = std.r#test.TempDir.with_prefix("venesection-canon-")?
+        let tmp = std.r#test.TempDir.with_prefix("vsection-canon-")?
         defer { let _ = try std.r#test.TempDir.close(move tmp) }
 
         let real_dir = std.path.join(tmp.path(), "real_state")
