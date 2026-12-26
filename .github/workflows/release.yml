@@ -158,33 +158,27 @@ jobs:
           if [[ -n "$(printf '%s' "$extracted" | tr -d '[:space:]')" ]]; then
             has_notes=1
             {
-              printf '%s\n' "$extracted"
-              cat <<EOF
-
-## Install
-
-\`\`\`sh
-ver=${tag}
-arch=\$(uname -m)
-archive="venesection-\${ver}-linux-\${arch}.tar.gz"
-base="https://github.com/cinderflaer/venesection/releases/download/\${ver}"
-tmp=\$(mktemp -d)
-trap 'rm -rf "\$tmp"' EXIT
-curl -fsSL "\${base}/\${archive}" -o "\${tmp}/\${archive}"
-curl -fsSL "\${base}/SHA256SUMS.txt" -o "\${tmp}/SHA256SUMS.txt"
-(cd "\$tmp" && grep -F "  \${archive}" SHA256SUMS.txt | sha256sum -c -)
-tar -xzf "\${tmp}/\${archive}" -C "\$tmp"
-mkdir -p "\$HOME/.local/bin"
-install -m 755 "\${tmp}/venesection" "\$HOME/.local/bin/venesection"
-venesection --version
-\`\`\`
-
-## SHA256SUMS
-
-\`\`\`text
-$(cat SHA256SUMS.txt)
-\`\`\`
-EOF
+              printf '%s\n\n' "$extracted"
+              printf '## Install\n\n'
+              printf '```sh\n'
+              printf 'ver=%s\n' "$tag"
+              printf 'arch=$(uname -m)\n'
+              printf 'archive="venesection-${ver}-linux-${arch}.tar.gz"\n'
+              printf 'base="https://github.com/cinderflaer/venesection/releases/download/${ver}"\n'
+              printf 'tmp=$(mktemp -d)\n'
+              printf 'trap '\''rm -rf "$tmp"'\'' EXIT\n'
+              printf 'curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"\n'
+              printf 'curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"\n'
+              printf '(cd "$tmp" && grep -F "  ${archive}" SHA256SUMS.txt | sha256sum -c -)\n'
+              printf 'tar -xzf "${tmp}/${archive}" -C "$tmp"\n'
+              printf 'mkdir -p "$HOME/.local/bin"\n'
+              printf 'install -m 755 "${tmp}/venesection" "$HOME/.local/bin/venesection"\n'
+              printf 'venesection --version\n'
+              printf '```\n\n'
+              printf '## SHA256SUMS\n\n'
+              printf '```text\n'
+              cat SHA256SUMS.txt
+              printf '```\n'
             } > "$notes_file"
           fi
 
