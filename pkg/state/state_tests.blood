@@ -1,0 +1,194 @@
+namespace state
+
+priv fn sample_session(id: str, name: str, pid: u64, ticks: u64) -> SessionRecord {
+    SessionRecord {
+        id: id.clone()
+        name: name.clone()
+        env_id: "0123456789abcdef"
+        conf_path: "/tmp/system.conf"
+        rootfs_path: "/nix/store/abc-rootfs"
+        workdir_guest: "/work"
+        workdir_host: "/state/sessions/$id/work"
+        hostname: name.clone()
+        shell: "/bin/bash"
+        network: true
+        gui: false
+        anchor_pid: pid
+        anchor_start_ticks: ticks
+        created_at: 1700000000
+        env_keys: ["LANG"]
+        env_vals: ["C.UTF-8"]
+        cache_keys: ["shared/cargo"]
+    }
+}
+
+test "resolve_layout priority" {
+    let l1 = resolve_layout(
+        .Some("/custom/state"),
+        .Some("/custom/cache"),
+        .Some("/xdg/state"),
+        .Some("/xdg/cache"),
+        "/home/cinder",
+    )
+    assert l1.state_dir == "/custom/state"
+    assert l1.cache_dir == "/custom/cache"
+
+    let l2 = resolve_layout(
+        .None,
+        .None,
+        .Some("/xdg/state"),
+        .Some("/xdg/cache"),
+        "/home/cinder",
+    )
+    assert l2.state_dir == "/xdg/state/venesection"
+    assert l2.cache_dir == "/xdg/cache/venesection"
+
+    let l3 = resolve_layout(.None, .None, .None, .None, "/home/cinder")
+    assert l3.state_dir == "/home/cinder/.local/state/venesection"
+    assert l3.cache_dir == "/home/cinder/.cache/venesection"
+
+    // Empty env vars fall back to XDG / HOME.
+    let l4 = resolve_layout(.Some(""), .Some(""), .Some(""), .Some(""), "/home/cinder")
+    assert l4.state_dir == "/home/cinder/.local/state/venesection"
+    assert l4.cache_dir == "/home/cinder/.cache/venesection"
+}
+
+test "layout paths and cache_key" {
+    let layout = Layout {
+        state_dir: "/var/state/venesection"
+        cache_dir: "/var/cache/venesection"
+    }
+    assert session_dir(layout, "demo-123456") == "/var/state/venesection/sessions/demo-123456"
+    assert session_work_dir(layout, "demo-123456") == "/var/state/venesection/sessions/demo-123456/work"
+    assert session_json_path(layout, "demo-123456") == "/var/state/venesection/sessions/demo-123456/session.json"
+    assert session_sock_path(layout, "demo-123456") == "/var/state/venesection/sessions/demo-123456/anchor.sock"
+    assert build_dir(layout, "deadbeef01234567") == "/var/cache/venesection/builds/deadbeef01234567"
+    assert gc_root_path(layout, "deadbeef01234567") == "/var/cache/venesection/gc-roots/deadbeef01234567"
+
+    let k_shared = cache_key("projA", "shared", "cargo")
+    assert k_shared == "shared/cargo"
+    assert cache_data_dir(layout, k_shared) == "/var/cache/venesection/caches/shared/cargo"
+    assert cache_meta_path(layout, k_shared) == "/var/cache/venesection/caches/shared/cargo.meta.json"
+
+    let k_proj = cache_key("projA", "project", "npm")
+    assert k_proj == "project/projA/npm"
+    assert cache_data_dir(layout, k_proj) == "/var/cache/venesection/caches/project/projA/npm"
+    assert cache_meta_path(layout, k_proj) == "/var/cache/venesection/caches/project/projA/npm.meta.json"
+}
+
+test "merge_shared_ttl and is_expired (Review Focus #3)" {
+    let fourteen_days: i64 = 14 * 86400
+    let seven_days: i64 = 7 * 86400
+    let one_hour: i64 = 3600
+
+    // Shorter incoming TTL never shrinks an existing shared cache TTL.
+    assert merge_shared_ttl(fourteen_days, one_hour) == fourteen_days
+    assert merge_shared_ttl(one_hour, fourteen_days) == fourteen_days
+    // Forever (-1) beats any finite TTL in either direction.
+    assert merge_shared_ttl(seven_days, -1) == -1
+    assert merge_shared_ttl(-1, one_hour) == -1
+    assert merge_shared_ttl(-1, -1) == -1
+
+    // Expiration boundaries
+    assert !is_expired(-1, 1000, 999999999)
+    assert !is_expired(3600, 1000, 1000)
+    assert !is_expired(3600, 1000, 4600)
+    assert is_expired(3600, 1000, 4601)
+    // Clock skew (now < last_used) is not expired
+    assert !is_expired(3600, 5000, 4000)
+}
+
+test "parse_proc_stat_start_ticks handles spaces and nested parens (Review Focus #4)" {
+    // Standard comm
+    let s1 = "1234 (venesection) S 1 1234 1234 0 -1 4194304 100 0 0 0 10 5 0 0 20 0 1 0 987654321 10000 500 18446744073709551615"
+    assert parse_proc_stat_start_ticks(s1)? == 987654321
+
+    // Comm with spaces
+    let s2 = "5678 (my custom proc) R 1 2 3 0 -1 0 0 0 0 0 0 0 0 0 20 0 2 0 424242 0 0"
+    assert parse_proc_stat_start_ticks(s2)? == 424242
+
+    // Comm with nested parentheses and trailing spaces inside parens
+    let s3 = "9999 (foo (bar) ) S 1 2 3 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 11223344 0 0\n"
+    assert parse_proc_stat_start_ticks(s3)? == 11223344
+
+    // Malformed lines fail
+    let bad1 = try parse_proc_stat_start_ticks("1234 no_parens S 1 2 3")
+    assert bad1.is_err()
+    let bad2 = try parse_proc_stat_start_ticks("1234 (short) S 1 2 3")
+    assert bad2.is_err()
+}
+
+test "select_session resolution rules" {
+    let s1 = sample_session("alpha-111111", "alpha", 101, 1000)
+    let s2 = sample_session("beta-222222", "beta", 102, 2000)
+    let s3 = sample_session("dead-333333", "dead", 103, 3000)
+
+    // Single live session auto-selected even when dead sessions exist.
+    let single = select_session([s1.clone(), s3.clone()], [true, false], .None, .None)?
+    assert single.id == "alpha-111111"
+
+    // Explicit request matches even a dead session (for `down`).
+    let explicit_dead = select_session([s1.clone(), s3.clone()], [true, false], .Some("dead-333333"), .None)?
+    assert explicit_dead.id == "dead-333333"
+
+    // Explicit request by name matches live session.
+    let explicit_name = select_session([s1.clone(), s2.clone()], [true, true], .Some("beta"), .None)?
+    assert explicit_name.id == "beta-222222"
+
+    // Multiple live sessions resolved by local_project.
+    let by_proj = select_session([s1.clone(), s2.clone()], [true, true], .None, .Some("alpha"))?
+    assert by_proj.id == "alpha-111111"
+
+    // Ambiguous multiple live sessions without matching local_project fails listing options.
+    let amb = try select_session([s1.clone(), s2.clone()], [true, true], .None, .None)
+    assert amb.is_err()
+    let .Err(amb_err) = amb else {
+        assert false
+        return
+    }
+    assert amb_err.msg.contains("alpha-111111")
+    assert amb_err.msg.contains("beta-222222")
+
+    // No live sessions fails.
+    let none_live = try select_session([s3.clone()], [false], .None, .None)
+    assert none_live.is_err()
+}
+
+test "JSON round-trips for SessionRecord, CacheMeta, GcRootMeta" {
+    let rec = sample_session("demo-abcdef", "demo", 4242, 99999)
+    let rec_json = encode_session(rec)
+    let rec2 = decode_session(rec_json)?
+    assert rec2.id == "demo-abcdef"
+    assert rec2.anchor_pid == 4242
+    assert rec2.anchor_start_ticks == 99999
+    assert rec2.env_keys.len() == 1
+    assert rec2.env_vals[0] == "C.UTF-8"
+    assert rec2.cache_keys[0] == "shared/cargo"
+
+    let cm = CacheMeta {
+        key: "shared/cargo"
+        name: "cargo"
+        scope: "shared"
+        project: ""
+        target: "/root/.cargo"
+        ttl_secs: 1209600
+        created_at: 1700000000
+        last_used_at: 1700000500
+    }
+    let cm_json = encode_cache_meta(cm)
+    let cm2 = decode_cache_meta(cm_json)?
+    assert cm2.key == "shared/cargo"
+    assert cm2.ttl_secs == 1209600
+
+    let gm = GcRootMeta {
+        env_id: "0123456789abcdef"
+        store_path: "/nix/store/xyz-rootfs"
+        ttl_secs: -1
+        created_at: 1700000000
+        last_used_at: 1700001000
+    }
+    let gm_json = encode_gc_meta(gm)
+    let gm2 = decode_gc_meta(gm_json)?
+    assert gm2.env_id == "0123456789abcdef"
+    assert gm2.ttl_secs == -1
+}

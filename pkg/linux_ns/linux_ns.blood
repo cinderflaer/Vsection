@@ -1,6 +1,43 @@
 namespace linux_ns
 
-pub struct NsError {
+pub struct Error {
     pub code: i32
     pub msg: str
+}
+
+@derive(std.Json)
+pub struct BindMount {
+    pub host_path: str
+    pub guest_path: str
+    pub read_only: bool
+}
+
+@derive(std.Json)
+pub struct AnchorConfig {
+    pub session_dir: str
+    pub rootfs_path: str
+    pub workdir_host: str
+    pub workdir_guest: str
+    pub hostname: str
+    pub network: bool
+    pub gui: bool
+    pub wayland_host_sock: Option<str>
+    pub caches: Vec<BindMount>
+    pub mounts: Vec<BindMount>
+}
+
+@derive(Copy)
+pub struct AnchorHandle {
+    pub pid: u64
+    pub start_ticks: u64
+}
+
+pub struct ExecRequest {
+    pub anchor_pid: u64
+    pub anchor_start_ticks: u64
+    pub network: bool
+    pub workdir: str
+    pub program: str
+    pub args: Vec<str>
+    pub env: Vec<str>
 }

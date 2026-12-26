@@ -1,7 +1,5 @@
 Package {
     name: "state"
     caps: []
-    deps: [
-        Dep { name: "conf", source: .Path { path: "../conf" }, caps: [] }
-    ]
+    deps: []
 }

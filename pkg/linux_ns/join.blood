@@ -1,0 +1,203 @@
+namespace linux_ns
+
+priv fn open_ns_fd(pid: u64, kind: str) -> i32 needs { Linux } fails { Error } {
+    let path = "/proc/$pid/ns/$kind"
+    provide { std.mem.Arena } {
+        let cpath = cstr_or_err(path)?
+        Linux.open(cpath, O_RDONLY | O_CLOEXEC, 0) catch {
+            e => fail errno_error("open($path)", e)
+        }
+    }
+}
+
+priv fn resolve_program_in_env(program: str, env: Vec<str>) -> str needs { Linux } {
+    if program.contains("/") {
+        return program.clone()
+    }
+    let path_val = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    for entry in env {
+        if entry.starts_with("PATH=") {
+            path_val = entry[5..entry.len()].clone()
+            break
+        }
+    }
+    let dirs = path_val.split(":")
+    for d in dirs {
+        if d.is_empty() {
+            continue
+        }
+        let candidate = std.path.join(d, program)
+        let kind = stat_path_kind(candidate) catch { Error { .. } => 0 }
+        if kind == 2 {
+            return candidate
+        }
+    }
+    program.clone()
+}
+
+pub fn join_and_exec(req: ExecRequest) -> u8 needs { Linux } fails { Error } {
+    if !is_anchor_alive(req.anchor_pid, req.anchor_start_ticks) {
+        let apid = req.anchor_pid
+        fail Error { code: std.os.ESRCH, msg: "anchor process $apid is not alive (or PID was reused)" }
+    }
+
+    let user_fd = open_ns_fd(req.anchor_pid, "user")?
+    let mnt_fd = open_ns_fd(req.anchor_pid, "mnt") catch {
+        err => {
+            close_quiet(user_fd)
+            fail err
+        }
+    }
+    let uts_fd = open_ns_fd(req.anchor_pid, "uts") catch {
+        err => {
+            close_quiet(mnt_fd)
+            close_quiet(user_fd)
+            fail err
+        }
+    }
+    let pid_fd = open_ns_fd(req.anchor_pid, "pid") catch {
+        err => {
+            close_quiet(uts_fd)
+            close_quiet(mnt_fd)
+            close_quiet(user_fd)
+            fail err
+        }
+    }
+    let net_fd: i32 = -1
+    if !req.network {
+        net_fd = open_ns_fd(req.anchor_pid, "net") catch {
+            err => {
+                close_quiet(pid_fd)
+                close_quiet(uts_fd)
+                close_quiet(mnt_fd)
+                close_quiet(user_fd)
+                fail err
+            }
+        }
+    }
+
+    // Fork a joiner child so the calling host process never leaves host namespaces.
+    let joiner_pid = Linux.fork() catch {
+        e => {
+            close_quiet(net_fd)
+            close_quiet(pid_fd)
+            close_quiet(uts_fd)
+            close_quiet(mnt_fd)
+            close_quiet(user_fd)
+            fail errno_error("fork(joiner)", e)
+        }
+    }
+
+    if joiner_pid == 0 {
+        // Order matters: user namespace first!
+        let _ = Linux.setns(user_fd, CLONE_NEWUSER) catch {
+            std.os.Errno { .. } => {
+                Linux.exit_raw(126)
+                0i32
+            }
+        }
+        let _ = Linux.setns(mnt_fd, CLONE_NEWNS) catch {
+            std.os.Errno { .. } => {
+                Linux.exit_raw(126)
+                0i32
+            }
+        }
+        let _ = Linux.setns(uts_fd, CLONE_NEWUTS) catch {
+            std.os.Errno { .. } => {
+                Linux.exit_raw(126)
+                0i32
+            }
+        }
+        let _ = Linux.setns(pid_fd, CLONE_NEWPID) catch {
+            std.os.Errno { .. } => {
+                Linux.exit_raw(126)
+                0i32
+            }
+        }
+        if net_fd >= 0 {
+            let _ = Linux.setns(net_fd, CLONE_NEWNET) catch {
+                std.os.Errno { .. } => {
+                    Linux.exit_raw(126)
+                    0i32
+                }
+            }
+        }
+        close_quiet(net_fd)
+        close_quiet(pid_fd)
+        close_quiet(uts_fd)
+        close_quiet(mnt_fd)
+        close_quiet(user_fd)
+
+        // Fork again to enter the target PID namespace.
+        let exec_pid = Linux.fork() catch {
+            std.os.Errno { .. } => {
+                Linux.exit_raw(126)
+                0i32
+            }
+        }
+        if exec_pid == 0 {
+            provide { std.mem.Arena } {
+                if !req.workdir.is_empty() {
+                    let cwd = std.ffi.CStr.from_str(req.workdir) catch {
+                        std.Malformed { .. } => {
+                            Linux.exit_raw(126)
+                            c""
+                        }
+                    }
+                    let _ = Linux.chdir(cwd) catch {
+                        std.os.Errno { .. } => {
+                            Linux.exit_raw(126)
+                            0i32
+                        }
+                    }
+                }
+
+                let resolved = resolve_program_in_env(req.program, req.env)
+                let cprog = std.ffi.CStr.from_str(resolved) catch {
+                    std.Malformed { .. } => {
+                        Linux.exit_raw(127)
+                        c""
+                    }
+                }
+                let argv: Vec<u64> = []
+                let carg0 = std.ffi.CStr.from_str(req.program) catch { std.Malformed { .. } => c"" }
+                argv.push(std.ffi.CStr.as_ptr(carg0))
+                for a in req.args {
+                    let ca = std.ffi.CStr.from_str(a) catch { std.Malformed { .. } => c"" }
+                    argv.push(std.ffi.CStr.as_ptr(ca))
+                }
+                argv.push(0)
+
+                let envp: Vec<u64> = []
+                for e in req.env {
+                    let ce = std.ffi.CStr.from_str(e) catch { std.Malformed { .. } => c"" }
+                    envp.push(std.ffi.CStr.as_ptr(ce))
+                }
+                envp.push(0)
+
+                defer keep(argv)
+                defer keep(envp)
+                let _ = Linux.execve(cprog, argv, envp) catch { std.os.Errno { .. } => 0i32 }
+                Linux.exit_raw(127)
+            }
+        }
+
+        let child_status = waitpid_blocking(exec_pid) catch {
+            Error { .. } => {
+                Linux.exit_raw(126)
+                0
+            }
+        }
+        let code = wait_status_to_exit_code(child_status)
+        Linux.exit_raw(code.to_i32())
+    }
+
+    close_quiet(net_fd)
+    close_quiet(pid_fd)
+    close_quiet(uts_fd)
+    close_quiet(mnt_fd)
+    close_quiet(user_fd)
+
+    let joiner_status = waitpid_blocking(joiner_pid)?
+    wait_status_to_exit_code(joiner_status)
+}

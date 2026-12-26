@@ -1,0 +1,572 @@
+namespace linux_ns
+
+priv fn bind_mount_impl(src: str, dst: str, recursive: bool, read_only: bool) needs { Linux } fails { Error } {
+    provide { std.mem.Arena } {
+        let csrc = cstr_or_err(src)?
+        let cdst = cstr_or_err(dst)?
+        let base_flags = if recursive { MS_BIND | MS_REC } else { MS_BIND }
+        let _ = Linux.mount(.Some(csrc), cdst, .None, std.ffi.CULong.from_u64(base_flags), .None) catch {
+            e => fail errno_error("bind_mount($src -> $dst)", e)
+        }
+        if read_only {
+            let ro_flags = base_flags | MS_REMOUNT | MS_RDONLY
+            let res = try Linux.mount(.None, cdst, .None, std.ffi.CULong.from_u64(ro_flags), .None)
+            if res.is_err() {
+                // In unprivileged user namespaces, kernel requires preserving locked flags (nodev/nosuid/relatime/noatime).
+                let fallback1 = try Linux.mount(
+                    .None,
+                    cdst,
+                    .None,
+                    std.ffi.CULong.from_u64(ro_flags | MS_NOSUID | MS_NODEV | MS_RELATIME),
+                    .None,
+                )
+                if fallback1.is_err() {
+                    let _ = Linux.mount(
+                        .None,
+                        cdst,
+                        .None,
+                        std.ffi.CULong.from_u64(ro_flags | MS_NOSUID | MS_NODEV | MS_NOATIME),
+                        .None,
+                    ) catch { std.os.Errno { .. } => 0i32 }
+                }
+            }
+        }
+    }
+}
+
+priv fn mount_fs(
+    source: str,
+    target: str,
+    fstype: str,
+    flags: u64,
+    data: Option<str>,
+) needs { Linux } fails { Error } {
+    provide { std.mem.Arena } {
+        let csrc = cstr_or_err(source)?
+        let ctgt = cstr_or_err(target)?
+        let cfs = cstr_or_err(fstype)?
+        let cdata: Option<std.ffi.CStr> = if data is .Some(d) {
+            .Some(cstr_or_err(d)?)
+        } else {
+            .None
+        }
+        let _ = Linux.mount(.Some(csrc), ctgt, .Some(cfs), std.ffi.CULong.from_u64(flags), cdata) catch {
+            e => fail errno_error("mount($fstype -> $target)", e)
+        }
+    }
+}
+
+priv fn create_symlink(target: str, linkpath: str) needs { Linux } fails { Error } {
+    provide { std.mem.Arena } {
+        let ctgt = cstr_or_err(target)?
+        let clink = cstr_or_err(linkpath)?
+        let _ = Linux.unlink(clink) catch { std.os.Errno { .. } => 0i32 }
+        let _ = Linux.symlink(ctgt, clink) catch {
+            e => fail errno_error("symlink($linkpath -> $target)", e)
+        }
+    }
+}
+
+priv fn setup_dev(merged: str, gui: bool) needs { Linux } fails { Error } {
+    let dev_dir = std.path.join(merged, "dev")
+    mkdir_p(dev_dir, 0o755)?
+    mount_fs("tmpfs", dev_dir, "tmpfs", MS_NOSUID | MS_NOEXEC, .Some("mode=755,size=65536k"))?
+
+    let nodes: Vec<str> = ["null", "zero", "full", "random", "urandom", "tty"]
+    for node in nodes {
+        let host_node = "/dev/$node"
+        let guest_node = "$dev_dir/$node"
+        if stat_path_kind(host_node)? == 2 {
+            touch_file(guest_node)?
+            bind_mount_impl(host_node, guest_node, false, false)?
+        }
+    }
+
+    let pts_dir = "$dev_dir/pts"
+    mkdir_p(pts_dir, 0o755)?
+    let pts_res = try mount_fs("devpts", pts_dir, "devpts", MS_NOSUID | MS_NOEXEC, .Some("newinstance,ptmxmode=0666,mode=0620"))
+    if pts_res.is_err() {
+        mount_fs("devpts", pts_dir, "devpts", MS_NOSUID | MS_NOEXEC, .Some("newinstance,ptmxmode=0666"))?
+    }
+
+    create_symlink("pts/ptmx", "$dev_dir/ptmx")?
+    create_symlink("/proc/self/fd", "$dev_dir/fd")?
+    create_symlink("/proc/self/fd/0", "$dev_dir/stdin")?
+    create_symlink("/proc/self/fd/1", "$dev_dir/stdout")?
+    create_symlink("/proc/self/fd/2", "$dev_dir/stderr")?
+
+    let shm_dir = "$dev_dir/shm"
+    mkdir_p(shm_dir, 0o1777)?
+    mount_fs("tmpfs", shm_dir, "tmpfs", MS_NOSUID | MS_NODEV, .Some("mode=1777"))?
+
+    if gui && stat_path_kind("/dev/dri")? == 1 {
+        let dri_dir = "$dev_dir/dri"
+        mkdir_p(dri_dir, 0o755)?
+        bind_mount_impl("/dev/dri", dri_dir, true, false)?
+    }
+}
+
+priv fn join_guest(merged: str, guest_abs: str) -> str {
+    let trimmed = if guest_abs.starts_with("/") {
+        guest_abs[1..guest_abs.len()].clone()
+    } else {
+        guest_abs.clone()
+    }
+    std.path.join(merged, trimmed)
+}
+
+priv fn anchor_pid1_setup(session_dir: str, cfg: AnchorConfig) needs { Linux } fails { Error } {
+    // 1. Hostname + private mount propagation
+    let hbytes = std.bytes.of_str(cfg.hostname)
+    let _ = Linux.sethostname(hbytes, std.ffi.CSize.from_u64(hbytes.len())) catch {
+        e => fail errno_error("sethostname", e)
+    }
+    let _ = Linux.mount(.None, c"/", .None, std.ffi.CULong.from_u64(MS_REC | MS_PRIVATE), .None) catch {
+        e => fail errno_error("mount(MS_PRIVATE)", e)
+    }
+
+    // 2. OverlayFS onto <session_dir>/merged
+    let upper = std.path.join(session_dir, "upper")
+    let ovl_work = std.path.join(session_dir, "ovl_work")
+    let merged = std.path.join(session_dir, "merged")
+    mkdir_p(upper, 0o755)?
+    mkdir_p(ovl_work, 0o755)?
+    mkdir_p(merged, 0o755)?
+
+    let rootfs = cfg.rootfs_path
+    let ovl_opts = "lowerdir=$rootfs,upperdir=$upper,workdir=$ovl_work"
+    mount_fs("overlay", merged, "overlay", 0, .Some(ovl_opts))?
+
+    // 3. tmpfs on /tmp and /run BEFORE work/cache/user/gui mounts
+    let tmp_dir = std.path.join(merged, "tmp")
+    mkdir_p(tmp_dir, 0o1777)?
+    mount_fs("tmpfs", tmp_dir, "tmpfs", MS_NOSUID | MS_NODEV, .Some("mode=1777"))?
+
+    let run_dir = std.path.join(merged, "run")
+    mkdir_p(run_dir, 0o755)?
+    mount_fs("tmpfs", run_dir, "tmpfs", MS_NOSUID | MS_NODEV, .Some("mode=755"))?
+
+    // 4. Minimal /dev
+    setup_dev(merged, cfg.gui)?
+
+    // 5. Read-only /nix/store
+    if stat_path_kind("/nix/store")? == 1 {
+        let nix_store_dst = std.path.join(merged, "nix/store")
+        mkdir_p(nix_store_dst, 0o755)?
+        bind_mount_impl("/nix/store", nix_store_dst, true, true)?
+    }
+
+    // 6. Host work/ -> guest workdir
+    let work_dst = join_guest(merged, cfg.workdir_guest)
+    mkdir_p(work_dst, 0o755)?
+    bind_mount_impl(cfg.workdir_host, work_dst, false, false)?
+
+    // 7. Persistent caches
+    for c in cfg.caches {
+        let dst = join_guest(merged, c.guest_path)
+        mkdir_p(dst, 0o755)?
+        bind_mount_impl(c.host_path, dst, false, c.read_only)?
+    }
+
+    // 8. Explicit host mounts (dir, regular file, or socket)
+    for m in cfg.mounts {
+        let kind = stat_path_kind(m.host_path)?
+        let dst = join_guest(merged, m.guest_path)
+        if kind == 1 {
+            mkdir_p(dst, 0o755)?
+        } else if kind == 2 {
+            touch_file(dst)?
+        } else {
+            let hp = m.host_path
+            fail Error { code: std.os.ENOENT, msg: "mount host path missing: $hp" }
+        }
+        bind_mount_impl(m.host_path, dst, false, m.read_only)?
+    }
+
+    // 9. Optional Wayland GUI socket
+    if cfg.gui {
+        if cfg.wayland_host_sock is .Some(ws) {
+            if !ws.is_empty() && stat_path_kind(ws)? == 2 {
+                let wayland_dst = std.path.join(merged, "run/venesection-wayland")
+                touch_file(wayland_dst)?
+                bind_mount_impl(ws, wayland_dst, false, false)?
+            }
+        }
+    }
+
+    // 10. Optional /etc/resolv.conf when network is enabled
+    if cfg.network && stat_path_kind("/etc/resolv.conf")? == 2 {
+        let resolv_dst = std.path.join(merged, "etc/resolv.conf")
+        provide { std.mem.Arena } {
+            let cresolv = cstr_or_err(resolv_dst)?
+            let _ = Linux.unlink(cresolv) catch { std.os.Errno { .. } => 0i32 }
+        }
+        touch_file(resolv_dst)?
+        bind_mount_impl("/etc/resolv.conf", resolv_dst, false, true)?
+    }
+
+    // 11. Mount /proc for the new PID namespace BEFORE pivot_root/umount2 so the kernel's
+    //     unprivileged fs_fully_visible(proc) check sees the parent's unmasked /proc.
+    let proc_dst = std.path.join(merged, "proc")
+    mkdir_p(proc_dst, 0o555)?
+    mount_fs("proc", proc_dst, "proc", MS_NOSUID | MS_NOEXEC | MS_NODEV, .None)?
+
+    // 12. pivot_root(".", ".") + umount2(".", MNT_DETACH) + chdir("/")
+    provide { std.mem.Arena } {
+        let cmerged = cstr_or_err(merged)?
+        let _ = Linux.chdir(cmerged) catch {
+            e => fail errno_error("chdir($merged)", e)
+        }
+        let _ = Linux.pivot_root_sys(std.ffi.CLong.from_i64(SYS_PIVOT_ROOT), c".", c".") catch {
+            e => fail errno_error("pivot_root", e)
+        }
+        let _ = Linux.umount2(c".", MNT_DETACH) catch {
+            e => fail errno_error("umount2(.)", e)
+        }
+        let _ = Linux.chdir(c"/") catch {
+            e => fail errno_error("chdir(/)", e)
+        }
+    }
+}
+
+priv fn anchor_control_loop(sock_fd: i32) needs { Linux } {
+    let pfd = Vec.filled<u8>(8, 0u8)
+    let st = Vec.filled<i32>(1, 0)
+    let req_buf = Vec.filled<u8>(64, 0u8)
+    let req_len = req_buf.len()
+    let pong = std.bytes.of_str("PONG\n")
+    let ok_msg = std.bytes.of_str("OK\n")
+
+    while true {
+        // Reap any exited descendant processes.
+        while true {
+            let reaped = try Linux.waitpid(-1, mut st, WNOHANG)
+            if reaped is .Ok(pid) {
+                if pid <= 0 {
+                    break
+                }
+            } else {
+                break
+            }
+        }
+
+        put_i32_le(mut pfd, 0, sock_fd)
+        put_i16_le(mut pfd, 4, POLLIN)
+        put_i16_le(mut pfd, 6, 0)
+        let ready = try Linux.poll(mut pfd, std.ffi.CNfds.from_u64(1), 250)
+        if ready is .Ok(n) {
+            if n <= 0 {
+                continue
+            }
+        } else {
+            continue
+        }
+
+        let conn_res = try Linux.accept(sock_fd, .None, .None)
+        if conn_res is .Ok(conn) {
+            if conn >= 0 {
+                let got_res = try Linux.read(conn, mut req_buf, std.ffi.CSize.from_u64(req_len))
+                if got_res is .Ok(got_sz) {
+                    let got = std.ffi.CSsize.to_i64(got_sz)
+                    if got > 0 {
+                        let cmd_res = try std.text.from_utf8_slice(req_buf[0..got.to_u64()])
+                        if cmd_res is .Ok(cmd) {
+                            if cmd.starts_with("PING") {
+                                let _ = try_write_all_fd(conn, pong)
+                            } else if cmd.starts_with("SHUTDOWN") {
+                                let _ = try_write_all_fd(conn, ok_msg)
+                                close_quiet(conn)
+                                close_quiet(sock_fd)
+                                Linux.exit_raw(0)
+                            }
+                        }
+                    }
+                }
+                close_quiet(conn)
+            }
+        }
+    }
+}
+
+pub fn run_anchor_main(session_dir: str, config: AnchorConfig, ready_fd: i32) -> u8 needs { Linux } fails { Error } {
+    let host_uid = Linux.getuid()
+    let host_gid = Linux.getgid()
+
+    // Bind host-visible control socket BEFORE unshare/pivot_root.
+    let sock_path = std.path.join(session_dir, "anchor.sock")
+    let sock_addr = make_sockaddr_un(sock_path)?
+    let sock_fd: i32 = -1
+    provide { std.mem.Arena } {
+        let csock = cstr_or_err(sock_path)?
+        let _ = Linux.unlink(csock) catch { std.os.Errno { .. } => 0i32 }
+    }
+    sock_fd = Linux.socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0) catch {
+        e => fail errno_error("socket(AF_UNIX)", e)
+    }
+    let _ = Linux.bind(sock_fd, sock_addr, SOCKADDR_UN_SIZE.to_u32()) catch {
+        e => {
+            close_quiet(sock_fd)
+            fail errno_error("bind($sock_path)", e)
+        }
+    }
+    let _ = Linux.listen(sock_fd, 16) catch {
+        e => {
+            close_quiet(sock_fd)
+            fail errno_error("listen($sock_path)", e)
+        }
+    }
+    defer keep(sock_addr)
+
+    // Unshare user + PID (+ optional net) first; PID-1 child unshares mnt + uts after fork
+    // so the intermediate parent keeps host /proc to read the child's host start_ticks.
+    let ns_flags = CLONE_NEWUSER | CLONE_NEWPID
+    if !config.network {
+        ns_flags = ns_flags | CLONE_NEWNET
+    }
+    let _ = Linux.unshare(ns_flags) catch {
+        e => {
+            close_quiet(sock_fd)
+            fail errno_error("unshare", e)
+        }
+    }
+
+    // Map root (0) inside userns to current host uid/gid
+    write_file_raw("/proc/self/setgroups", "deny")?
+    write_file_raw("/proc/self/uid_map", "0 $host_uid 1\n")?
+    write_file_raw("/proc/self/gid_map", "0 $host_gid 1\n")?
+
+    let inner_fds = Vec.filled<i32>(2, -1)
+    let _ = Linux.pipe(mut inner_fds) catch {
+        e => {
+            close_quiet(sock_fd)
+            fail errno_error("pipe(inner)", e)
+        }
+    }
+
+    let child_pid = Linux.fork() catch {
+        e => {
+            close_quiet(inner_fds[0])
+            close_quiet(inner_fds[1])
+            close_quiet(sock_fd)
+            fail errno_error("fork(pid1)", e)
+        }
+    }
+
+    if child_pid == 0 {
+        // PID 1 in the new PID namespace: isolate mount and UTS namespaces from parent.
+        close_quiet(inner_fds[0])
+        close_quiet(ready_fd)
+        let unshare_res = try Linux.unshare(CLONE_NEWNS | CLONE_NEWUTS)
+        if unshare_res is .Err(e) {
+            let err = errno_error("unshare(NS|UTS)", e)
+            let m = err.msg
+            let _ = try_write_all_fd(inner_fds[1], std.bytes.of_str("ERR:$m"))
+            close_quiet(inner_fds[1])
+            close_quiet(sock_fd)
+            Linux.exit_raw(1)
+        }
+        let setup_res = try anchor_pid1_setup(session_dir, config)
+        if setup_res is .Err(err) {
+            let err_msg = err.msg
+            let _ = try_write_all_fd(inner_fds[1], std.bytes.of_str("ERR:$err_msg"))
+            close_quiet(inner_fds[1])
+            close_quiet(sock_fd)
+            Linux.exit_raw(1)
+        }
+        let _ = try_write_all_fd(inner_fds[1], std.bytes.of_str("OK"))
+        close_quiet(inner_fds[1])
+        anchor_control_loop(sock_fd)
+        Linux.exit_raw(0)
+        return 0
+    }
+
+    // Intermediate parent: wait for PID-1 readiness, then notify spawner and exit.
+    close_quiet(sock_fd)
+    close_quiet(inner_fds[1])
+    let reply = read_all_fd(inner_fds[0], 4096) catch {
+        err => {
+            close_quiet(inner_fds[0])
+            let _ = Linux.kill(child_pid, SIGKILL) catch { std.os.Errno { .. } => 0i32 }
+            let _ = waitpid_blocking(child_pid) catch { Error { .. } => 0i32 }
+            fail err
+        }
+    }
+    close_quiet(inner_fds[0])
+
+    if reply == "OK" {
+        let ticks = read_proc_start_ticks(child_pid.to_u64())?
+        if ready_fd >= 0 {
+            let msg = "OK:$child_pid:$ticks\n"
+            write_all_fd(ready_fd, std.bytes.of_str(msg))?
+            close_quiet(ready_fd)
+        }
+        return 0
+    }
+
+    let _ = Linux.kill(child_pid, SIGKILL) catch { std.os.Errno { .. } => 0i32 }
+    let _ = waitpid_blocking(child_pid) catch { Error { .. } => 0i32 }
+    let err_detail = if reply.starts_with("ERR:") {
+        reply[4..reply.len()].clone()
+    } else {
+        "anchor PID-1 setup failed: $reply"
+    }
+    if ready_fd >= 0 {
+        let _ = try_write_all_fd(ready_fd, std.bytes.of_str("ERR:$err_detail\n"))
+        close_quiet(ready_fd)
+    }
+    fail Error { code: -1, msg: err_detail }
+}
+
+priv fn parse_anchor_ready_line(line: str) -> AnchorHandle fails { Error } {
+    let trimmed = line.trim()
+    if trimmed.starts_with("ERR:") {
+        let msg = trimmed[4..trimmed.len()].clone()
+        fail Error { code: -1, msg: msg }
+    }
+    if !trimmed.starts_with("OK:") {
+        fail Error { code: -1, msg: "unexpected anchor readiness output: $trimmed" }
+    }
+    let body = trimmed[3..trimmed.len()].clone()
+    let parts = body.split(":")
+    if parts.len() != 2 {
+        fail Error { code: -1, msg: "malformed anchor readiness payload: $trimmed" }
+    }
+    let pid = std.num.parse_u64(parts[0]) catch {
+        std.Malformed { .. } => fail Error { code: -1, msg: "invalid anchor pid" }
+        std.Overflow { .. } => fail Error { code: -1, msg: "anchor pid overflow" }
+    }
+    let ticks = std.num.parse_u64(parts[1]) catch {
+        std.Malformed { .. } => fail Error { code: -1, msg: "invalid anchor ticks" }
+        std.Overflow { .. } => fail Error { code: -1, msg: "anchor ticks overflow" }
+    }
+    AnchorHandle { pid: pid, start_ticks: ticks }
+}
+
+pub fn spawn_anchor(exe_path: str, session_dir: str, cfg_path: str) -> AnchorHandle needs { Linux } fails { Error } {
+    let fds = Vec.filled<i32>(2, -1)
+    let _ = Linux.pipe(mut fds) catch {
+        e => fail errno_error("pipe(ready)", e)
+    }
+    let _ = Linux.fcntl(fds[0], F_SETFD, FD_CLOEXEC) catch {
+        e => {
+            close_quiet(fds[0])
+            close_quiet(fds[1])
+            fail errno_error("fcntl(FD_CLOEXEC)", e)
+        }
+    }
+
+    let pid = Linux.fork() catch {
+        e => {
+            close_quiet(fds[0])
+            close_quiet(fds[1])
+            fail errno_error("fork(spawn_anchor)", e)
+        }
+    }
+
+    if pid == 0 {
+        close_quiet(fds[0])
+        let _ = Linux.setsid() catch { std.os.Errno { .. } => 0i32 }
+        // Redirect stdin/stdout/stderr to /dev/null so parent pipelines never block.
+        provide { std.mem.Arena } {
+            let null_res = try Linux.open(c"/dev/null", O_RDWR, 0)
+            if null_res is .Ok(devnull) {
+                let _ = Linux.dup2(devnull, 0) catch { std.os.Errno { .. } => 0i32 }
+                let _ = Linux.dup2(devnull, 1) catch { std.os.Errno { .. } => 0i32 }
+                let _ = Linux.dup2(devnull, 2) catch { std.os.Errno { .. } => 0i32 }
+                if devnull > 2 {
+                    close_quiet(devnull)
+                }
+            }
+            let ready_fd_str = "${fds[1]}"
+            let cexe = std.ffi.CStr.from_str(exe_path) catch {
+                std.Malformed { .. } => {
+                    let _ = try_write_all_fd(fds[1], std.bytes.of_str("ERR:invalid exe_path\n"))
+                    Linux.exit_raw(127)
+                    c""
+                }
+            }
+            let c_sub = c"__anchor"
+            let c_sdir = std.ffi.CStr.from_str(session_dir) catch { std.Malformed { .. } => c"" }
+            let c_cfg = std.ffi.CStr.from_str(cfg_path) catch { std.Malformed { .. } => c"" }
+            let c_rfd = std.ffi.CStr.from_str(ready_fd_str) catch { std.Malformed { .. } => c"" }
+            let argv: Vec<u64> = [
+                std.ffi.CStr.as_ptr(cexe),
+                std.ffi.CStr.as_ptr(c_sub),
+                std.ffi.CStr.as_ptr(c_sdir),
+                std.ffi.CStr.as_ptr(c_cfg),
+                std.ffi.CStr.as_ptr(c_rfd),
+                0,
+            ]
+            let envp: Vec<u64> = [0]
+            defer keep(argv)
+            defer keep(envp)
+            let _ = Linux.execve(cexe, argv, envp) catch { std.os.Errno { .. } => 0i32 }
+            let _ = try_write_all_fd(fds[1], std.bytes.of_str("ERR:execve __anchor failed\n"))
+            Linux.exit_raw(127)
+        }
+    }
+
+    close_quiet(fds[1])
+    let line = read_all_fd(fds[0], 4096) catch {
+        err => {
+            close_quiet(fds[0])
+            let _ = waitpid_blocking(pid) catch { Error { .. } => 0i32 }
+            fail err
+        }
+    }
+    close_quiet(fds[0])
+    let _ = waitpid_blocking(pid) catch { Error { .. } => 0i32 }
+    parse_anchor_ready_line(line)?
+}
+
+priv fn send_shutdown_sock(sock_path: str) needs { Linux } {
+    let addr = make_sockaddr_un(sock_path) catch { Error { .. } => return }
+    let fd = Linux.socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0) catch { std.os.Errno { .. } => return }
+    defer close_quiet(fd)
+    defer keep(addr)
+    let conn = try Linux.connect(fd, addr, SOCKADDR_UN_SIZE.to_u32())
+    if conn.is_ok() {
+        let _ = try_write_all_fd(fd, std.bytes.of_str("SHUTDOWN\n"))
+    }
+}
+
+pub fn stop_anchor(sock_path: str, pid: u64, start_ticks: u64) needs { Linux } fails { Error } {
+    // PID-reuse guard: never touch a process whose start_ticks do not match.
+    if !is_anchor_alive(pid, start_ticks) {
+        return
+    }
+
+    send_shutdown_sock(sock_path)
+
+    // Wait up to 2s (80 * 25ms) for graceful shutdown.
+    for _ in 0..80 {
+        if !is_anchor_alive(pid, start_ticks) {
+            return
+        }
+        let _ = Linux.usleep(25000)
+    }
+
+    // Re-check start_ticks immediately before SIGKILL.
+    if !is_anchor_alive(pid, start_ticks) {
+        return
+    }
+    let _ = Linux.kill(pid.to_i32(), SIGKILL) catch {
+        e => {
+            if e.code != std.os.ESRCH {
+                fail errno_error("kill(SIGKILL)", e)
+            }
+            0i32
+        }
+    }
+
+    for _ in 0..80 {
+        if !is_anchor_alive(pid, start_ticks) {
+            return
+        }
+        let _ = Linux.usleep(25000)
+    }
+
+    if is_anchor_alive(pid, start_ticks) {
+        fail Error { code: -1, msg: "anchor pid $pid did not exit after SIGKILL" }
+    }
+}

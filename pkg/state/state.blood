@@ -3,3 +3,327 @@ namespace state
 pub struct Error {
     pub msg: str
 }
+
+pub struct Layout {
+    pub state_dir: str
+    pub cache_dir: str
+}
+
+@derive(std.Json)
+pub struct SessionRecord {
+    pub id: str
+    pub name: str
+    pub env_id: str
+    pub conf_path: str
+    pub rootfs_path: str
+    pub workdir_guest: str
+    pub workdir_host: str
+    pub hostname: str
+    pub shell: str
+    pub network: bool
+    pub gui: bool
+    pub anchor_pid: u64
+    pub anchor_start_ticks: u64
+    pub created_at: u64
+    pub env_keys: Vec<str>
+    pub env_vals: Vec<str>
+    pub cache_keys: Vec<str>
+}
+
+@derive(std.Json)
+pub struct CacheMeta {
+    pub key: str
+    pub name: str
+    pub scope: str
+    pub project: str
+    pub target: str
+    pub ttl_secs: i64
+    pub created_at: u64
+    pub last_used_at: u64
+}
+
+@derive(std.Json)
+pub struct GcRootMeta {
+    pub env_id: str
+    pub store_path: str
+    pub ttl_secs: i64
+    pub created_at: u64
+    pub last_used_at: u64
+}
+
+priv fn non_empty_opt(v: Option<str>) -> Option<str> {
+    if v is .Some(s) {
+        if !s.is_empty() {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+pub fn resolve_layout(
+    env_state: Option<str>,
+    env_cache: Option<str>,
+    xdg_state: Option<str>,
+    xdg_cache: Option<str>,
+    home: str,
+) -> Layout {
+    let state_dir = if non_empty_opt(env_state) is .Some(s) {
+        s
+    } else if non_empty_opt(xdg_state) is .Some(x) {
+        std.path.join(x, "venesection")
+    } else {
+        std.path.join(home, ".local/state/venesection")
+    }
+
+    let cache_dir = if non_empty_opt(env_cache) is .Some(c) {
+        c
+    } else if non_empty_opt(xdg_cache) is .Some(x) {
+        std.path.join(x, "venesection")
+    } else {
+        std.path.join(home, ".cache/venesection")
+    }
+
+    Layout {
+        state_dir: state_dir
+        cache_dir: cache_dir
+    }
+}
+
+pub fn session_dir(layout: Layout, session_id: str) -> str {
+    std.path.join(std.path.join(layout.state_dir, "sessions"), session_id)
+}
+
+pub fn session_work_dir(layout: Layout, session_id: str) -> str {
+    std.path.join(session_dir(layout, session_id), "work")
+}
+
+pub fn session_json_path(layout: Layout, session_id: str) -> str {
+    std.path.join(session_dir(layout, session_id), "session.json")
+}
+
+pub fn session_sock_path(layout: Layout, session_id: str) -> str {
+    std.path.join(session_dir(layout, session_id), "anchor.sock")
+}
+
+pub fn build_dir(layout: Layout, env_id: str) -> str {
+    std.path.join(std.path.join(layout.cache_dir, "builds"), env_id)
+}
+
+pub fn gc_root_path(layout: Layout, env_id: str) -> str {
+    std.path.join(std.path.join(layout.cache_dir, "gc-roots"), env_id)
+}
+
+pub fn cache_key(project: str, scope: str, name: str) -> str {
+    if scope == "shared" {
+        return "shared/$name"
+    }
+    "project/$project/$name"
+}
+
+pub fn cache_data_dir(layout: Layout, key: str) -> str {
+    std.path.join(std.path.join(layout.cache_dir, "caches"), key)
+}
+
+pub fn cache_meta_path(layout: Layout, key: str) -> str {
+    let base = cache_data_dir(layout, key)
+    "$base.meta.json"
+}
+
+pub fn merge_shared_ttl(existing_secs: i64, incoming_secs: i64) -> i64 {
+    if existing_secs < 0 || incoming_secs < 0 {
+        return -1
+    }
+    if existing_secs >= incoming_secs {
+        existing_secs
+    } else {
+        incoming_secs
+    }
+}
+
+pub fn is_expired(ttl_secs: i64, last_used_at: u64, now: u64) -> bool {
+    if ttl_secs < 0 {
+        return false
+    }
+    if now < last_used_at {
+        return false
+    }
+    (now - last_used_at) > ttl_secs.to_u64()
+}
+
+pub fn parse_proc_stat_start_ticks(stat_line: str) -> u64 fails { Error } {
+    // Field 2 is `(comm)` and may contain spaces or nested `)` characters.
+    // Find the LAST `)` so field 3 (`state`) starts immediately after it.
+    let len = stat_line.len()
+    let found = false
+    let rparen_idx: u64 = 0
+    for i in 0..len {
+        let idx = len - 1 - i
+        if stat_line.byte(idx) == 41u8 {
+            rparen_idx = idx
+            found = true
+            break
+        }
+    }
+    if !found {
+        fail Error { msg: "malformed /proc/stat: missing closing paren" }
+    }
+
+    // Parse whitespace-separated tokens after `)`; field 22 is index 19 (0-based from field 3).
+    let pos = rparen_idx + 1
+    let field_idx: u64 = 0
+    while pos < len {
+        // Skip ASCII whitespace
+        while pos < len {
+            let b = stat_line.byte(pos)
+            if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+                pos += 1
+            } else {
+                break
+            }
+        }
+        if pos >= len {
+            break
+        }
+        let start = pos
+        while pos < len {
+            let b = stat_line.byte(pos)
+            if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+                break
+            }
+            pos += 1
+        }
+        if field_idx == 19 {
+            let tok = stat_line[start..pos].clone()
+            let ticks = std.num.parse_u64(tok) catch {
+                std.Malformed { .. } => fail Error { msg: "malformed starttime field in /proc/stat: $tok" }
+                std.Overflow { .. } => fail Error { msg: "overflow in starttime field in /proc/stat: $tok" }
+            }
+            return ticks
+        }
+        field_idx += 1
+    }
+
+    fail Error { msg: "malformed /proc/stat: fewer than 22 fields" }
+}
+
+priv fn join_session_ids(ids: Vec<str>) -> str {
+    std.text.join(ids, ", ")
+}
+
+pub fn select_session(
+    sessions: Vec<SessionRecord>,
+    alive_flags: Vec<bool>,
+    requested: Option<str>,
+    local_project: Option<str>,
+) -> SessionRecord fails { Error } {
+    if sessions.len() != alive_flags.len() {
+        fail Error { msg: "sessions and alive_flags length mismatch" }
+    }
+
+    if non_empty_opt(requested) is .Some(req) {
+        // 1. Exact ID match (including dead sessions so `down` can clean them up).
+        for i in 0..sessions.len() {
+            if sessions[i].id == req {
+                return sessions[i].clone()
+            }
+        }
+        // 2. Exact name match (prefer live sessions if multiple share the same name).
+        let live_matches: Vec<u64> = []
+        let any_matches: Vec<u64> = []
+        for i in 0..sessions.len() {
+            if sessions[i].name == req {
+                any_matches.push(i)
+                if alive_flags[i] {
+                    live_matches.push(i)
+                }
+            }
+        }
+        if live_matches.len() == 1 {
+            return sessions[live_matches[0]].clone()
+        }
+        if live_matches.len() > 1 {
+            let ids: Vec<str> = []
+            for idx in live_matches {
+                ids.push(sessions[idx].id.clone())
+            }
+            let joined = join_session_ids(ids)
+            fail Error { msg: "multiple live sessions named '$req': $joined" }
+        }
+        if any_matches.len() == 1 {
+            return sessions[any_matches[0]].clone()
+        }
+        if any_matches.len() > 1 {
+            let ids: Vec<str> = []
+            for idx in any_matches {
+                ids.push(sessions[idx].id.clone())
+            }
+            let joined = join_session_ids(ids)
+            fail Error { msg: "multiple sessions named '$req': $joined" }
+        }
+        fail Error { msg: "session not found: $req" }
+    }
+
+    // No explicit session requested: consider only live sessions.
+    let live_indices: Vec<u64> = []
+    for i in 0..sessions.len() {
+        if alive_flags[i] {
+            live_indices.push(i)
+        }
+    }
+
+    if live_indices.len() == 0 {
+        fail Error { msg: "no active sessions" }
+    }
+    if live_indices.len() == 1 {
+        return sessions[live_indices[0]].clone()
+    }
+
+    if non_empty_opt(local_project) is .Some(proj) {
+        let proj_matches: Vec<u64> = []
+        for idx in live_indices {
+            if sessions[idx].name == proj {
+                proj_matches.push(idx)
+            }
+        }
+        if proj_matches.len() == 1 {
+            return sessions[proj_matches[0]].clone()
+        }
+    }
+
+    let ids: Vec<str> = []
+    for idx in live_indices {
+        ids.push(sessions[idx].id.clone())
+    }
+    let joined = join_session_ids(ids)
+    fail Error { msg: "multiple active sessions ($joined); specify one explicitly" }
+}
+
+pub fn encode_session(rec: SessionRecord) -> str {
+    std.json.encode(rec)
+}
+
+pub fn decode_session(text: str) -> SessionRecord fails { Error } {
+    std.json.decode<SessionRecord>(text) catch {
+        std.json.Bad { .. } => fail Error { msg: "invalid session.json" }
+    }
+}
+
+pub fn encode_cache_meta(m: CacheMeta) -> str {
+    std.json.encode(m)
+}
+
+pub fn decode_cache_meta(text: str) -> CacheMeta fails { Error } {
+    std.json.decode<CacheMeta>(text) catch {
+        std.json.Bad { .. } => fail Error { msg: "invalid cache meta json" }
+    }
+}
+
+pub fn encode_gc_meta(m: GcRootMeta) -> str {
+    std.json.encode(m)
+}
+
+pub fn decode_gc_meta(text: str) -> GcRootMeta fails { Error } {
+    std.json.decode<GcRootMeta>(text) catch {
+        std.json.Bad { .. } => fail Error { msg: "invalid gc-root meta json" }
+    }
+}

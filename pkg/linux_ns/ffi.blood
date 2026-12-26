@@ -1,0 +1,324 @@
+namespace linux_ns
+
+// Linux x86_64 constants verified against kernel headers.
+pub const CLONE_NEWNS: i32 = 0x20000
+pub const CLONE_NEWUTS: i32 = 0x4000000
+pub const CLONE_NEWUSER: i32 = 0x10000000
+pub const CLONE_NEWPID: i32 = 0x20000000
+pub const CLONE_NEWNET: i32 = 0x40000000
+
+pub const MS_RDONLY: u64 = 0x1
+pub const MS_NOSUID: u64 = 0x2
+pub const MS_NODEV: u64 = 0x4
+pub const MS_NOEXEC: u64 = 0x8
+pub const MS_REMOUNT: u64 = 0x20
+pub const MS_BIND: u64 = 0x1000
+pub const MS_REC: u64 = 0x4000
+pub const MS_PRIVATE: u64 = 0x40000
+pub const MS_NOATIME: u64 = 0x400
+pub const MS_RELATIME: u64 = 0x200000
+
+pub const MNT_DETACH: i32 = 2
+pub const SYS_PIVOT_ROOT: i64 = 155
+pub const SYS_GETDENTS64: i64 = 217
+
+pub const O_RDONLY: i32 = 0
+pub const O_WRONLY: i32 = 1
+pub const O_RDWR: i32 = 2
+pub const O_CREAT: i32 = 64
+pub const O_TRUNC: i32 = 512
+pub const O_NONBLOCK: i32 = 2048
+pub const O_DIRECTORY: i32 = 65536
+pub const O_NOFOLLOW: i32 = 131072
+pub const O_CLOEXEC: i32 = 524288
+
+pub const S_IFMT: u32 = 0o170000
+pub const S_IFDIR: u32 = 0o040000
+pub const S_IFLNK: u32 = 0o120000
+pub const S_IFREG: u32 = 0o100000
+
+pub const AF_UNIX: i32 = 1
+pub const SOCK_STREAM: i32 = 1
+pub const SOCK_NONBLOCK: i32 = 2048
+pub const SOCK_CLOEXEC: i32 = 524288
+
+pub const PR_SET_PDEATHSIG: i32 = 1
+pub const WNOHANG: i32 = 1
+pub const SIGKILL: i32 = 9
+pub const SIGTERM: i32 = 15
+pub const F_SETFD: i32 = 2
+pub const FD_CLOEXEC: i32 = 1
+pub const POLLIN: i16 = 1
+
+pub const STAT_BUF_SIZE: u64 = 144
+pub const STAT_MODE_OFF: u64 = 24
+pub const DIRENT_RECLEN_OFF: u64 = 16
+pub const DIRENT_NAME_OFF: u64 = 19
+pub const SOCKADDR_UN_SIZE: u64 = 110
+pub const SOCKADDR_UN_PATH_MAX: u64 = 107
+
+pub shareable extern service Linux {
+    fn unshare(flags: i32) -> i32 fails { std.os.Errno } = "unshare"
+    fn setns(fd: i32, nstype: i32) -> i32 fails { std.os.Errno } = "setns"
+    fn mount(
+        source: Option<std.ffi.CStr>,
+        target: std.ffi.CStr,
+        fstype: Option<std.ffi.CStr>,
+        flags: std.ffi.CULong,
+        data: Option<std.ffi.CStr>,
+    ) -> i32 fails { std.os.Errno } = "mount"
+    fn umount2(target: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "umount2"
+    fn pivot_root_sys(nr: std.ffi.CLong, new_root: std.ffi.CStr, put_old: std.ffi.CStr) -> std.ffi.CLong fails { std.os.Errno } = "syscall"
+    fn getdents64_sys(nr: std.ffi.CLong, fd: i32, @ptr mut buf: [u8], count: std.ffi.CSize) -> std.ffi.CLong fails { std.os.Errno } = "syscall"
+    fn sethostname(@ptr name: [u8], len: std.ffi.CSize) -> i32 fails { std.os.Errno } = "sethostname"
+    fn chdir(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "chdir"
+    fn getuid() -> u32 = "getuid"
+    fn getgid() -> u32 = "getgid"
+    fn getpid() -> i32 = "getpid"
+    fn fork() -> i32 fails { std.os.Errno } = "fork"
+    fn waitpid(pid: i32, @ptr mut status: [i32], options: i32) -> i32 fails { std.os.Errno } = "waitpid"
+    fn execve(path: std.ffi.CStr, @ptr argv: [u64], @ptr envp: [u64]) -> i32 fails { std.os.Errno } = "execve"
+    fn kill(pid: i32, sig: i32) -> i32 fails { std.os.Errno } = "kill"
+    fn prctl(option: i32, arg2: std.ffi.CULong, arg3: std.ffi.CULong, arg4: std.ffi.CULong, arg5: std.ffi.CULong) -> i32 fails { std.os.Errno } = "prctl"
+    fn setsid() -> i32 fails { std.os.Errno } = "setsid"
+    fn exit_raw(status: i32) = "_exit"
+    fn open(path: std.ffi.CStr, flags: i32, mode: u32) -> i32 fails { std.os.Errno } = "open"
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close"
+    fn read(fd: i32, @ptr mut buf: [u8], count: std.ffi.CSize) -> std.ffi.CSsize fails { std.os.Errno } = "read"
+    fn write(fd: i32, @ptr buf: [u8], count: std.ffi.CSize) -> std.ffi.CSsize fails { std.os.Errno } = "write"
+    fn pipe(@ptr mut fds: [i32]) -> i32 fails { std.os.Errno } = "pipe"
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket"
+    fn bind(fd: i32, @ptr addr: [u8], addrlen: u32) -> i32 fails { std.os.Errno } = "bind"
+    fn listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen"
+    fn accept(fd: i32, addr: Option<std.ffi.MutPtr<u8>>, addrlen: Option<std.ffi.MutPtr<u32>>) -> i32 fails { std.os.Errno } = "accept"
+    fn connect(fd: i32, @ptr addr: [u8], addrlen: u32) -> i32 fails { std.os.Errno } = "connect"
+    fn poll(@ptr mut fds: [u8], nfds: std.ffi.CNfds, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn usleep(usec: u32) -> i32 = "usleep"
+    fn lstat(path: std.ffi.CStr, @ptr mut buf: [u8]) -> i32 fails { std.os.Errno } = "lstat"
+    fn stat(path: std.ffi.CStr, @ptr mut buf: [u8]) -> i32 fails { std.os.Errno } = "stat"
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod"
+    fn mkdir(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mkdir"
+    fn symlink(target: std.ffi.CStr, linkpath: std.ffi.CStr) -> i32 fails { std.os.Errno } = "symlink"
+    fn unlink(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "unlink"
+    fn rmdir(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "rmdir"
+    fn dup2(oldfd: i32, newfd: i32) -> i32 fails { std.os.Errno } = "dup2"
+    fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32 fails { std.os.Errno } = "fcntl"
+}
+
+priv fn keep<T>(_v: T) {}
+
+priv fn errno_error(op: str, e: std.os.Errno) -> Error {
+    let name = e.name()
+    let detail = e.message()
+    Error {
+        code: e.code
+        msg: "$op failed ($name): $detail"
+    }
+}
+
+priv fn cstr_or_err(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { Error } {
+    std.ffi.CStr.from_str(s) catch {
+        std.Malformed { .. } => fail Error { code: -1, msg: "invalid NUL byte in path/string" }
+    }
+}
+
+priv fn read_u16_le(buf: [u8], off: u64) -> u16 {
+    let b0 = buf[off].to_u16()
+    let b1 = buf[off + 1].to_u16()
+    b0 | (b1 << 8)
+}
+
+priv fn read_u32_le(buf: [u8], off: u64) -> u32 {
+    let b0 = buf[off].to_u32()
+    let b1 = buf[off + 1].to_u32()
+    let b2 = buf[off + 2].to_u32()
+    let b3 = buf[off + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv fn put_i32_le(mut buf: [u8], off: u64, val: i32) {
+    let u = val.to_u32()
+    buf[off] = (u & 0xff).to_u8()
+    buf[off + 1] = ((u >> 8) & 0xff).to_u8()
+    buf[off + 2] = ((u >> 16) & 0xff).to_u8()
+    buf[off + 3] = ((u >> 24) & 0xff).to_u8()
+}
+
+priv fn put_i16_le(mut buf: [u8], off: u64, val: i16) {
+    let u = val.to_u16()
+    buf[off] = (u & 0xff).to_u8()
+    buf[off + 1] = ((u >> 8) & 0xff).to_u8()
+}
+
+priv fn close_quiet(fd: i32) needs { Linux } {
+    if fd >= 0 {
+        let _ = Linux.close(fd) catch { std.os.Errno { .. } => 0i32 }
+    }
+}
+
+priv fn write_all_fd(fd: i32, data: [u8]) needs { Linux } fails { Error } {
+    let total = data.len()
+    let off: u64 = 0
+    while off < total {
+        let slice = data[off..total]
+        let n = Linux.write(fd, slice, std.ffi.CSize.from_u64(slice.len())) catch {
+            e => {
+                if e.code == std.os.EINTR {
+                    continue
+                }
+                fail errno_error("write", e)
+            }
+        }
+        let wrote = std.ffi.CSsize.to_i64(n)
+        if wrote <= 0 {
+            fail Error { code: -1, msg: "write returned 0 bytes" }
+        }
+        off += wrote.to_u64()
+    }
+}
+
+priv fn try_write_all_fd(fd: i32, data: [u8]) -> bool needs { Linux } {
+    let res = try write_all_fd(fd, data)
+    res.is_ok()
+}
+
+priv fn read_all_fd(fd: i32, max_bytes: u64) -> str needs { Linux } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let chunk = Vec.filled<u8>(4096, 0u8)
+    let chunk_len = chunk.len()
+    while out.len() < max_bytes {
+        let n = Linux.read(fd, mut chunk, std.ffi.CSize.from_u64(chunk_len)) catch {
+            e => {
+                if e.code == std.os.EINTR {
+                    continue
+                }
+                fail errno_error("read", e)
+            }
+        }
+        let got = std.ffi.CSsize.to_i64(n)
+        if got <= 0 {
+            break
+        }
+        let take = got.to_u64()
+        out.push_bytes(chunk[0..take])
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => fail Error { code: -1, msg: "non-UTF-8 data read from fd" }
+    }
+}
+
+priv fn read_file_fd_text(path: str) -> str needs { Linux } fails { Error } {
+    provide { std.mem.Arena } {
+        let cpath = cstr_or_err(path)?
+        let fd = Linux.open(cpath, O_RDONLY | O_CLOEXEC, 0) catch {
+            e => fail errno_error("open($path)", e)
+        }
+        defer close_quiet(fd)
+        read_all_fd(fd, 65536)?
+    }
+}
+
+priv fn write_file_raw(path: str, content: str) needs { Linux } fails { Error } {
+    provide { std.mem.Arena } {
+        let cpath = cstr_or_err(path)?
+        let fd = Linux.open(cpath, O_WRONLY | O_CLOEXEC, 0) catch {
+            e => fail errno_error("open($path)", e)
+        }
+        defer close_quiet(fd)
+        let bytes = std.bytes.of_str(content)
+        write_all_fd(fd, bytes)?
+    }
+}
+
+priv fn make_sockaddr_un(path: str) -> Vec<u8> fails { Error } {
+    let bytes = std.bytes.of_str(path)
+    if bytes.len() == 0 || bytes.len() > SOCKADDR_UN_PATH_MAX {
+        fail Error { code: -1, msg: "unix socket path too long or empty: $path" }
+    }
+    let addr = Vec.filled<u8>(SOCKADDR_UN_SIZE, 0u8)
+    addr[0] = (AF_UNIX & 0xff).to_u8()
+    addr[1] = ((AF_UNIX >> 8) & 0xff).to_u8()
+    for i in 0..bytes.len() {
+        addr[2 + i] = bytes[i]
+    }
+    addr
+}
+
+priv fn mkdir_p(path: str, mode: u32) needs { Linux } fails { Error } {
+    if path.is_empty() || path == "/" {
+        return
+    }
+    let clean = std.path.normalize(path)
+    if clean.is_empty() || clean == "/" {
+        return
+    }
+    let len = clean.len()
+    let pos: u64 = if clean.byte(0) == 47u8 { 1 } else { 0 }
+    provide { std.mem.Arena } {
+        while pos <= len {
+            let next_slash = len
+            for i in pos..len {
+                if clean.byte(i) == 47u8 {
+                    next_slash = i
+                    break
+                }
+            }
+            if next_slash > 0 {
+                let prefix = clean[0..next_slash].clone()
+                let cpref = cstr_or_err(prefix)?
+                let _ = Linux.mkdir(cpref, mode) catch {
+                    e => {
+                        if e.code != std.os.EEXIST {
+                            fail errno_error("mkdir($prefix)", e)
+                        }
+                        0i32
+                    }
+                }
+            }
+            pos = next_slash + 1
+        }
+    }
+}
+
+priv fn touch_file(path: str) needs { Linux } fails { Error } {
+    let parent_res = try std.path.parent(path)
+    if parent_res is .Ok(parent) {
+        if !parent.is_empty() && parent != "/" {
+            mkdir_p(parent, 0o755)?
+        }
+    }
+    provide { std.mem.Arena } {
+        let cpath = cstr_or_err(path)?
+        let fd = Linux.open(cpath, O_CREAT | O_WRONLY | O_CLOEXEC, 0o644) catch {
+            e => fail errno_error("touch($path)", e)
+        }
+        close_quiet(fd)
+    }
+}
+
+priv fn wait_status_to_exit_code(status: i32) -> u8 {
+    let sig = status & 0x7f
+    if sig == 0 {
+        ((status >> 8) & 0xff).to_u8()
+    } else {
+        (128 + sig).to_u8()
+    }
+}
+
+priv fn waitpid_blocking(pid: i32) -> i32 needs { Linux } fails { Error } {
+    let st = Vec.filled<i32>(1, 0)
+    while true {
+        let r = Linux.waitpid(pid, mut st, 0) catch {
+            e => {
+                if e.code == std.os.EINTR {
+                    continue
+                }
+                fail errno_error("waitpid", e)
+            }
+        }
+        if r >= 0 {
+            return st[0]
+        }
+    }
+    0
+}

@@ -1,0 +1,210 @@
+namespace linux_ns
+
+pub fn stat_path_kind(path: str) -> u8 needs { Linux } fails { Error } {
+    provide { std.mem.Arena } {
+        let cpath = cstr_or_err(path)?
+        let buf = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+        let r = Linux.stat(cpath, mut buf) catch {
+            e => {
+                if e.code == std.os.ENOENT || e.code == std.os.ENOTDIR {
+                    return 0
+                }
+                fail errno_error("stat($path)", e)
+            }
+        }
+        let _ = r
+        let mode = read_u32_le(buf, STAT_MODE_OFF)
+        if (mode & S_IFMT) == S_IFDIR {
+            1
+        } else {
+            2
+        }
+    }
+}
+
+priv fn parse_proc_stat(stat_line: str) -> (u8, u64) fails { Error } {
+    let len = stat_line.len()
+    let found = false
+    let rparen_idx: u64 = 0
+    for i in 0..len {
+        let idx = len - 1 - i
+        if stat_line.byte(idx) == 41u8 {
+            rparen_idx = idx
+            found = true
+            break
+        }
+    }
+    if !found {
+        fail Error { code: -1, msg: "malformed /proc/stat: missing closing paren" }
+    }
+
+    let pos = rparen_idx + 1
+    let field_idx: u64 = 0
+    let state_byte: u8 = 0
+    while pos < len {
+        while pos < len {
+            let b = stat_line.byte(pos)
+            if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+                pos += 1
+            } else {
+                break
+            }
+        }
+        if pos >= len {
+            break
+        }
+        let start = pos
+        while pos < len {
+            let b = stat_line.byte(pos)
+            if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+                break
+            }
+            pos += 1
+        }
+        if field_idx == 0 {
+            state_byte = stat_line.byte(start)
+        } else if field_idx == 19 {
+            let tok = stat_line[start..pos].clone()
+            let ticks = std.num.parse_u64(tok) catch {
+                std.Malformed { .. } => fail Error { code: -1, msg: "malformed starttime in /proc/stat: $tok" }
+                std.Overflow { .. } => fail Error { code: -1, msg: "overflow in /proc/stat starttime: $tok" }
+            }
+            return (state_byte, ticks)
+        }
+        field_idx += 1
+    }
+    fail Error { code: -1, msg: "malformed /proc/stat: fewer than 22 fields" }
+}
+
+pub fn read_proc_start_ticks(pid: u64) -> u64 needs { Linux } fails { Error } {
+    let text = read_file_fd_text("/proc/$pid/stat")?
+    let (_, ticks) = parse_proc_stat(text)?
+    ticks
+}
+
+pub fn is_anchor_alive(pid: u64, start_ticks: u64) -> bool needs { Linux } {
+    if pid == 0 || start_ticks == 0 {
+        return false
+    }
+    let text = read_file_fd_text("/proc/$pid/stat") catch {
+        Error { .. } => return false
+    }
+    let (state_byte, actual_ticks) = parse_proc_stat(text) catch {
+        Error { .. } => return false
+    }
+    // Treat zombie ('Z' = 90) or dead ('X' = 88) processes as not alive.
+    if state_byte == 90u8 || state_byte == 88u8 {
+        return false
+    }
+    actual_ticks == start_ticks
+}
+
+priv fn list_dir_entries_nofollow(path: str) -> Vec<str> needs { Linux } fails { Error } {
+    let entries: Vec<str> = []
+    provide { std.mem.Arena } {
+        let cpath = cstr_or_err(path)?
+        let fd = Linux.open(cpath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+            e => fail errno_error("open_dir($path)", e)
+        }
+        defer close_quiet(fd)
+
+        let buf = Vec.filled<u8>(8192, 0u8)
+        let buf_len = buf.len()
+        while true {
+            let n_raw = Linux.getdents64_sys(
+                std.ffi.CLong.from_i64(SYS_GETDENTS64),
+                fd,
+                mut buf,
+                std.ffi.CSize.from_u64(buf_len),
+            ) catch {
+                e => {
+                    if e.code == std.os.EINTR {
+                        continue
+                    }
+                    fail errno_error("getdents64($path)", e)
+                }
+            }
+            let n = std.ffi.CLong.to_i64(n_raw)
+            if n <= 0 {
+                break
+            }
+            let total = n.to_u64()
+            let off: u64 = 0
+            while off + DIRENT_NAME_OFF < total {
+                let reclen = read_u16_le(buf, off + DIRENT_RECLEN_OFF).to_u64()
+                if reclen == 0 || off + reclen > total {
+                    break
+                }
+                let name_start = off + DIRENT_NAME_OFF
+                let name_end = name_start
+                while name_end < off + reclen && buf[name_end] != 0u8 {
+                    name_end += 1
+                }
+                let name_bytes = buf[name_start..name_end]
+                let name = std.text.from_utf8_slice(name_bytes) catch {
+                    std.Malformed { .. } => fail Error { code: -1, msg: "non-UTF-8 filename in $path" }
+                }
+                if name != "." && name != ".." {
+                    entries.push(name)
+                }
+                off += reclen
+            }
+        }
+    }
+    entries
+}
+
+/// Recursively deletes `path` using `lstat` and `O_NOFOLLOW`, NEVER following symlinks.
+pub fn wipe_dir_safe(path: str) needs { Linux } fails { Error } {
+    let mode: u32 = 0
+    let is_dir = false
+    provide { std.mem.Arena } {
+        let cpath = cstr_or_err(path)?
+        let buf = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+        let _ = Linux.lstat(cpath, mut buf) catch {
+            e => {
+                if e.code == std.os.ENOENT {
+                    return
+                }
+                fail errno_error("lstat($path)", e)
+            }
+        }
+        mode = read_u32_le(buf, STAT_MODE_OFF)
+        if (mode & S_IFMT) != S_IFDIR {
+            // Symlink, regular file, socket, fifo, etc.: unlink directly, never follow.
+            let _ = Linux.unlink(cpath) catch {
+                e => {
+                    if e.code != std.os.ENOENT {
+                        fail errno_error("unlink($path)", e)
+                    }
+                    0i32
+                }
+            }
+            return
+        }
+        is_dir = true
+        // Only chmod after lstat confirmed a real directory (never chmod a symlink).
+        if (mode & 0o700) != 0o700 {
+            let _ = Linux.chmod(cpath, 0o700) catch { std.os.Errno { .. } => 0i32 }
+        }
+    }
+
+    if is_dir {
+        let entries = list_dir_entries_nofollow(path)?
+        for entry in entries {
+            let child = std.path.join(path, entry)
+            wipe_dir_safe(child)?
+        }
+        provide { std.mem.Arena } {
+            let cpath = cstr_or_err(path)?
+            let _ = Linux.rmdir(cpath) catch {
+                e => {
+                    if e.code != std.os.ENOENT {
+                        fail errno_error("rmdir($path)", e)
+                    }
+                    0i32
+                }
+            }
+        }
+    }
+}

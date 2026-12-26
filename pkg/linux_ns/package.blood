@@ -29,6 +29,8 @@ Package {
             "listen"
             "accept"
             "connect"
+            "poll"
+            "usleep"
             "lstat"
             "stat"
             "chmod"
@@ -36,9 +38,6 @@ Package {
             "symlink"
             "unlink"
             "rmdir"
-            "opendir"
-            "readdir"
-            "closedir"
             "dup2"
             "fcntl"
         ]
