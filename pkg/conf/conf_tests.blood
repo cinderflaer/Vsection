@@ -169,6 +169,46 @@ test "validate_ident rules" {
     assert !validate_ident(long)
 }
 
+test "validate_nix_ident rejects dots, leading digits/hyphens, and Nix keywords" {
+    assert validate_nix_ident("mytool")
+    assert validate_nix_ident("my_tool-2")
+    assert validate_nix_ident("_helper")
+
+    let bad = [
+        "",
+        "foo.bar",
+        "1tool",
+        "-tool",
+        "let",
+        "in",
+        "if",
+        "then",
+        "else",
+        "with",
+        "rec",
+        "inherit",
+        "assert",
+        "or",
+        "nixpkgs",
+        "self",
+    ]
+    for s in bad {
+        assert !validate_nix_ident(s)
+    }
+
+    let bad_flake = """
+    [system]
+    name = "app"
+    [nix]
+    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
+    [[flake]]
+    name = "foo.bar"
+    url = "github:owner/repo"
+    attr = "packages.x86_64-linux.default"
+    """
+    assert (try parse(bad_flake)).is_err()
+}
+
 test "review focus 2: guest target validation and reserved roots" {
     let rejected = [
         "/",

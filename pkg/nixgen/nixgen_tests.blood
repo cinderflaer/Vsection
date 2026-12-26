@@ -93,7 +93,9 @@ test "generate produces deterministic flake.nix and pinned flake.lock" {
     assert out1.flake_nix.contains("/etc/ssl/certs/ca-certificates.crt")
     assert out1.flake_nix.contains("/etc/profile")
     assert out1.flake_nix.contains("lib64")
-    assert out1.flake_nix.contains("/workspace")
+    assert out1.flake_nix.contains("$$out/work")
+    assert !out1.flake_nix.contains("devbox-host")
+    assert !out1.flake_nix.contains("/workspace")
     assert out1.flake_nix.contains("cp -rs --no-preserve=mode")
     assert !out1.flake_nix.contains("cp -as ")
 
@@ -113,12 +115,80 @@ test "generate produces deterministic flake.nix and pinned flake.lock" {
     assert mt_locked.field("narHash")?.as_str()? == HASH_B
 }
 
-test "generate rejects unpinned config and nix injection" {
+test "generate output is invariant to per-project hostname, shell, and workdir" {
+    let cfg_a = conf.parse("""
+    [system]
+    name = "proj-a"
+    hostname = "host-a"
+    shell = "/bin/bash"
+    workdir = "/work"
+    [nix]
+    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
+    rev = "0123456789abcdef0123456789abcdef01234567"
+    nar_hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    [packages]
+    devtools = ["git", "jq"]
+    """)?
+    let cfg_b = conf.parse("""
+    [system]
+    name = "proj-b"
+    hostname = "host-b"
+    shell = "/bin/zsh"
+    workdir = "/workspace"
+    [nix]
+    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
+    rev = "0123456789abcdef0123456789abcdef01234567"
+    nar_hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    [packages]
+    devtools = ["jq", "git"]
+    """)?
+    let out_a = generate(cfg_a)?
+    let out_b = generate(cfg_b)?
+    assert out_a.env_id == out_b.env_id
+    assert out_a.flake_nix == out_b.flake_nix
+    assert out_a.flake_lock == out_b.flake_lock
+}
+
+test "generate rejects unpinned config, bad flake name, and nix injection" {
     let unpinned = conf.scratch_config("", "", [], true, false)
     assert (try generate(unpinned)).is_err()
 
     let injected = conf.scratch_config(REV_A, HASH_A, ["git; echo pwned"], true, false)
     assert (try generate(injected)).is_err()
+
+    let bad_names = ["foo.bar", "1tool", "-tool", "let", "self", "nixpkgs"]
+    for bad_name in bad_names {
+        let cfg = conf.SystemConf {
+            name: "t",
+            hostname: "t",
+            shell: "/bin/bash",
+            workdir: "/work",
+            network: true,
+            gui: false,
+            base: "linux-fhs",
+            nix: conf.NixPin {
+                nixpkgs: "github:NixOS/nixpkgs/nixos-unstable",
+                rev: REV_A,
+                nar_hash: HASH_A,
+            },
+            env: [],
+            devtools: [],
+            flakes: [
+                conf.FlakePkg {
+                    name: bad_name.clone(),
+                    url: "github:owner/repo",
+                    attr: "packages.x86_64-linux.default",
+                    rev: REV_B,
+                    nar_hash: HASH_B,
+                    follows_nixpkgs: true,
+                },
+            ],
+            on_create: [],
+            caches: [],
+            mounts: [],
+        }
+        assert (try generate(cfg)).is_err()
+    }
 }
 
 test "parse_host_nixpkgs_lock handles /etc/nixos/flake.lock and nix flake metadata json" {

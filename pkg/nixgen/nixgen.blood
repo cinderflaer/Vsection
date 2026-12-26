@@ -126,25 +126,6 @@ priv fn validate_nix_attr_path(attr: str, ctx: str) fails { Error } {
     }
 }
 
-priv fn validate_safe_path(p: str, field: str) fails { Error } {
-    if p.is_empty() || p.byte(0) != '/' || p.contains("..") {
-        fail err("$field must be a normalized absolute path")
-    }
-    for i in 0..p.len() {
-        let b = p.byte(i)
-        let ok = (b >= 'a' && b <= 'z')
-            || (b >= 'A' && b <= 'Z')
-            || (b >= '0' && b <= '9')
-            || b == '/'
-            || b == '.'
-            || b == '_'
-            || b == '-'
-        if !ok {
-            fail err("unsafe character in $field '$p'")
-        }
-    }
-}
-
 priv fn push_json_str(mut out: str, s: str) {
     out.push(std.json.encode(s))
 }
@@ -245,10 +226,7 @@ priv fn emit_flake_nix(
     out.push("        mkdir -p $$out/bin $$out/usr/bin $$out/sbin $$out/usr/sbin\n")
     out.push("        mkdir -p $$out/lib $$out/lib64 $$out/usr/lib $$out/usr/lib64\n")
     out.push("        mkdir -p $$out/etc $$out/etc/ssl/certs\n")
-    out.push("        mkdir -p $$out/proc $$out/dev $$out/sys $$out/tmp $$out/var $$out/run $$out/root $$out/nix/store\n")
-    out.push("        mkdir -p \"$$out")
-    out.push(config.workdir)
-    out.push("\"\n")
+    out.push("        mkdir -p $$out/proc $$out/dev $$out/sys $$out/tmp $$out/var $$out/run $$out/root $$out/nix/store $$out/work\n")
     out.push("        if [ -d $${joined}/bin ]; then\n")
     out.push("          cp -rs --no-preserve=mode $${joined}/bin/. $$out/bin/\n")
     out.push("          cp -rs --no-preserve=mode $${joined}/bin/. $$out/usr/bin/\n")
@@ -268,9 +246,7 @@ priv fn emit_flake_nix(
     out.push("        ln -sf $${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt $$out/etc/ssl/certs/ca-certificates.crt\n")
 
     out.push("        cat > $$out/etc/passwd <<'EOF'\n")
-    out.push("root:x:0:0:root:/root:")
-    out.push(config.shell)
-    out.push("\n")
+    out.push("root:x:0:0:root:/root:/bin/bash\n")
     out.push("nobody:x:65534:65534:nobody:/nonexistent:/bin/sh\n")
     out.push("EOF\n")
 
@@ -293,12 +269,8 @@ priv fn emit_flake_nix(
     out.push("EOF\n")
 
     out.push("        cat > $$out/etc/hosts <<'EOF'\n")
-    out.push("127.0.0.1 localhost ")
-    out.push(config.hostname)
-    out.push("\n")
-    out.push("::1 localhost ")
-    out.push(config.hostname)
-    out.push("\n")
+    out.push("127.0.0.1 localhost venesection\n")
+    out.push("::1 localhost venesection\n")
     out.push("EOF\n")
 
     out.push("        cat > $$out/etc/profile <<EOF\n")
@@ -307,9 +279,7 @@ priv fn emit_flake_nix(
     out.push("export USER=\"root\"\n")
     out.push("export SSL_CERT_FILE=\"/etc/ssl/certs/ca-certificates.crt\"\n")
     out.push("export TZDIR=\"$${pkgs.tzdata}/share/zoneinfo\"\n")
-    out.push("export PS1=\"root@")
-    out.push(config.hostname)
-    out.push(":\\\\w# \"\n")
+    out.push("export PS1=\"root@venesection:\\\\w# \"\n")
     out.push("EOF\n")
     out.push("      '';\n")
     out.push("    in\n")
@@ -418,11 +388,6 @@ pub fn generate(config: conf.SystemConf) -> GeneratedFlake fails { Error } {
     if config.base != "linux-fhs" {
         fail err("unsupported base '${config.base}'")
     }
-    if !conf.validate_ident(config.hostname) {
-        fail err("invalid hostname '${config.hostname}'")
-    }
-    validate_safe_path(config.shell, "shell")?
-    validate_safe_path(config.workdir, "workdir")?
 
     let np_ref = parse_github_ref(config.nix.nixpkgs)?
 
@@ -437,8 +402,8 @@ pub fn generate(config: conf.SystemConf) -> GeneratedFlake fails { Error } {
 
     let sorted_flakes: Vec<conf.FlakePkg> = []
     for f in config.flakes {
-        if !conf.validate_ident(f.name) || f.name == "nixpkgs" || f.name == "self" {
-            fail err("invalid flake name '${f.name}'")
+        if !conf.validate_nix_ident(f.name) {
+            fail err("invalid flake name '${f.name}': must be a valid Nix identifier")
         }
         validate_nix_attr_path(f.attr, "flake.attr")?
         sorted_flakes.push(conf.FlakePkg {

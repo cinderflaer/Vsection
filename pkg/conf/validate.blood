@@ -40,6 +40,50 @@ pub fn validate_ident(s: str) -> bool {
     true
 }
 
+pub fn validate_nix_ident(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 {
+        return false
+    }
+    let first = s.byte(0)
+    let first_ok = (first >= 'a' && first <= 'z')
+        || (first >= 'A' && first <= 'Z')
+        || first == '_'
+    if !first_ok {
+        return false
+    }
+    for i in 1..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    let reserved = [
+        "let",
+        "in",
+        "if",
+        "then",
+        "else",
+        "with",
+        "rec",
+        "inherit",
+        "assert",
+        "or",
+        "nixpkgs",
+        "self",
+    ]
+    for kw in reserved {
+        if s == kw {
+            return false
+        }
+    }
+    true
+}
+
 priv fn validate_env_key(key: str) fails { Error } {
     if key.is_empty() {
         fail v_err("env key must not be empty")

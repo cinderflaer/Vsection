@@ -270,8 +270,8 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
                 ["name", "url", "attr", "rev", "nar_hash", "follows_nixpkgs"],
             )?
             let fname = req_str(item, "flake", "name")?
-            if !validate_ident(fname) || fname == "nixpkgs" || fname == "self" {
-                fail err("invalid flake.name '$fname'")
+            if !validate_nix_ident(fname) {
+                fail err("invalid flake.name '$fname': must be a valid Nix identifier")
             }
             if !flake_names.insert(fname.clone()) {
                 fail err("duplicate flake.name '$fname'")
