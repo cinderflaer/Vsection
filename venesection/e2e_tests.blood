@@ -1,0 +1,550 @@
+namespace venesection
+
+priv fn build_test_env(state_dir: str, cache_dir: str, home_dir: str) -> Vec<str> needs { std.sys.Env } {
+    let path_val = std.sys.Env.var("PATH") ?? "/run/current-system/sw/bin:/usr/bin:/bin"
+    let term_val = std.sys.Env.var("TERM") ?? "xterm-256color"
+    let out: Vec<str> = [
+        "PATH=$path_val",
+        "HOME=$home_dir",
+        "TERM=$term_val",
+        "VENESECTION_STATE_DIR=$state_dir",
+        "VENESECTION_CACHE_DIR=$cache_dir",
+    ]
+    if std.sys.Env.var("NIX_PATH") is .Some(np) {
+        out.push("NIX_PATH=$np")
+    }
+    if std.sys.Env.var("NIX_SSL_CERT_FILE") is .Some(cert) {
+        out.push("NIX_SSL_CERT_FILE=$cert")
+    }
+    if std.sys.Env.var("SSL_CERT_FILE") is .Some(cert2) {
+        out.push("SSL_CERT_FILE=$cert2")
+    }
+    out
+}
+
+priv fn run_bin(
+    bin: str,
+    args: Vec<str>,
+    cwd: str,
+    env: Vec<str>,
+) -> std.sys.Output needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.Command {
+        program: bin.clone()
+        args: args.clone()
+        cwd: cwd.clone()
+        env: .Some(env.clone())
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 0
+    }
+    std.sys.Process.run_status(cmd) catch {
+        e => {
+            std.sys.Stdio.eprintln("run_bin failed: ${e.kind}")
+            std.sys.Output {
+                status: .Code { code: 255 }
+                stdout: ""
+                stderr: "spawn failed"
+            }
+        }
+    }
+}
+
+priv fn exit_code_of(out: std.sys.Output) -> u8 {
+    match out.status {
+        .Code { code } => code
+        .Signal { number } => 128u8 + number
+        .Unknown => 255u8
+    }
+}
+
+priv fn find_release_binary() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("VENESECTION_BIN") is .Some(p) {
+        if !p.is_empty() && (std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }) {
+            return .Some(p)
+        }
+    }
+    let rel = "target/venesection"
+    if (std.sys.Fs.exists(rel) catch { std.sys.IoError { .. } => false }) {
+        let abs = std.sys.Fs.resolve(rel) catch { std.sys.IoError { .. } => rel }
+        return .Some(abs)
+    }
+    .None
+}
+
+priv fn write_file_str(path: str, text: str) needs { std.sys.Fs } {
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of()) catch {
+        std.sys.IoError { .. } => assert false
+    }
+}
+
+priv fn read_file_str(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => {
+            assert false
+            ""
+        }
+        std.Malformed { .. } => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn dir_entry_count(dir: str) -> u64 needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(dir) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return 0
+    }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => [] }
+    entries.len()
+}
+
+test "guest env sanitization removes host BASH_ENV and applies custom env" {
+    provide { std.sys.Host } {
+        let rec = state.SessionRecord {
+            id: "demo-1"
+            name: "demo"
+            env_id: "0123456789abcdef"
+            conf_path: ""
+            rootfs_path: "/nix/store/fake"
+            workdir_guest: "/work"
+            workdir_host: "/tmp/work"
+            hostname: "demo"
+            shell: "/bin/bash"
+            network: true
+            gui: true
+            anchor_pid: 1
+            anchor_start_ticks: 1
+            created_at: 100
+            env_keys: ["LANG", "MY_VAR"]
+            env_vals: ["en_US.UTF-8", "hello"]
+            cache_keys: []
+        }
+        let env = build_guest_env(rec)
+        assert env.contains("HOME=/root")
+        assert env.contains("USER=root")
+        assert env.contains("WAYLAND_DISPLAY=venesection-wayland")
+        assert env.contains("XDG_RUNTIME_DIR=/run")
+        assert env.contains("LANG=en_US.UTF-8")
+        assert !env.contains("LANG=C.UTF-8")
+        assert env.contains("MY_VAR=hello")
+        for e in env {
+            assert !e.starts_with("BASH_ENV=")
+        }
+    }
+}
+
+test "live e2e full suite against release binary" {
+    assert version_text().starts_with("venesection ")
+    provide { std.sys.Host, linux_ns.Linux } {
+        let bin_opt = find_release_binary()
+        let .Some(bin) = bin_opt else {
+            return
+        }
+
+        let root = "/tmp/venesection-e2e-${std.sys.Process.pid()}-${std.time.wall_ns()}"
+        std.sys.Fs.make_dir_all(root) catch { std.sys.IoError { .. } => assert false }
+        defer {
+            rollback_wipe_dir(root)
+        }
+
+        let state_dir = std.path.join(root, "state")
+        let cache_dir = std.path.join(root, "cache")
+        let home_dir = std.path.join(root, "home")
+        let work_proj = std.path.join(root, "proj")
+        let empty_dir = std.path.join(root, "empty")
+        std.sys.Fs.make_dir_all(state_dir) catch { std.sys.IoError { .. } => assert false }
+        std.sys.Fs.make_dir_all(cache_dir) catch { std.sys.IoError { .. } => assert false }
+        std.sys.Fs.make_dir_all(home_dir) catch { std.sys.IoError { .. } => assert false }
+        std.sys.Fs.make_dir_all(work_proj) catch { std.sys.IoError { .. } => assert false }
+        std.sys.Fs.make_dir_all(empty_dir) catch { std.sys.IoError { .. } => assert false }
+
+        let env = build_test_env(state_dir, cache_dir, home_dir)
+
+        // =========================================================================
+        // 1. Unpinned system.conf rejected -> lock preserves comments -> build x2 identical
+        // =========================================================================
+        let unpinned_conf = std.path.join(work_proj, "unpinned.conf")
+        let unpinned_toml = "# Custom header comment that lock MUST preserve\n[system]\nname = \"locktest\"\n\n[nix]\nnixpkgs = \"github:NixOS/nixpkgs/nixos-unstable\"\n\n[packages]\ndevtools = [\"git\", \"jq\"]\n"
+        write_file_str(unpinned_conf, unpinned_toml)
+
+        let bad_build = run_bin(bin, ["build", "-c", unpinned_conf.clone()], work_proj, env)
+        assert exit_code_of(bad_build) != 0
+        assert bad_build.stderr.contains("venesection lock")
+
+        let lock_out = run_bin(bin, ["lock", "-c", unpinned_conf.clone()], work_proj, env)
+        assert exit_code_of(lock_out) == 0
+        let locked_text = read_file_str(unpinned_conf)
+        assert locked_text.contains("# Custom header comment that lock MUST preserve")
+        assert locked_text.contains("rev = \"")
+        assert locked_text.contains("nar_hash = \"sha256-")
+
+        // Use fast init (reads /etc/nixos/flake.lock directly) for the main build/session tests
+        // so Nix reuses host /nix/store packages cleanly!
+        let main_conf = std.path.join(work_proj, "system.conf")
+        let init_out = run_bin(bin, ["init", "--name", "e2etest", "--packages", "git,jq", main_conf.clone()], work_proj, env)
+        assert exit_code_of(init_out) == 0
+
+        let conf_text = read_file_str(main_conf)
+        let with_cache = conf_text.clone()
+        with_cache.push("\n[[cache]]\nname = \"mycache\"\ntarget = \"/root/.mycache\"\nttl = \"1h\"\nscope = \"project\"\n")
+        write_file_str(main_conf, with_cache)
+
+        let b1 = run_bin(bin, ["build", "-c", main_conf.clone()], work_proj, env)
+        assert exit_code_of(b1) == 0
+        assert b1.stdout.contains("env_id=")
+        assert b1.stdout.contains("rootfs=/nix/store/")
+
+        let t_warm_build = std.time.Timer.start()
+        let b2 = run_bin(bin, ["build", "-c", main_conf.clone()], work_proj, env)
+        let warm_build_ms = t_warm_build.elapsed_ms()
+        assert exit_code_of(b2) == 0
+        assert b1.stdout == b2.stdout
+
+        // =========================================================================
+        // 2. Host work/ <-> guest /work bidirectional R/W + root isolation
+        // =========================================================================
+        let t_up = std.time.Timer.start()
+        let up1 = run_bin(bin, ["up", "-c", main_conf.clone(), "--name", "sess1"], work_proj, env)
+        let warm_up_ms = t_up.elapsed_ms()
+        assert exit_code_of(up1) == 0
+
+        let path1_out = run_bin(bin, ["path", "sess1"], work_proj, env)
+        assert exit_code_of(path1_out) == 0
+        let work1 = path1_out.stdout.trim()
+        assert work1.ends_with("/sessions/sess1/work")
+
+        // Host -> Guest
+        write_file_str(std.path.join(work1, "from_host.txt"), "hello-from-xenoo")
+        let t_exec = std.time.Timer.start()
+        let ex_read = run_bin(bin, ["exec", "sess1", "--", "cat", "/work/from_host.txt"], work_proj, env)
+        let warm_exec_ms = t_exec.elapsed_ms()
+        assert exit_code_of(ex_read) == 0
+        assert ex_read.stdout == "hello-from-xenoo"
+
+        // Guest -> Host + uid 0 + hostname + isolated /etc, /tmp, /root writes
+        let ex_write = run_bin(
+            bin,
+            [
+                "exec",
+                "sess1",
+                "--",
+                "sh",
+                "-c",
+                "set -e; printf 'hello-from-guest' > /work/from_guest.txt; echo root-etc > /etc/venesection-e2e-test; echo root-tmp > /tmp/junk; echo root-home > /root/secret; id -u; uname -n",
+            ],
+            work_proj,
+            env,
+        )
+        assert exit_code_of(ex_write) == 0
+        assert ex_write.stdout.contains("0\n")
+        assert ex_write.stdout.contains("e2etest")
+        assert read_file_str(std.path.join(work1, "from_guest.txt")) == "hello-from-guest"
+        // Host /etc MUST NOT be touched!
+        let host_etc_touched = std.sys.Fs.exists("/etc/venesection-e2e-test") catch { std.sys.IoError { .. } => false }
+        assert !host_etc_touched
+
+        // =========================================================================
+        // 3. Background process persists across exec #1 -> exec #2, reaped on down
+        // =========================================================================
+        let bg_start = run_bin(
+            bin,
+            [
+                "exec",
+                "sess1",
+                "--",
+                "sh",
+                "-c",
+                "sleep 300 </dev/null >/dev/null 2>&1 & echo $$! > /tmp/bg.pid",
+            ],
+            work_proj,
+            env,
+        )
+        assert exit_code_of(bg_start) == 0
+
+        let bg_check = run_bin(
+            bin,
+            [
+                "exec",
+                "sess1",
+                "--",
+                "sh",
+                "-c",
+                "kill -0 $$(cat /tmp/bg.pid) && echo BG_ALIVE",
+            ],
+            work_proj,
+            env,
+        )
+        assert exit_code_of(bg_check) == 0
+        assert bg_check.stdout.contains("BG_ALIVE")
+
+        // Record sess1 anchor pid/ticks from session.json before down
+        let sess1_json_raw = read_file_str(std.path.join(state_dir, "sessions/sess1/session.json"))
+        let sess1_rec = state.decode_session(sess1_json_raw) catch {
+            state.Error { .. } => {
+                assert false
+                return
+            }
+        }
+        assert linux_ns.is_anchor_alive(sess1_rec.anchor_pid, sess1_rec.anchor_start_ticks)
+
+        // =========================================================================
+        // 4. Symlink /work/escape -> host_sentinel untouched on down; cache survives; cache prune
+        // =========================================================================
+        let sentinel_dir = std.path.join(root, "host_sentinel")
+        std.sys.Fs.make_dir_all(sentinel_dir) catch { std.sys.IoError { .. } => assert false }
+        let sentinel_file = std.path.join(sentinel_dir, "keep.txt")
+        write_file_str(sentinel_file, "do-not-delete")
+
+        let sym_and_cache = run_bin(
+            bin,
+            [
+                "exec",
+                "sess1",
+                "--",
+                "sh",
+                "-c",
+                "set -e; ln -s '$sentinel_dir' /work/escape; printf 'cache-lives' > /root/.mycache/persisted.txt",
+            ],
+            work_proj,
+            env,
+        )
+        assert exit_code_of(sym_and_cache) == 0
+
+        let t_down = std.time.Timer.start()
+        let down1 = run_bin(bin, ["down", "sess1"], work_proj, env)
+        let warm_down_ms = t_down.elapsed_ms()
+        assert exit_code_of(down1) == 0
+
+        // Session dir wiped, anchor dead, host sentinel intact!
+        let sess1_still_exists = std.sys.Fs.exists(std.path.join(state_dir, "sessions/sess1")) catch { std.sys.IoError { .. } => false }
+        assert !sess1_still_exists
+        assert !linux_ns.is_anchor_alive(sess1_rec.anchor_pid, sess1_rec.anchor_start_ticks)
+        assert read_file_str(sentinel_file) == "do-not-delete"
+
+        // Second session: cache survives, /work & /etc wiped!
+        let up2 = run_bin(bin, ["up", "-c", main_conf.clone(), "--name", "sess2"], work_proj, env)
+        assert exit_code_of(up2) == 0
+
+        let check2 = run_bin(
+            bin,
+            [
+                "exec",
+                "sess2",
+                "--",
+                "sh",
+                "-c",
+                "cat /root/.mycache/persisted.txt; test ! -e /work/from_host.txt && test ! -e /etc/venesection-e2e-test && echo CLEAN_OK",
+            ],
+            work_proj,
+            env,
+        )
+        assert exit_code_of(check2) == 0
+        assert check2.stdout.contains("cache-lives")
+        assert check2.stdout.contains("CLEAN_OK")
+
+        // Backdate active cache meta so it's past TTL, AND create a second expired unused cache
+        let active_meta_path = std.path.join(cache_dir, "caches/project/e2etest/mycache.meta.json")
+        let active_meta = state.CacheMeta {
+            key: "project/e2etest/mycache"
+            name: "mycache"
+            scope: "project"
+            project: "e2etest"
+            target: "/root/.mycache"
+            ttl_secs: 60
+            created_at: 1
+            last_used_at: 1
+        }
+        write_file_str(active_meta_path, state.encode_cache_meta(active_meta))
+
+        let stale_dir = std.path.join(cache_dir, "caches/shared/oldcache")
+        std.sys.Fs.make_dir_all(stale_dir) catch { std.sys.IoError { .. } => assert false }
+        write_file_str(std.path.join(stale_dir, "junk"), "stale")
+        let stale_meta_path = std.path.join(cache_dir, "caches/shared/oldcache.meta.json")
+        let stale_meta = state.CacheMeta {
+            key: "shared/oldcache"
+            name: "oldcache"
+            scope: "shared"
+            project: "other"
+            target: "/root/.old"
+            ttl_secs: 60
+            created_at: 1
+            last_used_at: 1
+        }
+        write_file_str(stale_meta_path, state.encode_cache_meta(stale_meta))
+
+        let cls = run_bin(bin, ["cache", "ls"], work_proj, env)
+        assert exit_code_of(cls) == 0
+        assert cls.stdout.contains("project/e2etest/mycache")
+        assert cls.stdout.contains("shared/oldcache")
+
+        let cprune1 = run_bin(bin, ["cache", "prune"], work_proj, env)
+        assert exit_code_of(cprune1) == 0
+        // Stale unused cache deleted, active cache spared!
+        assert !(std.sys.Fs.exists(stale_dir) catch { std.sys.IoError { .. } => true })
+        assert std.sys.Fs.exists(std.path.join(cache_dir, "caches/project/e2etest/mycache")) catch { std.sys.IoError { .. } => false }
+
+        // PTY `enter` login check on sess2!
+        let pty_cmd = std.sys.Command {
+            program: "script"
+            args: [
+                "-qec",
+                "printf 'echo ENTER_OK:$$USER\\nexit 0\\n' | '$bin' enter sess2",
+                "/dev/null",
+            ]
+            cwd: work_proj.clone()
+            env: .Some(env.clone())
+            stdout: .Capture
+            stderr: .Capture
+            timeout_ns: 0
+        }
+        let pty_out = std.sys.Process.run_status(pty_cmd) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "" }
+            }
+        }
+        assert exit_code_of(pty_out) == 0
+        assert pty_out.stdout.contains("ENTER_OK:root")
+
+        // Tear down sess2, then prune should now delete the expired mycache
+        let down2 = run_bin(bin, ["down", "sess2"], work_proj, env)
+        assert exit_code_of(down2) == 0
+        let cprune2 = run_bin(bin, ["cache", "prune"], work_proj, env)
+        assert exit_code_of(cprune2) == 0
+        assert !(std.sys.Fs.exists(std.path.join(cache_dir, "caches/project/e2etest/mycache")) catch { std.sys.IoError { .. } => true })
+
+        // =========================================================================
+        // 5. Zero-config `run` (--with, --copy, --clone, --no-net), on_create rollback, stale ls+down
+        // =========================================================================
+        // 5a. Zero-config `run --with jq` (cold then warm timing!)
+        let run1 = run_bin(
+            bin,
+            ["run", "--with", "jq", "--", "sh", "-c", "id -u && jq -n 1+1"],
+            empty_dir,
+            env,
+        )
+        assert exit_code_of(run1) == 0
+        assert run1.stdout.contains("0\n")
+        assert run1.stdout.contains("2\n")
+        assert dir_entry_count(std.path.join(state_dir, "sessions")) == 0
+
+        let t_run = std.time.Timer.start()
+        let run_warm = run_bin(
+            bin,
+            ["run", "--with", "jq", "--", "sh", "-c", "jq -n 2+2"],
+            empty_dir,
+            env,
+        )
+        let warm_run_ms = t_run.elapsed_ms()
+        assert exit_code_of(run_warm) == 0
+        assert run_warm.stdout.trim() == "4"
+        assert dir_entry_count(std.path.join(state_dir, "sessions")) == 0
+
+        // 5b. `--copy` leaves host file untouched
+        let host_copy_src = std.path.join(root, "orig.txt")
+        write_file_str(host_copy_src, "host-original")
+        let run_copy = run_bin(
+            bin,
+            [
+                "run",
+                "--copy",
+                host_copy_src.clone(),
+                "--",
+                "sh",
+                "-c",
+                "cat /work/orig.txt && printf 'mutated' > /work/orig.txt",
+            ],
+            empty_dir,
+            env,
+        )
+        assert exit_code_of(run_copy) == 0
+        assert run_copy.stdout.contains("host-original")
+        assert read_file_str(host_copy_src) == "host-original"
+
+        // 5c. `--clone` from local temp git repo
+        let local_repo = std.path.join(root, "local-repo")
+        std.sys.Fs.make_dir_all(local_repo) catch { std.sys.IoError { .. } => assert false }
+        let g1 = run_bin("git", ["init", "-b", "main"], local_repo, env)
+        assert exit_code_of(g1) == 0
+        write_file_str(std.path.join(local_repo, "hello.txt"), "cloned-ok")
+        let g2 = run_bin("git", ["add", "hello.txt"], local_repo, env)
+        assert exit_code_of(g2) == 0
+        let g3 = run_bin(
+            "git",
+            ["-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-m", "init"],
+            local_repo,
+            env,
+        )
+        assert exit_code_of(g3) == 0
+
+        let run_clone = run_bin(
+            bin,
+            ["run", "--clone", local_repo.clone(), "--", "cat", "/work/hello.txt"],
+            empty_dir,
+            env,
+        )
+        assert exit_code_of(run_clone) == 0
+        assert run_clone.stdout == "cloned-ok"
+
+        // 5d. `--no-net` isolates network namespace (only `lo` in /proc/net/dev)
+        let run_nonet = run_bin(
+            bin,
+            ["run", "--no-net", "--", "sh", "-c", "awk -F: 'NR>2 {gsub(/ /,\"\",$$1); print $$1}' /proc/net/dev"],
+            empty_dir,
+            env,
+        )
+        assert exit_code_of(run_nonet) == 0
+        assert run_nonet.stdout.trim() == "lo"
+
+        // 5e. Failed `on_create`: atomic rollback vs `--keep-on-fail`
+        let fail_conf = std.path.join(work_proj, "fail.conf")
+        let fail_toml = conf_text.replace("on_create = []", "on_create = [\"exit 42\"]")
+        write_file_str(fail_conf, fail_toml)
+
+        let up_fail1 = run_bin(bin, ["up", "-c", fail_conf.clone(), "--name", "fail1"], work_proj, env)
+        assert exit_code_of(up_fail1) != 0
+        assert up_fail1.stderr.contains("on_create")
+        assert !(std.sys.Fs.exists(std.path.join(state_dir, "sessions/fail1")) catch { std.sys.IoError { .. } => true })
+
+        let up_fail2 = run_bin(bin, ["up", "-c", fail_conf.clone(), "--name", "fail2", "--keep-on-fail"], work_proj, env)
+        assert exit_code_of(up_fail2) != 0
+        assert up_fail2.stderr.contains("on_create")
+        assert std.sys.Fs.exists(std.path.join(state_dir, "sessions/fail2")) catch { std.sys.IoError { .. } => false }
+        let down_fail2 = run_bin(bin, ["down", "fail2"], work_proj, env)
+        assert exit_code_of(down_fail2) == 0
+        assert !(std.sys.Fs.exists(std.path.join(state_dir, "sessions/fail2")) catch { std.sys.IoError { .. } => true })
+
+        // 5f. Killed-anchor stale `ls` + `down` recovery
+        let up_kill = run_bin(bin, ["up", "-c", main_conf.clone(), "--name", "sess_kill"], work_proj, env)
+        assert exit_code_of(up_kill) == 0
+        let sk_raw = read_file_str(std.path.join(state_dir, "sessions/sess_kill/session.json"))
+        let sk_rec = state.decode_session(sk_raw) catch {
+            state.Error { .. } => {
+                assert false
+                return
+            }
+        }
+        let kill_res = try std.sys.Process.kill(sk_rec.anchor_pid, linux_ns.SIGKILL)
+        assert kill_res.is_ok()
+        for _ in 0..40 {
+            if !linux_ns.is_anchor_alive(sk_rec.anchor_pid, sk_rec.anchor_start_ticks) {
+                break
+            }
+            let _ = linux_ns.Linux.usleep(25000)
+        }
+        let ls_stale = run_bin(bin, ["ls"], work_proj, env)
+        assert exit_code_of(ls_stale) == 0
+        assert ls_stale.stdout.contains("sess_kill")
+        assert ls_stale.stdout.contains("stale")
+
+        let down_stale = run_bin(bin, ["down", "sess_kill"], work_proj, env)
+        assert exit_code_of(down_stale) == 0
+        assert !(std.sys.Fs.exists(std.path.join(state_dir, "sessions/sess_kill")) catch { std.sys.IoError { .. } => true })
+
+        // Report informational warm timings (no wall-clock assertions!)
+        let timing_msg = "E2E TIMINGS (ms): warm_build=$warm_build_ms warm_up=$warm_up_ms warm_exec=$warm_exec_ms warm_down=$warm_down_ms warm_run=$warm_run_ms\n"
+        let wres = try write_stdout(timing_msg)
+        assert wres.is_ok()
+    }
+}

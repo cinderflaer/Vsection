@@ -1,0 +1,597 @@
+namespace venesection
+
+pub struct CliError {
+    pub code: u8
+    pub msg: str
+}
+
+pub fn cli_err(msg: str) -> CliError {
+    CliError { code: 1, msg: msg.clone() }
+}
+
+pub fn usage_err(msg: str) -> CliError {
+    CliError { code: 2, msg: msg.clone() }
+}
+
+pub struct InitOptions {
+    pub name: Option<str>
+    pub packages: Vec<str>
+    pub path: str
+}
+
+pub struct UpOptions {
+    pub conf_path: Option<str>
+    pub name: Option<str>
+    pub extra_packages: Vec<str>
+    pub clone_url: Option<str>
+    pub copy_path: Option<str>
+    pub no_net: bool
+    pub gui: bool
+    pub keep_on_fail: bool
+    pub print_path: bool
+}
+
+pub struct ExecOptions {
+    pub session: Option<str>
+    pub cwd: Option<str>
+    pub cmd: Vec<str>
+}
+
+pub struct RunOptions {
+    pub up: UpOptions
+    pub cmd: Vec<str>
+}
+
+pub struct AnchorArgs {
+    pub session_dir: str
+    pub cfg_path: str
+    pub ready_fd: i32
+}
+
+pub enum CacheCommand {
+    Ls { as_json: bool }
+    Prune { dry_run: bool }
+    Rm { key: str }
+    Clear { confirmed: bool }
+}
+
+pub enum Command {
+    Help
+    Version
+    Init { opts: InitOptions }
+    Lock { conf_path: str }
+    Build { conf_path: str }
+    Up { opts: UpOptions }
+    Enter { session: Option<str> }
+    Exec { opts: ExecOptions }
+    Path { session: Option<str> }
+    Ls { as_json: bool }
+    Down { session: Option<str>, all: bool }
+    Run { opts: RunOptions }
+    Cache { sub: CacheCommand }
+    Anchor { args: AnchorArgs }
+}
+
+pub fn version_text() -> str {
+    "venesection 0.1.0\n"
+}
+
+pub fn usage_text() -> str {
+    let out = ""
+    out.push("venesection — reproducible, rootless, disposable Linux FHS workspaces\n\n")
+    out.push("USAGE:\n")
+    out.push("  venesection <command> [options]\n\n")
+    out.push("COMMANDS:\n")
+    out.push("  init [--name NAME] [--packages a,b] [PATH]     Scaffold a pinned system.conf\n")
+    out.push("  lock [-c FILE]                                 Pin [nix] and [[flake]] revs/hashes inline\n")
+    out.push("  build [-c FILE]                                Build and cache reproducible FHS rootfs\n")
+    out.push("  up [-c FILE] [--name NAME] [--with P]          Spawn disposable session (or scratch mode)\n")
+    out.push("     [--clone URL] [--copy PATH] [--no-net]\n")
+    out.push("     [--gui] [--keep-on-fail] [--print-path]\n")
+    out.push("  enter [SESSION]                                Interactive root login shell (aliases: login, shell)\n")
+    out.push("  exec [SESSION] [--cwd DIR] [--] <CMD...>       Run command inside session\n")
+    out.push("  path [SESSION]                                 Print absolute host path to session work/\n")
+    out.push("  ls [--json]                                    List active and stale sessions (alias: status)\n")
+    out.push("  down [SESSION | --all]                         Terminate session and wipe overlay/work (aliases: destroy, rm)\n")
+    out.push("  run [-c FILE] [--with P] [--clone URL]         One-shot: up -> enter/exec -> guaranteed down\n")
+    out.push("      [--copy PATH] [--no-net] [--gui] [-- <CMD...>]\n")
+    out.push("  cache ls [--json]                              List persistent caches and build GC roots\n")
+    out.push("  cache prune [--dry-run]                        Remove expired caches and GC roots\n")
+    out.push("  cache rm <SCOPE/NAME>                          Remove one persistent cache\n")
+    out.push("  cache clear --yes                              Remove all non-active persistent caches\n")
+    out
+}
+
+priv fn push_csv(mut out: Vec<str>, raw: str) {
+    let parts = raw.split(",")
+    for p in parts {
+        let trimmed = p.trim()
+        if !trimmed.is_empty() && !out.contains(trimmed) {
+            out.push(trimmed)
+        }
+    }
+}
+
+priv fn require_value(args: Vec<str>, idx: u64, flag: str) -> str fails { CliError } {
+    if idx >= args.len() {
+        fail usage_err("missing value for $flag")
+    }
+    args[idx].clone()
+}
+
+priv fn parse_init(args: Vec<str>) -> Command fails { CliError } {
+    let name: Option<str> = .None
+    let packages: Vec<str> = []
+    let path = "system.conf"
+    let has_path = false
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            return .Help
+        } else if a == "--name" {
+            i += 1
+            name = .Some(require_value(args, i, "--name")?)
+        } else if a == "--packages" || a == "--with" {
+            i += 1
+            let v = require_value(args, i, a)?
+            push_csv(mut packages, v)
+        } else if a.starts_with("-") {
+            fail usage_err("unknown flag for init: $a")
+        } else {
+            if has_path {
+                fail usage_err("unexpected extra argument for init: $a")
+            }
+            path = a.clone()
+            has_path = true
+        }
+        i += 1
+    }
+    .Init {
+        opts: InitOptions {
+            name: name
+            packages: packages
+            path: path
+        }
+    }
+}
+
+priv fn parse_conf_only(args: Vec<str>, cmd_name: str) -> str fails { CliError } {
+    let conf_path = "system.conf"
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "-c" || a == "--config" {
+            i += 1
+            conf_path = require_value(args, i, a)?
+        } else {
+            fail usage_err("unknown argument for $cmd_name: $a")
+        }
+        i += 1
+    }
+    conf_path
+}
+
+priv fn parse_up_or_run(args: Vec<str>, is_run: bool) -> Command fails { CliError } {
+    let opts = UpOptions {
+        conf_path: .None
+        name: .None
+        extra_packages: []
+        clone_url: .None
+        copy_path: .None
+        no_net: false
+        gui: false
+        keep_on_fail: false
+        print_path: false
+    }
+    let cmd: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--" {
+            if !is_run {
+                fail usage_err("unexpected '--' in up (did you mean 'venesection run'?)")
+            }
+            i += 1
+            while i < args.len() {
+                cmd.push(args[i].clone())
+                i += 1
+            }
+            break
+        } else if a == "-h" || a == "--help" {
+            return .Help
+        } else if a == "-c" || a == "--config" {
+            i += 1
+            opts.conf_path = .Some(require_value(args, i, a)?)
+        } else if a == "--name" {
+            i += 1
+            opts.name = .Some(require_value(args, i, "--name")?)
+        } else if a == "--with" {
+            i += 1
+            let v = require_value(args, i, "--with")?
+            push_csv(mut opts.extra_packages, v)
+        } else if a == "--clone" {
+            i += 1
+            opts.clone_url = .Some(require_value(args, i, "--clone")?)
+        } else if a == "--copy" {
+            i += 1
+            opts.copy_path = .Some(require_value(args, i, "--copy")?)
+        } else if a == "--no-net" {
+            opts.no_net = true
+        } else if a == "--gui" {
+            opts.gui = true
+        } else if a == "--keep-on-fail" {
+            opts.keep_on_fail = true
+        } else if a == "--print-path" {
+            opts.print_path = true
+        } else {
+            let label = if is_run { "run" } else { "up" }
+            fail usage_err("unknown argument for $label: $a")
+        }
+        i += 1
+    }
+    if is_run {
+        .Run { opts: RunOptions { up: opts, cmd: cmd } }
+    } else {
+        .Up { opts: opts }
+    }
+}
+
+priv fn parse_optional_session(args: Vec<str>, cmd_name: str) -> Option<str> fails { CliError } {
+    if args.len() == 1 {
+        return .None
+    }
+    if args.len() == 2 {
+        if args[1].starts_with("-") {
+            fail usage_err("unknown flag for $cmd_name: ${args[1]}")
+        }
+        return .Some(args[1].clone())
+    }
+    fail usage_err("too many arguments for $cmd_name")
+}
+
+priv fn parse_exec(args: Vec<str>) -> Command fails { CliError } {
+    let session: Option<str> = .None
+    let cwd: Option<str> = .None
+    let cmd: Vec<str> = []
+    let saw_dashdash = false
+    let positionals: Vec<str> = []
+
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--" {
+            saw_dashdash = true
+            i += 1
+            while i < args.len() {
+                cmd.push(args[i].clone())
+                i += 1
+            }
+            break
+        } else if a == "--cwd" {
+            i += 1
+            cwd = .Some(require_value(args, i, "--cwd")?)
+        } else if a == "-h" || a == "--help" {
+            return .Help
+        } else if a.starts_with("-") && positionals.is_empty() {
+            fail usage_err("unknown flag for exec: $a")
+        } else {
+            positionals.push(a.clone())
+        }
+        i += 1
+    }
+
+    if saw_dashdash {
+        if positionals.len() == 1 {
+            session = .Some(positionals[0].clone())
+        } else if positionals.len() > 1 {
+            fail usage_err("too many arguments before '--' in exec")
+        }
+    } else {
+        if positionals.len() == 1 {
+            cmd.push(positionals[0].clone())
+        } else if positionals.len() >= 2 {
+            if positionals[0].starts_with("/") {
+                for p in positionals {
+                    cmd.push(p.clone())
+                }
+            } else {
+                session = .Some(positionals[0].clone())
+                for j in 1..positionals.len() {
+                    cmd.push(positionals[j].clone())
+                }
+            }
+        }
+    }
+
+    if cmd.is_empty() {
+        fail usage_err("exec requires a command (e.g. 'venesection exec [SESSION] -- <CMD...>')")
+    }
+
+    .Exec {
+        opts: ExecOptions {
+            session: session
+            cwd: cwd
+            cmd: cmd
+        }
+    }
+}
+
+priv fn parse_ls(args: Vec<str>) -> Command fails { CliError } {
+    let as_json = false
+    for i in 1..args.len() {
+        let a = args[i]
+        if a == "--json" {
+            as_json = true
+        } else if a == "-h" || a == "--help" {
+            return .Help
+        } else {
+            fail usage_err("unknown flag for ls: $a")
+        }
+    }
+    .Ls { as_json: as_json }
+}
+
+priv fn parse_down(args: Vec<str>) -> Command fails { CliError } {
+    let session: Option<str> = .None
+    let all = false
+    for i in 1..args.len() {
+        let a = args[i]
+        if a == "--all" {
+            all = true
+        } else if a == "-h" || a == "--help" {
+            return .Help
+        } else if a.starts_with("-") {
+            fail usage_err("unknown flag for down: $a")
+        } else {
+            if session.is_some() {
+                fail usage_err("too many arguments for down")
+            }
+            session = .Some(a.clone())
+        }
+    }
+    if all && session.is_some() {
+        fail usage_err("cannot combine --all with a session name")
+    }
+    .Down { session: session, all: all }
+}
+
+priv fn parse_cache(args: Vec<str>) -> Command fails { CliError } {
+    if args.len() < 2 {
+        fail usage_err("cache requires a subcommand: ls, prune, rm, clear")
+    }
+    let sub = args[1]
+    if sub == "ls" || sub == "list" {
+        let as_json = false
+        for i in 2..args.len() {
+            if args[i] == "--json" {
+                as_json = true
+            } else {
+                fail usage_err("unknown flag for cache ls: ${args[i]}")
+            }
+        }
+        return .Cache { sub: .Ls { as_json: as_json } }
+    } else if sub == "prune" {
+        let dry_run = false
+        for i in 2..args.len() {
+            if args[i] == "--dry-run" {
+                dry_run = true
+            } else {
+                fail usage_err("unknown flag for cache prune: ${args[i]}")
+            }
+        }
+        return .Cache { sub: .Prune { dry_run: dry_run } }
+    } else if sub == "rm" || sub == "remove" {
+        if args.len() != 3 {
+            fail usage_err("usage: venesection cache rm <SCOPE/NAME>")
+        }
+        return .Cache { sub: .Rm { key: args[2].clone() } }
+    } else if sub == "clear" {
+        let confirmed = false
+        for i in 2..args.len() {
+            if args[i] == "--yes" || args[i] == "-y" {
+                confirmed = true
+            } else {
+                fail usage_err("unknown flag for cache clear: ${args[i]}")
+            }
+        }
+        return .Cache { sub: .Clear { confirmed: confirmed } }
+    } else if sub == "-h" || sub == "--help" {
+        return .Help
+    }
+    fail usage_err("unknown cache subcommand: $sub (expected ls, prune, rm, clear)")
+}
+
+priv fn parse_anchor(args: Vec<str>) -> Command fails { CliError } {
+    if args.len() != 4 {
+        fail usage_err("internal __anchor requires <session_dir> <cfg_path> <ready_fd>")
+    }
+    let fd_i64 = std.num.parse_i64(args[3]) catch {
+        std.Malformed { .. } => fail usage_err("invalid ready_fd: ${args[3]}")
+        std.Overflow { .. } => fail usage_err("ready_fd overflow: ${args[3]}")
+    }
+    .Anchor {
+        args: AnchorArgs {
+            session_dir: args[1].clone()
+            cfg_path: args[2].clone()
+            ready_fd: fd_i64.to_i32()
+        }
+    }
+}
+
+pub fn parse_args(args: Vec<str>) -> Command fails { CliError } {
+    if args.is_empty() {
+        return .Help
+    }
+    let cmd = args[0]
+    if cmd == "-h" || cmd == "--help" || cmd == "help" {
+        return .Help
+    }
+    if cmd == "-V" || cmd == "--version" || cmd == "version" {
+        return .Version
+    }
+    if cmd == "init" {
+        return parse_init(args)?
+    }
+    if cmd == "lock" {
+        if args.len() == 2 && (args[1] == "-h" || args[1] == "--help") {
+            return .Help
+        }
+        return .Lock { conf_path: parse_conf_only(args, "lock")? }
+    }
+    if cmd == "build" {
+        if args.len() == 2 && (args[1] == "-h" || args[1] == "--help") {
+            return .Help
+        }
+        return .Build { conf_path: parse_conf_only(args, "build")? }
+    }
+    if cmd == "up" {
+        return parse_up_or_run(args, false)?
+    }
+    if cmd == "run" {
+        return parse_up_or_run(args, true)?
+    }
+    if cmd == "enter" || cmd == "login" || cmd == "shell" {
+        if args.len() == 2 && (args[1] == "-h" || args[1] == "--help") {
+            return .Help
+        }
+        return .Enter { session: parse_optional_session(args, cmd)? }
+    }
+    if cmd == "exec" {
+        return parse_exec(args)?
+    }
+    if cmd == "path" {
+        if args.len() == 2 && (args[1] == "-h" || args[1] == "--help") {
+            return .Help
+        }
+        return .Path { session: parse_optional_session(args, "path")? }
+    }
+    if cmd == "ls" || cmd == "status" {
+        return parse_ls(args)?
+    }
+    if cmd == "down" || cmd == "destroy" || cmd == "rm" {
+        return parse_down(args)?
+    }
+    if cmd == "cache" {
+        return parse_cache(args)?
+    }
+    if cmd == "__anchor" {
+        return parse_anchor(args)?
+    }
+    fail usage_err("unknown command '$cmd' (run 'venesection --help')")
+}
+
+test "cli parse subcommands and aliases" {
+    let c1 = parse_args(["init", "--name", "demo", "--packages", "git,jq", "my.conf"]) catch {
+        CliError { .. } => {
+            assert false
+            .Help
+        }
+    }
+    match c1 {
+        .Init { opts } => {
+            assert opts.name == .Some("demo")
+            assert opts.packages.len() == 2
+            assert opts.path == "my.conf"
+        }
+        _ => assert false
+    }
+
+    let c2 = parse_args(["up", "--with", "jq,ripgrep", "--no-net", "--gui", "--print-path"]) catch {
+        CliError { .. } => {
+            assert false
+            .Help
+        }
+    }
+    match c2 {
+        .Up { opts } => {
+            assert opts.extra_packages.len() == 2
+            assert opts.no_net
+            assert opts.gui
+            assert opts.print_path
+        }
+        _ => assert false
+    }
+
+    let c3 = parse_args(["run", "--with", "jq", "--", "sh", "-c", "id -u"]) catch {
+        CliError { .. } => {
+            assert false
+            .Help
+        }
+    }
+    match c3 {
+        .Run { opts } => {
+            assert opts.up.extra_packages.len() == 1
+            assert opts.cmd.len() == 3
+            assert opts.cmd[0] == "sh"
+        }
+        _ => assert false
+    }
+
+    let c4 = parse_args(["exec", "s1", "--cwd", "/tmp", "--", "ls", "-la"]) catch {
+        CliError { .. } => {
+            assert false
+            .Help
+        }
+    }
+    match c4 {
+        .Exec { opts } => {
+            assert opts.session == .Some("s1")
+            assert opts.cwd == .Some("/tmp")
+            assert opts.cmd.len() == 2
+        }
+        _ => assert false
+    }
+
+    let c5 = parse_args(["login", "demo-1"]) catch {
+        CliError { .. } => {
+            assert false
+            .Help
+        }
+    }
+    match c5 {
+        .Enter { session } => assert session == .Some("demo-1")
+        _ => assert false
+    }
+
+    let c6 = parse_args(["status", "--json"]) catch {
+        CliError { .. } => {
+            assert false
+            .Help
+        }
+    }
+    match c6 {
+        .Ls { as_json } => assert as_json
+        _ => assert false
+    }
+
+    let c7 = parse_args(["destroy", "--all"]) catch {
+        CliError { .. } => {
+            assert false
+            .Help
+        }
+    }
+    match c7 {
+        .Down { session, all } => {
+            assert session.is_none()
+            assert all
+        }
+        _ => assert false
+    }
+
+    let c8 = parse_args(["cache", "prune", "--dry-run"]) catch {
+        CliError { .. } => {
+            assert false
+            .Help
+        }
+    }
+    match c8 {
+        .Cache { sub } => {
+            match sub {
+                .Prune { dry_run } => assert dry_run
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+}

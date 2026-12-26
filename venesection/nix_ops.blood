@@ -1,0 +1,239 @@
+namespace venesection
+
+pub const GC_ROOT_DEFAULT_TTL_SECS: i64 = 2592000
+
+pub fn write_stdout(text: str) needs { std.sys.Stdio } fails { CliError } {
+    std.sys.Stdio.write_out(std.bytes.of_str(text).view_of()) catch {
+        e => fail cli_err("failed to write stdout: ${e.kind}")
+    }
+}
+
+pub fn remove_if_present(path: str) needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if exists {
+        let res = try std.sys.Fs.remove(path)
+        if res is .Err(_) {
+            return
+        }
+    }
+}
+
+pub fn write_str_atomic(path: str, text: str) needs { std.sys.Fs } fails { CliError } {
+    let bytes = std.bytes.of_str(text)
+    std.sys.Fs.write_atomic(path, bytes.view_of()) catch {
+        e => fail cli_err("failed to write '$path': ${e.kind}")
+    }
+}
+
+pub fn run_nix_cmd(args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { CliError } {
+    let cmd = std.sys.Command {
+        program: "nix"
+        args: args.clone()
+        cwd: ""
+        env: .None
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 0
+    }
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => fail cli_err("failed to execute 'nix': ${e.kind}")
+    }
+    match out.status {
+        .Code { code } => {
+            if code != 0 {
+                let err_txt = out.stderr.trim()
+                if err_txt.is_empty() {
+                    fail cli_err("nix exited with status $code")
+                }
+                fail cli_err("nix failed (exit $code):\n$err_txt")
+            }
+        }
+        .Signal { number } => fail cli_err("nix killed by signal $number")
+        .Unknown => fail cli_err("nix exited with unknown status")
+    }
+    out
+}
+
+pub fn discover_host_nixpkgs() -> conf.NixPin needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    // Fast path (<1ms): read /etc/nixos/flake.lock directly in pure Blood.
+    let lock_exists = std.sys.Fs.exists("/etc/nixos/flake.lock") catch {
+        std.sys.IoError { .. } => false
+    }
+    if lock_exists {
+        let raw_opt: Option<str> = try std.sys.Fs.read_text("/etc/nixos/flake.lock")
+        if raw_opt is .Some(raw) {
+            let pin_res = try nixgen.parse_host_nixpkgs_lock(raw)
+            if pin_res is .Ok(pin) {
+                return pin
+            }
+        }
+    }
+
+    // Fallback: query nix flake metadata --json nixpkgs
+    let out = run_nix_cmd(nixgen.flake_meta_args("nixpkgs"))?
+    nixgen.parse_host_nixpkgs_lock(out.stdout) catch {
+        e => fail cli_err("failed to parse nixpkgs metadata: ${e.msg}")
+    }
+}
+
+pub fn resolve_flake_pin(url: str) -> conf.NixPin needs { std.sys.Process } fails { CliError } {
+    let out = run_nix_cmd(nixgen.flake_meta_args(url))?
+    nixgen.parse_host_nixpkgs_lock(out.stdout) catch {
+        e => fail cli_err("failed to parse metadata for '$url': ${e.msg}")
+    }
+}
+
+pub fn cmd_init(opts: InitOptions) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CliError } {
+    let exists = std.sys.Fs.exists(opts.path) catch {
+        e => fail cli_err("failed to stat '${opts.path}': ${e.kind}")
+    }
+    if exists {
+        fail cli_err("'${opts.path}' already exists; refusing to overwrite")
+    }
+
+    let name = if opts.name is .Some(n) {
+        n
+    } else {
+        "dev"
+    }
+    if !conf.validate_ident(name) {
+        fail cli_err("invalid system name '$name' (expected [a-zA-Z0-9._-]{1,64}, not starting with '.')")
+    }
+
+    let pin = discover_host_nixpkgs()?
+    let pkgs: Vec<str> = if opts.packages.is_empty() {
+        ["git", "ripgrep", "fd", "curl", "jq"]
+    } else {
+        opts.packages
+    }
+    let rendered = conf.render_default_toml(name, pin.rev, pin.nar_hash, pkgs)
+    write_str_atomic(opts.path, rendered)?
+
+    let short_rev = pin.rev[0..12]
+    write_stdout("Created ${opts.path} (name=$name, nixpkgs=$short_rev)\n")?
+}
+
+pub fn cmd_lock(conf_path: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CliError } {
+    let raw = std.sys.Fs.read_text(conf_path) catch {
+        std.sys.IoError { kind, .. } => fail cli_err("failed to read '$conf_path': $kind")
+        std.Malformed { .. } => fail cli_err("'$conf_path' is not valid UTF-8")
+    }
+    let cfg = conf.parse(raw) catch {
+        e => fail cli_err("invalid config '$conf_path' (line ${e.line}, col ${e.col}): ${e.msg}")
+    }
+
+    let np_pin = resolve_flake_pin(cfg.nix.nixpkgs)?
+    let flake_pins: Vec<conf.FlakePinUpdate> = []
+    for i in 0..cfg.flakes.len() {
+        let f = cfg.flakes[i]
+        let fp = resolve_flake_pin(f.url)?
+        flake_pins.push(conf.FlakePinUpdate {
+            index: i
+            rev: fp.rev
+            nar_hash: fp.nar_hash
+        })
+    }
+
+    let upd = conf.LockUpdate {
+        nixpkgs_rev: np_pin.rev.clone()
+        nixpkgs_nar_hash: np_pin.nar_hash.clone()
+        flake_pins: flake_pins
+    }
+    let updated = conf.apply_locks(raw, upd) catch {
+        e => fail cli_err("failed to update locks in '$conf_path': ${e.msg}")
+    }
+    write_str_atomic(conf_path, updated)?
+
+    let short_rev = np_pin.rev[0..12]
+    write_stdout("Locked $conf_path (nixpkgs=$short_rev, flakes=${cfg.flakes.len()})\n")?
+}
+
+pub fn gc_meta_path(layout: state.Layout, env_id: str) -> str {
+    let root = state.gc_root_path(layout, env_id)
+    "$root.meta.json"
+}
+
+pub fn ensure_rootfs_built(
+    layout: state.Layout,
+    cfg: conf.SystemConf,
+    now: u64,
+) -> str needs { std.sys.Fs, std.sys.Process, linux_ns.Linux } fails { CliError } {
+    conf.require_locked(cfg) catch {
+        e => fail cli_err("${e.msg}\nRun 'venesection lock' to pin [nix] and [[flake]] entries.")
+    }
+
+    let env_id = conf.compute_env_id(cfg)
+    let gc_root = state.gc_root_path(layout, env_id)
+    let meta_path = gc_meta_path(layout, env_id)
+
+    // Warm fast-path: if gc-root symlink already resolves to a valid /nix/store dir, skip Nix completely!
+    let gc_exists = std.sys.Fs.exists(gc_root) catch {
+        std.sys.IoError { .. } => false
+    }
+    if gc_exists {
+        let resolved_res = try std.sys.Fs.resolve(gc_root)
+        if resolved_res is .Ok(store_path) {
+            let kind = linux_ns.stat_path_kind(store_path) catch {
+                linux_ns.Error { .. } => 0u8
+            }
+            if kind == 1 && store_path.starts_with("/nix/store/") {
+                let created_at = now
+                let raw_opt: Option<str> = try std.sys.Fs.read_text(meta_path)
+                if raw_opt is .Some(existing_raw) {
+                    let decoded = try state.decode_gc_meta(existing_raw)
+                    if decoded is .Ok(m) {
+                        created_at = m.created_at
+                    }
+                }
+                let meta = state.GcRootMeta {
+                    env_id: env_id.clone()
+                    store_path: store_path.clone()
+                    ttl_secs: GC_ROOT_DEFAULT_TTL_SECS
+                    created_at: created_at
+                    last_used_at: now
+                }
+                write_str_atomic(meta_path, state.encode_gc_meta(meta))?
+                return store_path
+            }
+        }
+    }
+
+    // Cold path: generate deterministic flake.nix + flake.lock and run `nix build`.
+    let gen = nixgen.generate(cfg) catch {
+        e => fail cli_err("failed to generate Nix flake: ${e.msg}")
+    }
+    let bdir = state.build_dir(layout, env_id)
+    let gc_dir = std.path.join(layout.cache_dir, "gc-roots")
+    std.sys.Fs.make_dir_all(bdir) catch {
+        e => fail cli_err("failed to create build dir '$bdir': ${e.kind}")
+    }
+    std.sys.Fs.make_dir_all(gc_dir) catch {
+        e => fail cli_err("failed to create gc-roots dir '$gc_dir': ${e.kind}")
+    }
+
+    write_str_atomic(std.path.join(bdir, "flake.nix"), gen.flake_nix)?
+    write_str_atomic(std.path.join(bdir, "flake.lock"), gen.flake_lock)?
+
+    let target = "path:$bdir#rootfs"
+    let args: Vec<str> = [
+        "build",
+        "--no-write-lock-file",
+        "--out-link",
+        gc_root.clone(),
+        target,
+    ]
+    let _ = run_nix_cmd(args)?
+
+    let store_path = std.sys.Fs.resolve(gc_root) catch {
+        e => fail cli_err("failed to resolve built rootfs '$gc_root': ${e.kind}")
+    }
+    let meta = state.GcRootMeta {
+        env_id: env_id
+        store_path: store_path.clone()
+        ttl_secs: GC_ROOT_DEFAULT_TTL_SECS
+        created_at: now
+        last_used_at: now
+    }
+    write_str_atomic(meta_path, state.encode_gc_meta(meta))?
+    store_path
+}

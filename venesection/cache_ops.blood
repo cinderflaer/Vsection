@@ -1,0 +1,354 @@
+namespace venesection
+
+pub struct PruneReport {
+    pub pruned_caches: Vec<str>
+    pub pruned_gc_roots: Vec<str>
+    pub skipped_active: Vec<str>
+}
+
+pub struct EnsureCachesResult {
+    pub mounts: Vec<linux_ns.BindMount>
+    pub keys: Vec<str>
+}
+
+pub fn ensure_caches_for_session(
+    layout: state.Layout,
+    cfg: conf.SystemConf,
+    now: u64,
+) -> EnsureCachesResult needs { std.sys.Fs } fails { CliError } {
+    let mounts: Vec<linux_ns.BindMount> = []
+    let keys: Vec<str> = []
+
+    for spec in cfg.caches {
+        let scope_s = conf.scope_str(spec.scope)
+        let key = state.cache_key(cfg.name, scope_s, spec.name)
+        let data_dir = state.cache_data_dir(layout, key)
+        let meta_path = state.cache_meta_path(layout, key)
+
+        std.sys.Fs.make_dir_all(data_dir) catch {
+            e => fail cli_err("failed to create cache dir '$data_dir': ${e.kind}")
+        }
+
+        let incoming_ttl = conf.ttl_to_secs(spec.ttl)
+        let ttl_secs = incoming_ttl
+        let created_at = now
+
+        let has_meta = std.sys.Fs.exists(meta_path) catch {
+            std.sys.IoError { .. } => false
+        }
+        if has_meta {
+            let raw_opt: Option<str> = try std.sys.Fs.read_text(meta_path)
+            if raw_opt is .Some(raw) {
+                let dec_res = try state.decode_cache_meta(raw)
+                if dec_res is .Ok(existing) {
+                    created_at = existing.created_at
+                    if scope_s == "shared" {
+                        ttl_secs = state.merge_shared_ttl(existing.ttl_secs, incoming_ttl)
+                    }
+                }
+            }
+        }
+
+        let meta = state.CacheMeta {
+            key: key.clone()
+            name: spec.name.clone()
+            scope: scope_s
+            project: cfg.name.clone()
+            target: spec.target.clone()
+            ttl_secs: ttl_secs
+            created_at: created_at
+            last_used_at: now
+        }
+        write_str_atomic(meta_path, state.encode_cache_meta(meta))?
+
+        mounts.push(linux_ns.BindMount {
+            host_path: data_dir
+            guest_path: spec.target.clone()
+            read_only: false
+        })
+        keys.push(key)
+    }
+
+    EnsureCachesResult { mounts: mounts, keys: keys }
+}
+
+priv fn collect_meta_files_in_dir(dir: str, mut out: Vec<state.CacheMeta>) needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(dir) catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists {
+        return
+    }
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return
+    }
+    for entry in entries {
+        if entry.name.ends_with(".meta.json") {
+            let p = std.path.join(dir, entry.name)
+            let raw_opt: Option<str> = try std.sys.Fs.read_text(p)
+            if raw_opt is .Some(raw) {
+                let dec_res = try state.decode_cache_meta(raw)
+                if dec_res is .Ok(m) {
+                    out.push(m)
+                }
+            }
+        }
+    }
+}
+
+pub fn list_all_caches(layout: state.Layout) -> Vec<state.CacheMeta> needs { std.sys.Fs } {
+    let out: Vec<state.CacheMeta> = []
+    let caches_root = std.path.join(layout.cache_dir, "caches")
+
+    collect_meta_files_in_dir(std.path.join(caches_root, "shared"), mut out)
+
+    let proj_root = std.path.join(caches_root, "project")
+    let proj_exists = std.sys.Fs.exists(proj_root) catch {
+        std.sys.IoError { .. } => false
+    }
+    if proj_exists {
+        let projs = std.sys.Fs.list(proj_root) catch {
+            std.sys.IoError { .. } => []
+        }
+        for p in projs {
+            if p.kind == .Dir {
+                collect_meta_files_in_dir(std.path.join(proj_root, p.name), mut out)
+            }
+        }
+    }
+    out
+}
+
+pub fn list_all_gc_roots(layout: state.Layout) -> Vec<state.GcRootMeta> needs { std.sys.Fs } {
+    let out: Vec<state.GcRootMeta> = []
+    let gc_dir = std.path.join(layout.cache_dir, "gc-roots")
+    let exists = std.sys.Fs.exists(gc_dir) catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists {
+        return out
+    }
+    let entries = std.sys.Fs.list(gc_dir) catch {
+        std.sys.IoError { .. } => return out
+    }
+    for entry in entries {
+        if entry.name.ends_with(".meta.json") {
+            let p = std.path.join(gc_dir, entry.name)
+            let raw_opt: Option<str> = try std.sys.Fs.read_text(p)
+            if raw_opt is .Some(raw) {
+                let dec_res = try state.decode_gc_meta(raw)
+                if dec_res is .Ok(m) {
+                    out.push(m)
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn prune_caches(
+    layout: state.Layout,
+    active_cache_keys: Vec<str>,
+    active_env_ids: Vec<str>,
+    now: u64,
+    dry_run: bool,
+) -> PruneReport needs { std.sys.Fs, linux_ns.Linux } fails { CliError } {
+    let report = PruneReport {
+        pruned_caches: []
+        pruned_gc_roots: []
+        skipped_active: []
+    }
+
+    let caches = list_all_caches(layout)
+    for m in caches {
+        if state.is_expired(m.ttl_secs, m.last_used_at, now) {
+            if active_cache_keys.contains(m.key) {
+                report.skipped_active.push(m.key.clone())
+                continue
+            }
+            report.pruned_caches.push(m.key.clone())
+            if !dry_run {
+                let data_dir = state.cache_data_dir(layout, m.key)
+                let meta_path = state.cache_meta_path(layout, m.key)
+                linux_ns.wipe_dir_safe(data_dir) catch {
+                    e => fail cli_err("failed to wipe cache '${m.key}': ${e.msg}")
+                }
+                remove_if_present(meta_path)
+            }
+        }
+    }
+
+    let roots = list_all_gc_roots(layout)
+    for g in roots {
+        if state.is_expired(g.ttl_secs, g.last_used_at, now) {
+            if active_env_ids.contains(g.env_id) {
+                report.skipped_active.push("gc-root/${g.env_id}")
+                continue
+            }
+            report.pruned_gc_roots.push(g.env_id.clone())
+            if !dry_run {
+                let gc_path = state.gc_root_path(layout, g.env_id)
+                let meta_path = gc_meta_path(layout, g.env_id)
+                let bdir = state.build_dir(layout, g.env_id)
+                remove_if_present(gc_path)
+                remove_if_present(meta_path)
+                linux_ns.wipe_dir_safe(bdir) catch {
+                    e => fail cli_err("failed to wipe build dir '${g.env_id}': ${e.msg}")
+                }
+            }
+        }
+    }
+
+    report
+}
+
+priv fn format_ttl_secs(ttl_secs: i64) -> str {
+    if ttl_secs < 0 {
+        return "forever"
+    }
+    conf.format_ttl(.Seconds(ttl_secs.to_u64()))
+}
+
+priv fn format_age(now: u64, ts: u64) -> str {
+    if now <= ts {
+        return "0s"
+    }
+    let diff = now - ts
+    if diff >= 86400 {
+        let d = diff / 86400
+        return "${d}d"
+    }
+    if diff >= 3600 {
+        let h = diff / 3600
+        return "${h}h"
+    }
+    if diff >= 60 {
+        let m = diff / 60
+        return "${m}m"
+    }
+    "${diff}s"
+}
+
+@derive(std.Json)
+priv struct CacheListJson {
+    pub caches: Vec<state.CacheMeta>
+    pub gc_roots: Vec<state.GcRootMeta>
+}
+
+pub fn cmd_cache_ls(
+    layout: state.Layout,
+    as_json: bool,
+    now: u64,
+) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let caches = list_all_caches(layout)
+    let roots = list_all_gc_roots(layout)
+    let out = ""
+    if as_json {
+        let payload = CacheListJson { caches: caches, gc_roots: roots }
+        out = std.json.encode(payload)
+        out.push("\n")
+    } else {
+        if caches.is_empty() && roots.is_empty() {
+            out = "No persistent caches or build GC roots.\n"
+        } else {
+            if !caches.is_empty() {
+                out.push("KEY\tSCOPE\tTARGET\tTTL\tAGE\tSTATUS\n")
+                for c in caches {
+                    let ttl_s = format_ttl_secs(c.ttl_secs)
+                    let age_s = format_age(now, c.last_used_at)
+                    let status = if state.is_expired(c.ttl_secs, c.last_used_at, now) {
+                        "expired"
+                    } else {
+                        "active"
+                    }
+                    out.push("${c.key}\t${c.scope}\t${c.target}\t$ttl_s\t$age_s\t$status\n")
+                }
+            }
+            if !roots.is_empty() {
+                if !caches.is_empty() {
+                    out.push("\n")
+                }
+                out.push("ENV_ID\tSTORE_PATH\tTTL\tAGE\tSTATUS\n")
+                for g in roots {
+                    let ttl_s = format_ttl_secs(g.ttl_secs)
+                    let age_s = format_age(now, g.last_used_at)
+                    let status = if state.is_expired(g.ttl_secs, g.last_used_at, now) {
+                        "expired"
+                    } else {
+                        "cached"
+                    }
+                    out.push("${g.env_id}\t${g.store_path}\t$ttl_s\t$age_s\t$status\n")
+                }
+            }
+        }
+    }
+    write_stdout(out)?
+}
+
+priv fn validate_cache_key_arg(key: str) fails { CliError } {
+    if key.is_empty() || key.contains("..") || key.starts_with("/") || key.ends_with("/") {
+        fail cli_err("invalid cache key '$key' (expected 'shared/<name>' or 'project/<project>/<name>')")
+    }
+    let parts = key.split("/")
+    if parts.len() == 2 && parts[0] == "shared" && conf.validate_ident(parts[1]) {
+        return
+    }
+    if parts.len() == 3 && parts[0] == "project" && conf.validate_ident(parts[1]) && conf.validate_ident(parts[2]) {
+        return
+    }
+    fail cli_err("invalid cache key '$key' (expected 'shared/<name>' or 'project/<project>/<name>')")
+}
+
+pub fn cmd_cache_rm(
+    layout: state.Layout,
+    key: str,
+    active_cache_keys: Vec<str>,
+) needs { std.sys.Fs, std.sys.Stdio, linux_ns.Linux } fails { CliError } {
+    validate_cache_key_arg(key)?
+    if active_cache_keys.contains(key) {
+        fail cli_err("cache '$key' is currently mounted by an active session; stop the session first")
+    }
+    let data_dir = state.cache_data_dir(layout, key)
+    let meta_path = state.cache_meta_path(layout, key)
+    let exists_dir = std.sys.Fs.exists(data_dir) catch { std.sys.IoError { .. } => false }
+    let exists_meta = std.sys.Fs.exists(meta_path) catch { std.sys.IoError { .. } => false }
+    if !exists_dir && !exists_meta {
+        fail cli_err("cache '$key' not found")
+    }
+    if exists_dir {
+        linux_ns.wipe_dir_safe(data_dir) catch {
+            e => fail cli_err("failed to wipe cache '$key': ${e.msg}")
+        }
+    }
+    if exists_meta {
+        remove_if_present(meta_path)
+    }
+    write_stdout("Removed cache $key\n")?
+}
+
+pub fn cmd_cache_clear(
+    layout: state.Layout,
+    confirmed: bool,
+    active_cache_keys: Vec<str>,
+) needs { std.sys.Fs, std.sys.Stdio, linux_ns.Linux } fails { CliError } {
+    if !confirmed {
+        fail cli_err("refusing to clear all caches without '--yes'")
+    }
+    let caches = list_all_caches(layout)
+    let removed: u64 = 0
+    let skipped: u64 = 0
+    for m in caches {
+        if active_cache_keys.contains(m.key) {
+            skipped += 1
+            continue
+        }
+        let data_dir = state.cache_data_dir(layout, m.key)
+        let meta_path = state.cache_meta_path(layout, m.key)
+        linux_ns.wipe_dir_safe(data_dir) catch {
+            e => fail cli_err("failed to wipe cache '${m.key}': ${e.msg}")
+        }
+        remove_if_present(meta_path)
+        removed += 1
+    }
+    write_stdout("Cleared $removed cache(s) (skipped $skipped active)\n")?
+}
