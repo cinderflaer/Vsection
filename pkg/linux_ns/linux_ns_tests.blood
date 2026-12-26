@@ -1367,3 +1367,65 @@ test "build_qemu_vm_argv supports x86_64 and aarch64 with virtiofs, memfd, QMP, 
     assert arm.contains("-nic")
     assert arm.contains("none")
 }
+
+test "qemu_escape_opt escapes commas and backend validators reject colons and whitespace" {
+    assert qemu_escape_opt("/tmp/a,b/c,d.sock") == "/tmp/a,,b/c,,d.sock"
+    assert qemu_escape_opt("/tmp/plain.sock") == "/tmp/plain.sock"
+
+    let q_comma = build_qemu_vm_argv(QemuVmSpec {
+        arch: .X86_64
+        bin: ""
+        vcpus: 1
+        memory_bytes: 134217728
+        kernel: "/boot/bzImage"
+        initrd: ""
+        hostname: "vm"
+        workdir_guest: "/work"
+        network: false
+        console_log: "/tmp/c.log"
+        qmp_sock: "/tmp/a,b/qmp.sock"
+        shares: [
+            VirtiofsShare {
+                tag: "rootfs"
+                sock_path: "/tmp/x,y/vfs.sock"
+                shared_dir: "/r"
+                read_only: false
+            },
+        ]
+    })
+    assert q_comma.contains("socket,id=vfs_rootfs,path=/tmp/x,,y/vfs.sock")
+    assert q_comma.contains("unix:/tmp/a,,b/qmp.sock,server=on,wait=off")
+
+    // nspawn colon rejection
+    let ok_spec = NspawnSpec {
+        bin: "systemd-nspawn"
+        machine_id: "m1"
+        hostname: "h"
+        rootfs_path: "/nix/store/r"
+        upper_dir: "/state/u"
+        workdir_host: "/state/w"
+        workdir_guest: "/work"
+        caches: [BindMount { host_path: "/cache/c", guest_path: "/root/.c", read_only: false }]
+        mounts: [BindMount { host_path: "/host/m", guest_path: "/mnt/m", read_only: true }]
+        network: true
+        user_name: "root"
+        env: []
+        cmd: []
+    }
+    validate_nspawn_paths(ok_spec)?
+
+    let bad_rootfs = ok_spec.clone()
+    bad_rootfs.rootfs_path = "/nix/store/bad:dir"
+    assert (try validate_nspawn_paths(bad_rootfs)).is_err()
+
+    let bad_mount = ok_spec.clone()
+    bad_mount.mounts = [BindMount { host_path: "/host/a:b", guest_path: "/mnt/m", read_only: true }]
+    assert (try validate_nspawn_paths(bad_mount)).is_err()
+
+    // QEMU -append whitespace rejection
+    validate_qemu_cmdline_params("vm-host", "/work")?
+    assert (try validate_qemu_cmdline_params("vm host", "/work")).is_err()
+    assert (try validate_qemu_cmdline_params("vm", "/work init=/bin/sh")).is_err()
+    assert (try validate_qemu_cmdline_params("vm\t1", "/work")).is_err()
+    assert (try validate_qemu_cmdline_params("vm", "/work\nfoo")).is_err()
+}

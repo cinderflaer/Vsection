@@ -65,6 +65,61 @@ pub fn sanitize_machine_name(raw: str) -> str {
     if s.is_empty() { "session" } else { s }
 }
 
+/// Escapes commas in a QEMU QemuOpts string value (`,` -> `,,`).
+pub fn qemu_escape_opt(s: str) -> str {
+    s.replace(",", ",,")
+}
+
+priv fn has_colon(s: str) -> bool {
+    s.contains(":")
+}
+
+/// Validates that no path passed to `systemd-nspawn --overlay/--bind/--bind-ro` contains `:`.
+pub fn validate_nspawn_paths(spec: NspawnSpec) fails { Error } {
+    if has_colon(spec.rootfs_path) {
+        fail Error { code: -1, msg: "systemd-nspawn rootfs path must not contain ':'" }
+    }
+    if has_colon(spec.upper_dir) {
+        fail Error { code: -1, msg: "systemd-nspawn upper dir path must not contain ':'" }
+    }
+    if has_colon(spec.workdir_host) {
+        fail Error { code: -1, msg: "systemd-nspawn workdir host path must not contain ':'" }
+    }
+    if has_colon(spec.workdir_guest) {
+        fail Error { code: -1, msg: "systemd-nspawn workdir guest path must not contain ':'" }
+    }
+    for c in spec.caches {
+        if has_colon(c.host_path) || has_colon(c.guest_path) {
+            fail Error { code: -1, msg: "systemd-nspawn cache bind path must not contain ':'" }
+        }
+    }
+    for m in spec.mounts {
+        if has_colon(m.host_path) || has_colon(m.guest_path) {
+            fail Error { code: -1, msg: "systemd-nspawn mount bind path must not contain ':'" }
+        }
+    }
+}
+
+priv fn has_cmdline_whitespace(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Rejects whitespace or NUL bytes in values interpolated into QEMU `-append`.
+pub fn validate_qemu_cmdline_params(hostname: str, workdir_guest: str) fails { Error } {
+    if has_cmdline_whitespace(hostname) {
+        fail Error { code: -1, msg: "VM hostname must not contain whitespace or NUL bytes" }
+    }
+    if has_cmdline_whitespace(workdir_guest) {
+        fail Error { code: -1, msg: "VM workdir_guest must not contain whitespace or NUL bytes" }
+    }
+}
+
 /// Builds the exact `systemd-nspawn` argv vector for a session.
 /// Pure function: zero I/O, testable without root or systemd-nspawn installed.
 pub fn build_nspawn_argv(spec: NspawnSpec) -> Vec<str> {
@@ -173,8 +228,9 @@ pub fn build_qemu_vm_argv(spec: QemuVmSpec) -> Vec<str> {
         "node,memdev=mem",
     ]
     for s in spec.shares {
+        let esc_sock = qemu_escape_opt(s.sock_path)
         argv.push("-chardev")
-        argv.push("socket,id=vfs_${s.tag},path=${s.sock_path}")
+        argv.push("socket,id=vfs_${s.tag},path=$esc_sock")
         argv.push("-device")
         argv.push("vhost-user-fs-pci,chardev=vfs_${s.tag},tag=${s.tag}")
     }
@@ -193,8 +249,9 @@ pub fn build_qemu_vm_argv(spec: QemuVmSpec) -> Vec<str> {
         argv.push("file:${spec.console_log}")
     }
     if !spec.qmp_sock.is_empty() {
+        let esc_qmp = qemu_escape_opt(spec.qmp_sock)
         argv.push("-qmp")
-        argv.push("unix:${spec.qmp_sock},server=on,wait=off")
+        argv.push("unix:$esc_qmp,server=on,wait=off")
     }
     if spec.network {
         argv.push("-netdev")
@@ -381,6 +438,14 @@ pub fn send_qmp_quit(sock_path: str) needs { Linux } {
     }
 }
 
+priv fn reap_child_quiet(pid: i32) needs { Linux } {
+    let st = Vec.filled<i32>(1, 0)
+    let res = try Linux.waitpid(pid, mut st, WNOHANG)
+    if res is .Err(_) {
+        return
+    }
+}
+
 /// PID-reuse-safe process terminator (`SIGTERM` -> `pidfd_open` -> `SIGKILL`).
 pub fn stop_process_by_pid_ticks(pid: u64, start_ticks: u64) needs { Linux } fails { Error } {
     if pid == 0 || !is_anchor_alive(pid, start_ticks) {
@@ -395,6 +460,7 @@ pub fn stop_process_by_pid_ticks(pid: u64, start_ticks: u64) needs { Linux } fai
     defer close_quiet(pidfd)
 
     if !is_anchor_alive(pid, start_ticks) {
+        reap_child_quiet(pid.to_i32())
         return
     }
     let _ = Linux.kill(pid.to_i32(), SIGTERM) catch {
@@ -409,13 +475,16 @@ pub fn stop_process_by_pid_ticks(pid: u64, start_ticks: u64) needs { Linux } fai
     if pidfd >= 0 {
         let _ = wait_pidfd_exit(pidfd, 5000)
         if !is_anchor_alive(pid, start_ticks) {
+            reap_child_quiet(pid.to_i32())
             return
         }
     } else if wait_exit_adaptive(pid, start_ticks, 5000) {
+        reap_child_quiet(pid.to_i32())
         return
     }
 
     if !is_anchor_alive(pid, start_ticks) {
+        reap_child_quiet(pid.to_i32())
         return
     }
     let _ = Linux.kill(pid.to_i32(), SIGKILL) catch {
@@ -430,15 +499,18 @@ pub fn stop_process_by_pid_ticks(pid: u64, start_ticks: u64) needs { Linux } fai
     if pidfd >= 0 {
         let _ = wait_pidfd_exit(pidfd, 5000)
         if !is_anchor_alive(pid, start_ticks) {
+            reap_child_quiet(pid.to_i32())
             return
         }
     } else if wait_exit_adaptive(pid, start_ticks, 5000) {
+        reap_child_quiet(pid.to_i32())
         return
     }
 
     if is_anchor_alive(pid, start_ticks) {
         fail Error { code: -1, msg: "process pid $pid did not exit after SIGKILL" }
     }
+    reap_child_quiet(pid.to_i32())
 }
 
 pub fn stop_process_best_effort(pid: u64, start_ticks: u64) needs { Linux } {

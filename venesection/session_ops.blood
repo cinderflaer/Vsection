@@ -985,7 +985,7 @@ pub fn create_session(
             vm_qmp_sock: ""
         }
         let guest_env = build_guest_env(rec, user_spec)
-        let argv = linux_ns.build_nspawn_argv(linux_ns.NspawnSpec {
+        let nspawn_spec = linux_ns.NspawnSpec {
             bin: prereqs.bin.clone()
             machine_id: session_id.clone()
             hostname: cfg.hostname.clone()
@@ -999,7 +999,14 @@ pub fn create_session(
             user_name: user_spec.name.clone()
             env: guest_env
             cmd: ["/bin/sh", "-c", "while true; do sleep 3600; done"]
-        })
+        }
+        linux_ns.validate_nspawn_paths(nspawn_spec) catch {
+            e => {
+                rollback_wipe_dir(sdir)
+                fail cli_err(e.msg)
+            }
+        }
+        let argv = linux_ns.build_nspawn_argv(nspawn_spec)
         let handle = linux_ns.spawn_daemon_command(prereqs.bin, argv, host_env_passthrough(), .None) catch {
             e => {
                 rollback_wipe_dir(sdir)
@@ -1088,6 +1095,13 @@ pub fn create_session(
 
         let qmp_sock = state.session_vm_qmp_sock_path(layout, session_id)
         let console_log = state.session_vm_console_log_path(layout, session_id)
+        linux_ns.validate_qemu_cmdline_params(cfg.hostname, cfg.workdir) catch {
+            e => {
+                stop_helpers_best_effort(helper_pids, helper_ticks)
+                rollback_wipe_dir(sdir)
+                fail cli_err(e.msg)
+            }
+        }
         let qargv = linux_ns.build_qemu_vm_argv(linux_ns.QemuVmSpec {
             arch: prereqs.arch
             bin: prereqs.qemu_bin.clone()
@@ -1439,7 +1453,8 @@ pub fn cmd_exec(
     if mode == "vm" {
         if std.sys.Env.var("VENESECTION_QEMU_BIN") is .Some(ov) {
             if !ov.is_empty() && resolve_executable_candidate(ov) is .Some(qbin) {
-                let argv: Vec<str> = [qbin.clone(), "-qmp", "unix:${rec.vm_qmp_sock}", "--"]
+                let esc_qmp = linux_ns.qemu_escape_opt(rec.vm_qmp_sock)
+                let argv: Vec<str> = [qbin.clone(), "-qmp", "unix:$esc_qmp", "--"]
                 for a in opts.cmd {
                     argv.push(a.clone())
                 }
@@ -1826,7 +1841,7 @@ pub fn cmd_run(
         } else {
             opts.cmd.clone()
         }
-        let argv = linux_ns.build_nspawn_argv(linux_ns.NspawnSpec {
+        let nspawn_spec = linux_ns.NspawnSpec {
             bin: prereqs.bin.clone()
             machine_id: session_id
             hostname: cfg.hostname.clone()
@@ -1840,7 +1855,11 @@ pub fn cmd_run(
             user_name: user_spec.name.clone()
             env: build_guest_env(dummy_rec, user_spec)
             cmd: run_cmd
-        })
+        }
+        linux_ns.validate_nspawn_paths(nspawn_spec) catch {
+            e => fail cli_err(e.msg)
+        }
+        let argv = linux_ns.build_nspawn_argv(nspawn_spec)
         return linux_ns.spawn_foreground_command(prereqs.bin, argv, host_env_passthrough()) catch {
             e => fail cli_err("nspawn run failed: ${e.msg}")
         }
@@ -1855,7 +1874,8 @@ pub fn cmd_run(
         defer {
             rollback_destroy_session(layout, rec)
         }
-        let argv: Vec<str> = [prereqs.qemu_bin.clone(), "-qmp", "unix:${rec.vm_qmp_sock}", "--"]
+        let esc_qmp = linux_ns.qemu_escape_opt(rec.vm_qmp_sock)
+        let argv: Vec<str> = [prereqs.qemu_bin.clone(), "-qmp", "unix:$esc_qmp", "--"]
         for a in opts.cmd {
             argv.push(a.clone())
         }
@@ -1969,6 +1989,10 @@ pub fn cmd_snapshot_create(
         fail usage_err("invalid snapshot name '$name'")
     }
     let rec = pick_any_session(layout, session_opt)?
+    let mode = state.effective_mode(rec)
+    if mode != "ns" {
+        fail cli_err("reset is currently supported only for mode = \"ns\" sessions (session '${rec.id}' uses mode = \"$mode\")")
+    }
     let sdir = state.session_dir(layout, rec.id)
     let snaps_dir = state.snapshots_dir(layout, rec.id)
     let snap_dir = state.snapshot_dir(layout, rec.id, name)
@@ -2123,6 +2147,10 @@ pub fn cmd_reset(
         fail usage_err("invalid snapshot name '$name'")
     }
     let rec = pick_any_session(layout, session_opt)?
+    let mode = state.effective_mode(rec)
+    if mode != "ns" {
+        fail cli_err("reset is currently supported only for mode = \"ns\" sessions (session '${rec.id}' uses mode = \"$mode\")")
+    }
     let sdir = state.session_dir(layout, rec.id)
     let snap_dir = state.snapshot_dir(layout, rec.id, name)
     let meta_path = state.snapshot_meta_path(layout, rec.id, name)
