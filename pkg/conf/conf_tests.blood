@@ -1164,6 +1164,9 @@ test "app catalog resolution, aliases, versions, and validation" {
         "",
         ".hidden",
         "-flag",
+        "+plus",
+        "trailing.",
+        "dot.@1",
         "@12",
         "foo..bar",
         "foo@",
@@ -1254,6 +1257,50 @@ test "edit_apps_in_toml preserves comments and other tables" {
     let r2 = edit_apps_in_toml(no_apps, ["git"], [])?
     assert r2.added == ["git"]
     assert parse(r2.text)?.apps == ["git"]
+
+    // Adding to config with tables ([env], [[cache]]) and no apps key inserts BEFORE first table
+    let with_tables = """
+    # header comment
+    name = "tables-only"
+    channel = "26.05"
+
+    [env]
+    FOO = "bar"
+
+    [setup]
+    on_create = [
+      \"\"\"
+      [not-a-table]
+      \"\"\"
+    ]
+
+    [[cache]]
+    name = "cc"
+    target = "/root/.cache/cc"
+    ttl = "7d"
+    scope = "shared"
+    """
+    let r3 = edit_apps_in_toml(with_tables, ["git", "fd"], [])?
+    let p3 = parse(r3.text)?
+    assert p3.apps == ["git", "fd"]
+    assert p3.devtools == ["fd", "git"]
+    assert r3.text.contains("# header comment")
+    assert r3.text.contains("FOO = \"bar\"")
+    assert r3.text.contains("[[cache]]")
+
+    // Legacy [packages].devtools without top-level apps fails early with actionable error
+    let legacy_pkgs = """
+    [system]
+    name = "legacy"
+
+    [packages]
+    devtools = ["git"]
+    """
+    let leg_res = try edit_apps_in_toml(legacy_pkgs, ["fd"], [])
+    assert leg_res.is_err()
+    if leg_res is .Err(e) {
+        assert e.msg.contains("devtools")
+    }
 }
 
 test "parse flat app-list system.conf, hybrid [system], and channel validation" {
@@ -1384,6 +1431,9 @@ priv fn sample_closure(root_pkgs: Vec<str>, hash_suffix: str) -> LockedArchClosu
 test "SystemLock encode/decode, lock_path_for_conf, matching, and closure env id" {
     assert lock_path_for_conf("system.conf") == "system.lock"
     assert lock_path_for_conf("/a/b/foo.conf") == "/a/b/foo.lock"
+    assert lock_path_for_conf("/a/b/foo.toml") == "/a/b/foo.lock"
+    assert lock_path_for_conf("/dir/.conf") == "/dir/.conf.lock"
+    assert lock_path_for_conf("/dir/.toml") == "/dir/.toml.lock"
     assert lock_path_for_conf("/a/b/mycfg") == "/a/b/mycfg.lock"
 
     let x86 = sample_closure(["git", "gnutar"], "1")
@@ -1410,6 +1460,61 @@ test "SystemLock encode/decode, lock_path_for_conf, matching, and closure env id
     assert !lock_matches_config(decoded, "latest", ["gnutar", "git"], "x86_64-linux")
     assert !lock_matches_config(decoded, "26.05", ["git"], "x86_64-linux")
     assert !lock_matches_config(decoded, "26.05", ["gnutar", "git"], "aarch64-linux")
+
+    // Invalid app spec in lock.apps returns false rather than falling back to raw strings
+    let bad_app_lock = SystemLock {
+        version: LOCKFILE_VERSION,
+        channel: "26.05",
+        apps: ["node@99"],
+        x86_64_linux: .Some(x86.clone()),
+        aarch64_linux: .None,
+    }
+    assert !lock_matches_config(bad_app_lock, "26.05", ["node@99"], "x86_64-linux")
+
+    // Length-prefixed (path, nar_hash) hashing distinguishes colon-shifted boundaries
+    let c_a = LockedArchClosure {
+        root_packages: ["git"],
+        bash_path: "",
+        coreutils_path: "",
+        glibc_path: "",
+        cacert_path: "",
+        tzdata_path: "",
+        items: [
+            LockedStoreItem {
+                path: "a:b",
+                url: "",
+                compression: "",
+                file_hash: "",
+                file_size: 0,
+                nar_hash: "c",
+                nar_size: 0,
+                references: [],
+                sig: "",
+            },
+        ],
+    }
+    let c_b = LockedArchClosure {
+        root_packages: ["git"],
+        bash_path: "",
+        coreutils_path: "",
+        glibc_path: "",
+        cacert_path: "",
+        tzdata_path: "",
+        items: [
+            LockedStoreItem {
+                path: "a",
+                url: "",
+                compression: "",
+                file_hash: "",
+                file_size: 0,
+                nar_hash: "b:c",
+                nar_size: 0,
+                references: [],
+                sig: "",
+            },
+        ],
+    }
+    assert compute_env_id_from_closure(c_a, "x86_64-linux") != compute_env_id_from_closure(c_b, "x86_64-linux")
 
     // Wrong version / channel rejected on decode
     assert (try decode_system_lock("{\"version\":1,\"channel\":\"26.05\",\"apps\":[]}")).is_err()

@@ -158,7 +158,10 @@ pub fn validate_app_spec(spec: str) -> bool {
         return false
     }
     let first = spec.byte(0)
-    if first == '.' || first == '-' || first == '@' {
+    if first == '.' || first == '-' || first == '@' || first == '+' {
+        return false
+    }
+    if spec.byte(spec.len() - 1) == '.' {
         return false
     }
     let at_pos: Option<u64> = .None
@@ -166,7 +169,7 @@ pub fn validate_app_spec(spec: str) -> bool {
     for i in 0..spec.len() {
         let b = spec.byte(i)
         if b == '@' {
-            if at_pos.is_some() {
+            if at_pos.is_some() || prev_dot {
                 return false
             }
             at_pos = .Some(i)
@@ -290,6 +293,101 @@ pub fn format_apps_toml_array(apps: Vec<str>) -> str {
     out
 }
 
+priv fn find_first_table_header_offset(raw: str) -> Option<u64> {
+    let n = raw.len()
+    let pos: u64 = 0
+    let in_triple_dq = false
+    let in_triple_sq = false
+    while pos < n {
+        let line_start = pos
+        while pos < n && raw.byte(pos) != '\n' {
+            pos += 1
+        }
+        let line_end = pos
+        if pos < n && raw.byte(pos) == '\n' {
+            pos += 1
+        }
+
+        if !in_triple_dq && !in_triple_sq {
+            let j = line_start
+            while j < line_end && (raw.byte(j) == ' ' || raw.byte(j) == '\t') {
+                j += 1
+            }
+            if j < line_end && raw.byte(j) == '[' {
+                return .Some(line_start)
+            }
+        }
+
+        let k = line_start
+        while k < line_end {
+            let b = raw.byte(k)
+            if in_triple_dq {
+                if b == '\\' {
+                    k += 2
+                    continue
+                }
+                if k + 2 < line_end && b == '"' && raw.byte(k + 1) == '"' && raw.byte(k + 2) == '"' {
+                    in_triple_dq = false
+                    k += 3
+                    continue
+                }
+                k += 1
+                continue
+            }
+            if in_triple_sq {
+                if k + 2 < line_end && b == '\'' && raw.byte(k + 1) == '\'' && raw.byte(k + 2) == '\'' {
+                    in_triple_sq = false
+                    k += 3
+                    continue
+                }
+                k += 1
+                continue
+            }
+            if b == '#' {
+                break
+            }
+            if k + 2 < line_end && b == '"' && raw.byte(k + 1) == '"' && raw.byte(k + 2) == '"' {
+                in_triple_dq = true
+                k += 3
+                continue
+            }
+            if k + 2 < line_end && b == '\'' && raw.byte(k + 1) == '\'' && raw.byte(k + 2) == '\'' {
+                in_triple_sq = true
+                k += 3
+                continue
+            }
+            if b == '"' {
+                k += 1
+                while k < line_end {
+                    let sb = raw.byte(k)
+                    if sb == '\\' {
+                        k += 2
+                        continue
+                    }
+                    k += 1
+                    if sb == '"' {
+                        break
+                    }
+                }
+                continue
+            }
+            if b == '\'' {
+                k += 1
+                while k < line_end {
+                    let sb = raw.byte(k)
+                    k += 1
+                    if sb == '\'' {
+                        break
+                    }
+                }
+                continue
+            }
+            k += 1
+        }
+    }
+    .None
+}
+
 pub fn edit_apps_in_toml(raw: str, add: Vec<str>, remove: Vec<str>) -> EditAppsResult fails { Error } {
     for a in add {
         let _ = resolve_app_spec(a)?
@@ -298,8 +396,15 @@ pub fn edit_apps_in_toml(raw: str, add: Vec<str>, remove: Vec<str>) -> EditAppsR
     let root = toml.parse(raw) catch {
         toml.Error { line, col, msg, .. } => fail Error { line, col, msg }
     }
-    let current = opt_str_list(root, "root", "apps")?
     let has_apps_key = root.get("apps").is_some()
+    if !has_apps_key {
+        if root.get("packages") is .Some(pkg_tbl) {
+            if pkg_tbl.get("devtools").is_some() {
+                fail app_err("cannot edit top-level 'apps' when legacy [packages].devtools is present; migrate [packages].devtools to top-level 'apps' first")
+            }
+        }
+    }
+    let current = opt_str_list(root, "root", "apps")?
 
     let updated: Vec<str> = []
     for app in current {
@@ -347,13 +452,28 @@ pub fn edit_apps_in_toml(raw: str, add: Vec<str>, remove: Vec<str>) -> EditAppsR
             toml.EditError.Conflict { path, msg } => fail app_err("apps edit conflict at $path: $msg"),
         }
     } else {
-        let next_raw = raw.clone()
-        if !next_raw.is_empty() && !next_raw.ends_with("\n") {
-            next_raw.push("\n")
+        let next_raw = if find_first_table_header_offset(raw) is .Some(insert_at) {
+            let prefix = raw[0..insert_at].clone()
+            let suffix = raw[insert_at..raw.len()].clone()
+            let out = prefix
+            if !out.is_empty() && !out.ends_with("\n") {
+                out.push("\n")
+            }
+            out.push("apps = ")
+            out.push(formatted)
+            out.push("\n\n")
+            out.push(suffix)
+            out
+        } else {
+            let out = raw.clone()
+            if !out.is_empty() && !out.ends_with("\n") {
+                out.push("\n")
+            }
+            out.push("\napps = ")
+            out.push(formatted)
+            out.push("\n")
+            out
         }
-        next_raw.push("\napps = ")
-        next_raw.push(formatted)
-        next_raw.push("\n")
         let _ = toml.parse(next_raw) catch {
             toml.Error { line, col, msg, .. } => fail Error { line, col, msg }
         }

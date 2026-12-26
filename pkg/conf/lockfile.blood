@@ -38,7 +38,18 @@ pub struct SystemLock {
 }
 
 pub fn lock_path_for_conf(conf_path: str) -> str {
-    if conf_path.ends_with(".conf") && conf_path.len() > 5 {
+    let last_slash: Option<u64> = .None
+    for i in 0..conf_path.len() {
+        if conf_path.byte(i) == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    let base_start: u64 = match last_slash {
+        .Some(idx) => idx + 1,
+        .None => 0,
+    }
+    let basename = conf_path[base_start..conf_path.len()]
+    if (basename.ends_with(".conf") || basename.ends_with(".toml")) && basename.len() > 5 {
         let stem = conf_path[0..(conf_path.len() - 5)].clone()
         return "${stem}.lock"
     }
@@ -105,7 +116,7 @@ pub fn lock_matches_config(
     let got_res = try resolve_all_apps(lock.apps)
     let got = match got_res {
         .Ok(xs) => xs,
-        .Err(_) => dedup_sort_strs(lock.apps),
+        .Err(_) => return false,
     }
     if want.len() != got.len() {
         return false
@@ -130,14 +141,34 @@ pub fn compute_env_id_from_closure(closure: LockedArchClosure, system: str) -> s
         push_len_str(mut buf, r)
     }
 
-    let entries: Vec<str> = []
+    let pairs: Vec<(str, str)> = []
     for it in closure.items {
-        entries.push("${it.path}:${it.nar_hash}")
+        pairs.push((it.path.clone(), it.nar_hash.clone()))
     }
-    let sorted_entries = dedup_sort_strs(entries)
-    buf.push_u64_le(sorted_entries.len())
-    for e in sorted_entries {
-        push_len_str(mut buf, e)
+    pairs.sort_by { a, b =>
+        let c = cmp_str(a.0, b.0)
+        if c != .Equal {
+            c
+        } else {
+            cmp_str(a.1, b.1)
+        }
+    }
+    let unique_pairs: Vec<(str, str)> = []
+    for p in pairs {
+        let is_dup = if unique_pairs.is_empty() {
+            false
+        } else {
+            let prev = unique_pairs[unique_pairs.len() - 1]
+            prev.0 == p.0 && prev.1 == p.1
+        }
+        if !is_dup {
+            unique_pairs.push((p.0.clone(), p.1.clone()))
+        }
+    }
+    buf.push_u64_le(unique_pairs.len())
+    for p in unique_pairs {
+        push_len_str(mut buf, p.0)
+        push_len_str(mut buf, p.1)
     }
 
     let digest = std.hash.blake3(buf.view_of())
