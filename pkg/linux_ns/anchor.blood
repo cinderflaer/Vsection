@@ -568,6 +568,7 @@ priv fn anchor_control_loop(sock_fd: i32, proxy_tcp_fd: i32) needs { Linux } {
     let req_len = req_buf.len()
     let pong = std.bytes.of_str("PONG\n")
     let ok_msg = std.bytes.of_str("OK\n")
+    let active_children: u64 = 0
 
     while true {
         // Reap any exited descendant processes.
@@ -577,16 +578,20 @@ priv fn anchor_control_loop(sock_fd: i32, proxy_tcp_fd: i32) needs { Linux } {
                 if pid <= 0 {
                     break
                 }
+                if active_children > 0 {
+                    active_children -= 1
+                }
             } else {
                 break
             }
         }
 
         let nfds: u64 = 1
+        let polling_proxy = proxy_tcp_fd >= 0 && active_children < MAX_PROXY_CONNS
         put_i32_le(mut pfd, 0, sock_fd)
         put_i16_le(mut pfd, 4, POLLIN)
         put_i16_le(mut pfd, 6, 0)
-        if proxy_tcp_fd >= 0 {
+        if polling_proxy {
             put_i32_le(mut pfd, 8, proxy_tcp_fd)
             put_i16_le(mut pfd, 12, POLLIN)
             put_i16_le(mut pfd, 14, 0)
@@ -629,7 +634,7 @@ priv fn anchor_control_loop(sock_fd: i32, proxy_tcp_fd: i32) needs { Linux } {
             }
         }
 
-        if proxy_tcp_fd >= 0 {
+        if polling_proxy {
             let proxy_rev = read_u16_le(pfd, 14).to_i16()
             if (proxy_rev & POLLIN) != 0 {
                 let pconn_res = try Linux.accept(proxy_tcp_fd, .None, .None)
@@ -642,6 +647,9 @@ priv fn anchor_control_loop(sock_fd: i32, proxy_tcp_fd: i32) needs { Linux } {
                             bridge_guest_conn_to_proxy(pconn, "/run/venesection-proxy.sock")
                             Linux.exit_raw(0)
                         } else {
+                            if bpid > 0 {
+                                active_children += 1
+                            }
                             close_quiet(pconn)
                         }
                     }

@@ -1664,14 +1664,27 @@ pub fn cmd_reset(
         env_keys: rec.env_keys.clone()
         env_vals: rec.env_vals.clone()
         cache_keys: rec.cache_keys.clone()
-        cgroup_path: new_cg_path
+        cgroup_path: new_cg_path.clone()
         user: rec.user.clone()
         network_mode: rec.network_mode.clone()
         proxy_pid: new_proxy_pid
         proxy_start_ticks: new_proxy_ticks
         proxy_port: rec.proxy_port
     }
-    write_str_atomic(state.session_json_path(layout, rec.id), state.encode_session(new_rec))?
+    write_str_atomic(state.session_json_path(layout, rec.id), state.encode_session(new_rec)) catch {
+        e => {
+            rollback_stop_anchor(layout, rec.id, handle.pid, handle.start_ticks)
+            if new_proxy_pid is .Some(ppid) {
+                if new_proxy_ticks is .Some(pticks) {
+                    linux_ns.stop_proxy(ppid, pticks)
+                }
+            }
+            if !new_cg_path.is_empty() {
+                linux_ns.remove_cgroup_best_effort(new_cg_path)
+            }
+            fail e
+        }
+    }
 
     write_stdout("Reset ${rec.id} to snapshot '$name' (${meta.backend}, pid=${new_rec.anchor_pid})\n")?
 }

@@ -919,8 +919,38 @@ pub fn host_matches_allowlist(allow: Vec<str>, host: str, port: u16) -> bool {
     false
 }
 
-/// Returns true only when an exact (non-wildcard) rule explicitly names `host` and matches `port`.
-/// Used by the allowlist proxy to permit loopback/private IP destinations only when explicitly configured.
+priv fn is_literal_ip_or_localhost(host_pattern: str) -> bool {
+    if host_pattern == "localhost" {
+        return true
+    }
+    if host_pattern.contains(":") {
+        return true
+    }
+    let parts = host_pattern.split(".")
+    if parts.len() != 4 {
+        return false
+    }
+    for p in parts {
+        if p.is_empty() || p.len() > 3 || !is_ascii_digits(p) {
+            return false
+        }
+        if p.len() > 1 && p.byte(0) == '0' {
+            return false
+        }
+        let n = std.num.parse_u64(p) catch {
+            std.Malformed { .. } => return false
+            std.Overflow { .. } => return false
+        }
+        if n > 255 {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true only when an exact (non-wildcard) allowlist rule explicitly names
+/// `localhost` or a literal IPv4/IPv6 address and matches `port`.
+/// Arbitrary domain rules (e.g. `"github.com"`) return false to prevent DNS-rebinding SSRF.
 pub fn is_explicit_host_rule(allow: Vec<str>, host: str, port: u16) -> bool {
     let norm_host = normalize_query_host(host)
     if norm_host.is_empty() || port == 0 {
@@ -929,7 +959,10 @@ pub fn is_explicit_host_rule(allow: Vec<str>, host: str, port: u16) -> bool {
     for entry in allow {
         let rule_res = try parse_allow_rule(entry)
         if rule_res is .Ok(rule) {
-            if !rule.is_wildcard && rule_matches_port(rule, port) && rule_matches_host(rule, norm_host) {
+            if !rule.is_wildcard
+                && is_literal_ip_or_localhost(rule.host_pattern)
+                && rule_matches_port(rule, port)
+                && rule_matches_host(rule, norm_host) {
                 return true
             }
         }

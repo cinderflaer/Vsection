@@ -1,7 +1,12 @@
 namespace linux_ns
 
 pub const PROXY_MAX_HEADER_BYTES: u64 = 8192
+pub const MAX_PROXY_CONNS: u64 = 64
 priv const PROXY_RELAY_BUF_SIZE: u64 = 16384
+priv const PROXY_READ_HEAD_POLL_MS: i32 = 1000
+priv const PROXY_READ_HEAD_MAX_POLLS: u64 = 10
+priv const PROXY_RELAY_POLL_MS: i32 = 30000
+priv const PROXY_RELAY_MAX_IDLE_POLLS: u64 = 10
 priv const DNS_TIMEOUT_MS: i32 = 3000
 
 pub struct ParsedProxyRequest {
@@ -263,6 +268,16 @@ pub fn is_disallowed_ip_v6(bytes: [u8]) -> bool {
     }
     if is_loopback { return true } // ::1
 
+    // IPv4-compatible IPv6 (deprecated): ::/96
+    let is_v4_compat = for i in 0..12 {
+        if bytes[i] != 0 {
+            break false
+        }
+    } else {
+        true
+    }
+    if is_v4_compat { return true }
+
     // IPv4-mapped IPv6: ::ffff:a.b.c.d
     let is_v4_mapped = bytes[10] == 0xff && bytes[11] == 0xff
     for i in 0..10 {
@@ -275,9 +290,26 @@ pub fn is_disallowed_ip_v6(bytes: [u8]) -> bool {
         return is_disallowed_ip_v4(bytes[12..16])
     }
 
-    if (bytes[0] & 0xfe) == 0xfc { return true }                   // fc00::/7 ULA
+    // NAT64 well-known prefix 64:ff9b::/96
+    let is_nat64_wk = bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xff && bytes[3] == 0x9b
+    if is_nat64_wk {
+        let rest_zero = for i in 4..12 {
+            if bytes[i] != 0 {
+                break false
+            }
+        } else {
+            true
+        }
+        if rest_zero { return true }
+        // NAT64 local-use prefix 64:ff9b:1::/48
+        if bytes[4] == 0x00 && bytes[5] == 0x01 { return true }
+    }
+
+    if bytes[0] == 0x20 && bytes[1] == 0x02 { return true }          // 2002::/16 6to4
+    if (bytes[0] & 0xfe) == 0xfc { return true }                     // fc00::/7 ULA
     if bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80 { return true } // fe80::/10 link-local
-    if bytes[0] == 0xff { return true }                            // ff00::/8 multicast
+    if bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0xc0 { return true } // fec0::/10 deprecated site-local
+    if bytes[0] == 0xff { return true }                              // ff00::/8 multicast
     false
 }
 
@@ -295,7 +327,7 @@ priv fn parse_host_and_port(authority: str, default_port: Option<u16>) -> (str, 
     if authority.is_empty() || has_ctl_or_space(authority) {
         fail proxy_err("invalid authority '$authority'")
     }
-    if authority.contains("@") || authority.contains("/") || authority.contains("?") || authority.contains("#") {
+    if authority.contains("@") || authority.contains("/") || authority.contains("?") || authority.contains("#") || authority.contains("\\") {
         fail proxy_err("forbidden character in authority '$authority'")
     }
     if authority.starts_with("[") {
@@ -344,8 +376,10 @@ priv fn parse_host_and_port(authority: str, default_port: Option<u16>) -> (str, 
     fail proxy_err("unbracketed IPv6 authority '$authority'")
 }
 
-priv fn validate_host_header_matches(lines: Vec<str>, expected_host: str) fails { Error } {
+priv fn validate_headers(lines: Vec<str>, expected_host: str, expected_port: u16) fails { Error } {
     let seen_host = false
+    let seen_te = false
+    let seen_cl = false
     for i in 1..lines.len() {
         let line = lines[i]
         if line.is_empty() {
@@ -365,11 +399,24 @@ priv fn validate_host_header_matches(lines: Vec<str>, expected_host: str) fails 
             }
             seen_host = true
             let val = line[(colon_idx + 1)..line.len()].trim()
-            let (h_host, _) = parse_host_and_port(val, .Some(80))?
+            let (h_host, h_port) = parse_host_and_port(val, .Some(0))?
             if h_host != expected_host {
                 fail proxy_err("Host header mismatch against request target")
             }
+            if h_port != 0 && h_port != expected_port {
+                fail proxy_err("Host header port mismatch against request target")
+            }
+        } else if lower_name == "transfer-encoding" {
+            seen_te = true
+        } else if lower_name == "content-length" {
+            if seen_cl {
+                fail proxy_err("duplicate Content-Length header")
+            }
+            seen_cl = true
         }
+    }
+    if seen_te && seen_cl {
+        fail proxy_err("request contains both Transfer-Encoding and Content-Length")
     }
 }
 
@@ -409,7 +456,7 @@ pub fn parse_proxy_request_head(raw: str) -> ParsedProxyRequest fails { Error } 
 
     if method == "CONNECT" {
         let (host, port) = parse_host_and_port(target, .None)?
-        validate_host_header_matches(lines, host)?
+        validate_headers(lines, host, port)?
         return ParsedProxyRequest {
             method: "CONNECT"
             is_connect: true
@@ -457,7 +504,7 @@ pub fn parse_proxy_request_head(raw: str) -> ParsedProxyRequest fails { Error } 
         fail proxy_err("invalid path in HTTP URI")
     }
     let (host, port) = parse_host_and_port(authority, .Some(80))?
-    validate_host_header_matches(lines, host)?
+    validate_headers(lines, host, port)?
 
     ParsedProxyRequest {
         method: method.clone()
@@ -547,6 +594,14 @@ priv fn match_rule_entry(entry: str, norm_host: str, port: u16, require_explicit
         }
         norm_host.byte(norm_host.len() - suf.len() - 1) == '.'
     } else {
+        if require_explicit {
+            let is_lit_or_local = host_part == "localhost"
+                || parse_ipv4_literal(host_part).is_some()
+                || parse_ipv6_literal(host_part).is_some()
+            if !is_lit_or_local {
+                return false
+            }
+        }
         norm_host == host_part
     }
 }
@@ -617,16 +672,36 @@ priv fn skip_dns_name(buf: [u8], start: u64) -> Option<u64> {
         if len == 0 {
             return .Some(pos + 1)
         }
-        if (len & 0xc0) == 0xc0 {
+        let top = len & 0xc0
+        if top == 0xc0 {
             if pos + 2 > buf.len() {
                 return .None
             }
             return .Some(pos + 2)
         }
+        if top != 0 {
+            // RFC 1035 §2.3.4: 01 and 10 label-length prefixes are reserved.
+            return .None
+        }
         pos = pos + 1 + len.to_u64()
         jumps += 1
     }
     .None
+}
+
+priv fn random_dns_txid() -> u16 needs { Linux } {
+    let fd_res = try Linux.open(c"/dev/urandom", O_RDONLY | O_CLOEXEC, 0)
+    if fd_res is .Ok(fd) {
+        defer close_quiet(fd)
+        let rb = Vec.filled<u8>(2, 0u8)
+        let got_res = try Linux.read(fd, mut rb, std.ffi.CSize.from_u64(2))
+        if got_res is .Ok(sz) {
+            if std.ffi.CSsize.to_i64(sz) == 2 {
+                return (rb[0].to_u16() << 8) | rb[1].to_u16()
+            }
+        }
+    }
+    (Linux.getpid() & 0xffff).to_u16()
 }
 
 priv fn query_dns_server(ns_ip: [u8], host: str, qtype: u16) -> Option<(bool, Vec<u8>)> needs { Linux } {
@@ -645,7 +720,7 @@ priv fn query_dns_server(ns_ip: [u8], host: str, qtype: u16) -> Option<(bool, Ve
     }
 
     let pkt = std.bytes.Bytes.new()
-    let txid: u16 = (Linux.getpid() & 0xffff).to_u16()
+    let txid: u16 = random_dns_txid()
     pkt.push_u16_be(txid)
     pkt.push_u16_be(0x0100) // RD = 1
     pkt.push_u16_be(1)      // QDCOUNT
@@ -683,6 +758,10 @@ priv fn query_dns_server(ns_ip: [u8], host: str, qtype: u16) -> Option<(bool, Ve
     let bytes = resp[0..got.to_u64()]
     let r_txid = (bytes[0].to_u16() << 8) | bytes[1].to_u16()
     if r_txid != txid {
+        return .None
+    }
+    // RFC 1035: QR bit (bit 7 of byte 2) must be 1 for a response.
+    if (bytes[2] & 0x80) == 0 {
         return .None
     }
     let rcode = bytes[3] & 0x0f
@@ -770,7 +849,10 @@ priv fn read_resolv_nameservers() -> Vec<Vec<u8>> needs { Linux } {
     let out: Vec<Vec<u8>> = []
     let text = read_file_fd_text_max("/etc/resolv.conf", 16384) catch { Error { .. } => return out }
     for line in text.lines() {
-        let t = line.trim()
+        let hash_idx = line.find("#") catch { NotFound => line.len() }
+        let semi_idx = line.find(";") catch { NotFound => line.len() }
+        let cut = if hash_idx < semi_idx { hash_idx } else { semi_idx }
+        let t = line[0..cut].trim()
         if !t.starts_with("nameserver ") && !t.starts_with("nameserver\t") {
             continue
         }
@@ -835,6 +917,7 @@ priv fn relay_bidirectional(fd_a: i32, fd_b: i32) needs { Linux } {
     let a_open = true
     let b_open = true
 
+    let idle_polls: u64 = 0
     while a_open || b_open {
         let nfds: u64 = 0
         let idx_a: i64 = -1
@@ -856,11 +939,16 @@ priv fn relay_bidirectional(fd_a: i32, fd_b: i32) needs { Linux } {
         if nfds == 0 {
             break
         }
-        let ready = try Linux.poll(mut pfds, std.ffi.CNfds.from_u64(nfds), 30000)
+        let ready = try Linux.poll(mut pfds, std.ffi.CNfds.from_u64(nfds), PROXY_RELAY_POLL_MS)
         let .Ok(n) = ready else { break }
         if n <= 0 {
+            idle_polls += 1
+            if idle_polls >= PROXY_RELAY_MAX_IDLE_POLLS {
+                break
+            }
             continue
         }
+        idle_polls = 0
 
         if idx_a >= 0 {
             let rev = read_u16_le(pfds, idx_a.to_u64() * 8 + 6).to_i16()
@@ -912,7 +1000,24 @@ priv fn relay_bidirectional(fd_a: i32, fd_b: i32) needs { Linux } {
     }
 }
 
-priv fn rewrite_plain_http_request(raw: [u8], parsed: ParsedProxyRequest) -> Vec<u8> {
+priv fn is_hop_by_hop_header(lower_name: str, extra_conn_headers: Vec<str>) -> bool {
+    if lower_name == "connection"
+        || lower_name == "proxy-connection"
+        || lower_name == "proxy-authorization"
+        || lower_name == "keep-alive"
+        || lower_name == "te"
+        || lower_name == "upgrade" {
+        return true
+    }
+    for h in extra_conn_headers {
+        if lower_name == h {
+            return true
+        }
+    }
+    false
+}
+
+pub fn rewrite_plain_http_request(raw: [u8], parsed: ParsedProxyRequest) -> Vec<u8> {
     let head_bytes = raw[0..parsed.header_end]
     let head_str = std.text.from_utf8_slice(head_bytes) catch {
         std.Malformed { .. } => return raw.to_vec()
@@ -920,12 +1025,31 @@ priv fn rewrite_plain_http_request(raw: [u8], parsed: ParsedProxyRequest) -> Vec
     let body_tail = raw[parsed.header_end..raw.len()]
     let end_idx = parsed.header_end - 4
     let lines = head_str[0..end_idx].clone().split("\r\n")
+
+    // Collect any header names listed inside `Connection:` values (RFC 9110 §7.6.1).
+    let extra_conn_headers: Vec<str> = []
+    for i in 1..lines.len() {
+        let line = lines[i]
+        let lower = ascii_lower_str(line)
+        if lower.starts_with("connection:") {
+            let val = lower[11..lower.len()].clone()
+            let tokens = val.split(",")
+            for tok in tokens {
+                let name = tok.trim()
+                if !name.is_empty() && !extra_conn_headers.contains(name) {
+                    extra_conn_headers.push(name)
+                }
+            }
+        }
+    }
+
     let out = std.bytes.Bytes.new()
     out.push_str("${parsed.method} ${parsed.origin_path} ${parsed.http_version}\r\n")
     for i in 1..lines.len() {
         let line = lines[i]
-        let lower = ascii_lower_str(line)
-        if lower.starts_with("proxy-connection:") || lower.starts_with("connection:") {
+        let colon_idx = line.find(":") catch { NotFound => continue }
+        let lower_name = ascii_lower_str(line[0..colon_idx].clone())
+        if is_hop_by_hop_header(lower_name, extra_conn_headers) {
             continue
         }
         out.push_str(line)
@@ -940,7 +1064,21 @@ priv fn read_http_head_buf(fd: i32) -> Option<Vec<u8>> needs { Linux } {
     let buf = std.bytes.Bytes.new()
     let chunk = Vec.filled<u8>(4096, 0u8)
     let chunk_len = chunk.len()
+    let pfd = Vec.filled<u8>(8, 0u8)
+    let polls: u64 = 0
     while buf.len() < PROXY_MAX_HEADER_BYTES {
+        put_i32_le(mut pfd, 0, fd)
+        put_i16_le(mut pfd, 4, POLLIN)
+        put_i16_le(mut pfd, 6, 0)
+        let ready = try Linux.poll(mut pfd, std.ffi.CNfds.from_u64(1), PROXY_READ_HEAD_POLL_MS)
+        let .Ok(rn) = ready else { return .None }
+        if rn <= 0 {
+            polls += 1
+            if polls >= PROXY_READ_HEAD_MAX_POLLS {
+                return .None
+            }
+            continue
+        }
         let got_res = try Linux.read(fd, mut chunk, std.ffi.CSize.from_u64(chunk_len))
         let .Ok(got_sz) = got_res else { return .None }
         let got = std.ffi.CSsize.to_i64(got_sz)
@@ -1046,12 +1184,16 @@ priv fn handle_proxy_client(client_fd: i32, allow: Vec<str>) needs { Linux } {
 priv fn proxy_accept_loop(sock_fd: i32, allow: Vec<str>) needs { Linux } {
     let pfd = Vec.filled<u8>(8, 0u8)
     let st = Vec.filled<i32>(1, 0)
+    let active_children: u64 = 0
     while true {
         while true {
             let reaped = try Linux.waitpid(-1, mut st, WNOHANG)
             if reaped is .Ok(pid) {
                 if pid <= 0 {
                     break
+                }
+                if active_children > 0 {
+                    active_children -= 1
                 }
             } else {
                 break
@@ -1068,12 +1210,20 @@ priv fn proxy_accept_loop(sock_fd: i32, allow: Vec<str>) needs { Linux } {
         let conn_res = try Linux.accept(sock_fd, .None, .None)
         if conn_res is .Ok(conn) {
             if conn >= 0 {
+                if active_children >= MAX_PROXY_CONNS {
+                    send_http_error(conn, "503 Service Unavailable", "too many concurrent proxy connections\n")
+                    close_quiet(conn)
+                    continue
+                }
                 let cpid = Linux.fork() catch { std.os.Errno { .. } => -1i32 }
                 if cpid == 0 {
                     close_quiet(sock_fd)
                     handle_proxy_client(conn, allow)
                     Linux.exit_raw(0)
                 } else {
+                    if cpid > 0 {
+                        active_children += 1
+                    }
                     close_quiet(conn)
                 }
             }
@@ -1142,6 +1292,25 @@ pub fn spawn_allowlist_proxy(sock_path: str, allow: Vec<str>) -> AnchorHandle ne
             let _ = try_write_all_fd(fds[1], std.bytes.of_str("ERR:${err.msg}\n"))
             close_quiet(fds[1])
             Linux.exit_raw(1)
+        }
+        provide { std.mem.Arena } {
+            let csock = cstr_or_err(sock_path) catch {
+                err => {
+                    close_quiet(sock_fd)
+                    let _ = try_write_all_fd(fds[1], std.bytes.of_str("ERR:${err.msg}\n"))
+                    close_quiet(fds[1])
+                    Linux.exit_raw(1)
+                    c""
+                }
+            }
+            let cm_res = try Linux.chmod(csock, 0o600)
+            if cm_res is .Err(e) {
+                close_quiet(sock_fd)
+                let err = errno_error("chmod(proxy.sock, 0600)", e)
+                let _ = try_write_all_fd(fds[1], std.bytes.of_str("ERR:${err.msg}\n"))
+                close_quiet(fds[1])
+                Linux.exit_raw(1)
+            }
         }
         let listen_res = try Linux.listen(sock_fd, 64)
         if listen_res is .Err(e) {

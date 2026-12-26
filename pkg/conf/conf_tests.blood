@@ -1010,8 +1010,11 @@ test "host_matches_allowlist exact, wildcard, port, case-insensitivity, and nega
     assert host_matches_allowlist(allow, "::1", 8443)
     assert !host_matches_allowlist(allow, "::1", 443)
 
-    // Explicit rule check rejects wildcard matches
+    // Explicit private/loopback bypass check permits ONLY literal IP or explicit localhost rules
     assert is_explicit_host_rule(allow, "127.0.0.1", 18080)
-    assert is_explicit_host_rule(allow, "github.com", 443)
+    assert is_explicit_host_rule(allow, "[::1]", 8443)
+    assert !is_explicit_host_rule(allow, "github.com", 443)
     assert !is_explicit_host_rule(allow, "cache.nixos.org", 443)
+    assert is_explicit_host_rule(["localhost:3000"], "localhost", 3000)
+    assert !is_explicit_host_rule(["localhost:3000"], "localhost", 8080)
 }
