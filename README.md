@@ -1,152 +1,134 @@
+<p align="center"><img src="docs/assets/venesection-header.svg" alt="Venesection" width="100%"></p>
+
 # Venesection
 
-Reproducible, rootless, disposable Linux FHS workspaces written in pure Blood (`0.0.23`).
+[![Pure Blood v0.0.23](https://img.shields.io/badge/Pure%20Blood-v0.0.23-b85c38)](/flake.nix)
+[![License: MIT](https://img.shields.io/badge/License-MIT-3a7ca5)](/LICENSE)
+[![Sandbox: Rootless Userns + OverlayFS](https://img.shields.io/badge/Sandbox-Rootless%20Userns%20%2B%20OverlayFS-2f855a)](#architecture)
+[![Platform: Linux x86_64](https://img.shields.io/badge/Platform-Linux%20x86__64-4a5568)](#requirements)
 
-Venesection builds a pinned Nix FHS rootfs and launches an unprivileged Linux namespace session (`user`, `mnt`, `uts`, `pid`, and optional `net`) backed by kernel `overlayfs`. Inside the guest you run as `uid 0` (`root`); on the host, `<session>/work/` is a normal user-owned directory that host editors, agents, and tools can open directly. On `down` (or `run` exit), the anchor terminates, all guest processes are reaped, and the session directory is wiped via `lstat`-safe traversal while configured `[[cache]]` directories persist according to their TTLs.
+Venesection is a reproducible, rootless, disposable Linux FHS workspace runner written in **100% Pure Blood (`v0.0.23`)**. Instead of letting coding agents or ad-hoc experiments pile up caches, stray packages, and scratch folders on your host machine, Venesection spawns a clean isolated Linux filesystem from one pinned `system.conf` (or zero-config scratch mode), exposes its `work/` directory directly to host agents and MCP servers with zero UID friction, gives you `uid 0` (`root`) inside, and wipes 100% of the session on teardown while preserving configured persistent caches on their TTLs. The repository holds only `.blood` source files (`5` packages, `21` source files, `0` `.c`/`.h` files, `0` `std.Unsafe`).
+
+> **Status:** Active `v0.1.1` release build (`1.7 MB` single native binary, `35/35` unit & live rootless E2E tests passing, self-hosting inside its own [`/system.conf`](/system.conf)).
+
+## Verified Benchmarks (`v0.1.1`)
+
+Full breakdown and reproducible harness: [`/docs/BENCHMARKS.md`](/docs/BENCHMARKS.md).
+
+Host: Linux `7.3.10` x86-64 (AMD Ryzen 5 7600, 12 logical CPUs, Btrfs). Binary: `venesection 0.1.0` (`1.7 MB` / `1,767,184 B`, `--release --opt 3`, **`35/35`** tests, **`0`** lint warnings/errors, **`14.30 MB`** peak child RSS), 10-iteration medians comparing `v0.1.0` (`a5744df`) against `v0.1.1` optimizations (`pidfd_open` teardown, in-memory `spawn_anchor_direct`, Btrfs `FICLONE` CoW `--copy`, `*at` + `d_type` wipe, zero-alloc `mountinfo`, O(1) named-session lookup):
+
+| Operation | `v0.1.1` (Optimized) | `v0.1.0` (Baseline) | Result |
+| :--- | :--- | :--- | :--- |
+| **Warm `build`** (GC-root hit, 0 Nix eval) | **`0.98 ms`** (`min 0.85 ms`) | `1.08 ms` | **`1.10x faster`** (sub-ms) |
+| **Warm `up`** (userns + overlayfs + pivot_root) | **`4.28 ms`** (`min 4.09 ms`) | `8.25 ms` | **`1.93x faster`** |
+| **Warm `exec`** (`setns` + `fork` + `/bin/true`) | **`2.10 ms`** (`min 1.97 ms`) | `2.18 ms` | **`1.04x faster`** (O(1) lookup) |
+| **Warm `down`** (`pidfd_open` stop + full wipe) | **`5.39 ms`** (`min 4.57 ms`) | `27.59 ms` | **`5.12x faster`** |
+| **Warm `run`** (full spawn + exec + wipe) | **`9.81 ms`** (`min 9.19 ms`) | `~38.0 ms` | **`3.87x faster`** (sub-10 ms) |
+| **`up --copy`** (`2,000` files, Btrfs `FICLONE`) | **`66.91 ms`** (`min 64.48 ms`) | `145.03 ms` | **`2.17x faster`** (0 extra blocks) |
+| **`down` wipe** (`2,000` files, `d_type` + `unlinkat`) | **`50.64 ms`** (`min 49.74 ms`) | `77.61 ms` | **`1.53x faster`** |
+
+```text
+v0.1.1 vs v0.1.0 Baseline  (█ = v0.1.1, ░ = v0.1.0 100%, min 1 block)
+
+warm_build (GC-root hit)     ██████████████████████░░   1.10x faster   (0.98 ms vs 1.08 ms)
+warm_up (rootless sandbox)   ████████████░░░░░░░░░░░░   1.93x faster   (4.28 ms vs 8.25 ms)
+warm_down (pidfd + wipe)     █████░░░░░░░░░░░░░░░░░░░   5.12x faster   (5.39 ms vs 27.59 ms)
+warm_run (spawn+exec+wipe)   ██████░░░░░░░░░░░░░░░░░░   3.87x faster   (9.81 ms vs ~38.0 ms)
+up --copy (2,000 files)      ███████████░░░░░░░░░░░░░   2.17x faster   (66.91 ms vs 145.03 ms)
+down wipe (2,000 files)      ████████████████░░░░░░░░   1.53x faster   (50.64 ms vs 77.61 ms)
+```
+
+## Quick Start
+
+### Build & Install
+
+```sh
+git clone https://github.com/cinderflaer/venesection.git
+cd venesection
+nix develop -c sh -c '
+  blood check &&
+  blood lint &&
+  blood build venesection.main --release --opt 3 -o target/venesection &&
+  VENESECTION_BIN="$PWD/target/venesection" blood test
+'
+
+# Install onto your PATH
+mkdir -p "$HOME/.local/bin"
+install -m 755 target/venesection "$HOME/.local/bin/venesection"
+```
+
+### Zero-Config Throwaway Testing ("Check Out This App & Test It")
+
+Run from any folder with no `system.conf` — Venesection synthesizes a scratch profile pinned to host `nixpkgs` (`/etc/nixos/flake.lock`, `<1 ms` lookup) and wipes 100% of the session on exit:
+
+```sh
+venesection run --with nodejs_22,pnpm --clone https://github.com/owner/repo -- sh -c 'pnpm install && pnpm test'
+venesection run --copy ./untrusted-dir --no-net --with python3 -- python3 main.py
+venesection run --with jq -- sh -c 'id -u && jq -n 1+1'
+venesection run --gui -- bash
+```
+
+### Per-Project Reproducible Dev Workspace (`system.conf`)
+
+```sh
+# Create a pinned system.conf (auto-detects host nixpkgs rev + nar_hash)
+venesection init --name demo --packages git,ripgrep,jq
+
+# Start a disposable session and print its host work/ path for host agents/editors
+WORK=$(venesection up --name demo-dev --print-path)
+
+# Edit files directly on the host in "$WORK" (all host MCPs work untouched),
+# while running builds, tests, or root operations inside the clean Linux rootfs:
+venesection exec demo-dev -- sh -c 'id && uname -n && ls -la /work'
+venesection enter demo-dev
+
+# Stop anchor, reap every guest PID, and wipe work/ + overlayfs (configured [[cache]] stays)
+venesection down demo-dev
+venesection cache ls
+```
+
+### Self-Hosting & Antigravity Plugin
+
+- **Self-hosting ([`/system.conf`](/system.conf)):** Develop, test, and build Venesection itself inside a Venesection sandbox (SHA-256-verified Blood `0.0.23` persisted in a 30-day shared `blood` cache + Clang 21 + `lld`):
+  ```sh
+  venesection up --name venesection-dev --copy .
+  venesection exec venesection-dev --cwd /work/venesection -- blood test pkg/conf pkg/nixgen pkg/state
+  ```
+- **Antigravity plugin ([`/agy-plugin/`](/agy-plugin/plugin.json)):** Install into Antigravity so coding agents automatically route throwaway tests and `system.conf` projects through `venesection`:
+  ```sh
+  cp -r agy-plugin "$HOME/.gemini/config/plugins/venesection"
+  ```
 
 ## Architecture
 
-Zero `.c` or `.h` files; all Linux syscalls live in `pkg/linux_ns` via Blood `extern service` against glibc (`c_sources: []`):
+One Pure Blood binary drives reproducible Nix FHS rootfs generation, rootless Linux namespaces, kernel `overlayfs`, `setns` execution, and TTL-managed caches with zero `.c` files:
 
-- `pkg/conf` (`caps: []`) — `system.conf` TOML parsing, strict path/identifier validation, BLAKE3 `env_id`, and comment-preserving lock updates via `pkg/toml`.
-- `pkg/nixgen` (`caps: []`) — deterministic `flake.nix` + pinned `flake.lock` generator for the `linux-fhs` rootfs closure.
-- `pkg/state` (`caps: []`) — XDG layout resolution, session/cache/GC-root JSON codecs, TTL merge/expiry math, and `/proc/<pid>/stat` start-tick parsing.
-- `pkg/linux_ns` (`ffi`, `c_sources: []`) — namespace anchor (`unshare`, `uid_map`/`gid_map`, `overlayfs`, `pivot_root`, control socket), `setns` join/exec, PID-reuse verification, and `lstat`-based symlink-safe wipe.
-- `venesection` — CLI binary (`venesection.main`).
+```mermaid
+flowchart LR
+  CONF["system.conf (TOML)"] --> PKG_CONF["pkg/conf (caps: [])"]
+  PKG_CONF --> PKG_NIX["pkg/nixgen (caps: [])"]
+  PKG_NIX --> NIX["Pinned /nix/store FHS Rootfs (GC-rooted)"]
+  NIX --> ANCHOR["pkg/linux_ns PID-1 Anchor (user+mnt+uts+pid[+net])"]
+  HOST_WORK["Host session/work/ (owned by user, MCP-accessible)"] <-->|"bind rw (/work)"| ANCHOR
+  CACHES["Managed Persistent Caches (TTL / shared max)"] <-->|"bind rw"| ANCHOR
+  ANCHOR --> OVL["Kernel overlayfs + pivot_root + /proc + /dev"]
+  CLI["venesection enter / exec / run"] -->|"setns() + fork() + execve()"| OVL
+  DOWN["venesection down"] -->|"anchor.sock SHUTDOWN + pidfd_open + unlinkat wipe"| ANCHOR
+```
 
 ## Requirements
 
 - Linux (`x86_64-linux`) with unprivileged user namespaces and userns `overlayfs` support
 - Nix with `flakes` and `nix-command` enabled
-- Blood `0.0.23` (provided by `flake.nix`)
+- Blood `0.0.23` (provided automatically by [`/flake.nix`](/flake.nix) and [`/system.conf`](/system.conf))
 
-## Build & Test
+## Documentation Index
 
-```sh
-nix develop -c sh -c '
-  blood check &&
-  blood lint &&
-  blood build venesection.main --release -o target/venesection &&
-  VENESECTION_BIN="$PWD/target/venesection" blood test
-'
-```
-
-## Quick Start
-
-### Project workspace (`system.conf`)
-
-```sh
-# Create a pinned system.conf (auto-detects host nixpkgs pin from /etc/nixos/flake.lock)
-./target/venesection init --name demo --packages git,ripgrep,jq
-
-# Re-lock [nix] and [[flake]] pins inline without stripping comments
-./target/venesection lock
-
-# Build and cache the reproducible FHS rootfs
-./target/venesection build
-
-# Start a disposable session and print its host work/ path
-./target/venesection up
-./target/venesection path
-
-# Run commands or open an interactive root shell inside the session
-./target/venesection exec -- sh -c 'id && ls -la /work'
-./target/venesection enter
-
-# Tear down session, reap all guest processes, and wipe work/ + overlay
-./target/venesection down
-```
-
-### Zero-config throwaway run
-
-When `-c` is omitted and no `./system.conf` exists, `up` and `run` load `~/.config/venesection/default.conf` if present or synthesize a scratch profile pinned to host `nixpkgs`:
-
-```sh
-./target/venesection run --with jq --no-net -- sh -c 'id -u && jq -n 1+1'
-./target/venesection run --clone https://github.com/owner/repo -- bash
-./target/venesection run --copy ./local-dir --gui -- bash
-```
-
-## CLI Reference
-
-| Command | Description |
-|---|---|
-| `init [--name NAME] [--packages a,b] [PATH]` | Scaffold a pinned `system.conf` |
-| `lock [-c FILE]` | Pin `[nix]` and `[[flake]]` `rev` + `nar_hash` inline |
-| `build [-c FILE]` | Validate `system.conf` and build/cache the FHS rootfs |
-| `up [-c FILE] [--name NAME] [--with P] [--clone URL] [--copy PATH] [--no-net] [--gui] [--keep-on-fail] [--print-path]` | Spawn a disposable session |
-| `enter [SESSION]` *(aliases: `login`, `shell`)* | Interactive root login shell in the session |
-| `exec [SESSION] [--cwd DIR] [--] <CMD...>` | Execute a command inside the session |
-| `path [SESSION]` | Print the absolute host path to `<session>/work` |
-| `ls [--json]` *(alias: `status`)* | List active and stale sessions |
-| `down [SESSION \| --all]` *(aliases: `destroy`, `rm`)* | Stop session and wipe `work/` and overlay |
-| `run [-c FILE] [--with P] [--clone URL] [--copy PATH] [--no-net] [--gui] [-- <CMD...>]` | One-shot `up` → `enter`/`exec` → guaranteed `down` |
-| `cache ls [--json]` | List persistent caches and build GC roots |
-| `cache prune [--dry-run]` | Delete expired caches and GC roots (skips active sessions) |
-| `cache rm <SCOPE/NAME>` | Remove one persistent cache |
-| `cache clear --yes` | Remove all non-active persistent caches |
-
-## `system.conf` Format
-
-```toml
-[system]
-name = "demo"
-hostname = "demo"
-shell = "/bin/bash"
-workdir = "/work"
-network = true
-gui = false
-base = "linux-fhs"
-
-[nix]
-nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
-rev = "0123456789abcdef0123456789abcdef01234567"
-nar_hash = "sha256-..."
-
-[env]
-LANG = "C.UTF-8"
-
-[packages]
-devtools = ["git", "ripgrep", "jq"]
-
-[setup]
-on_create = []
-
-# Optional pinned external flake package
-# [[flake]]
-# name = "mytool"
-# url = "github:owner/repo"
-# attr = "packages.x86_64-linux.default"
-# rev = "0123456789abcdef0123456789abcdef01234567"
-# nar_hash = "sha256-..."
-# follows_nixpkgs = true
-
-# Optional persistent cache surviving `down`
-# [[cache]]
-# name = "cargo"
-# target = "/root/.cargo"
-# ttl = "14d"           # positive Ns/Nm/Nh/Nd/Nw or "forever"
-# scope = "shared"      # "shared" or "project" (default: "project")
-
-# Optional explicit host bind mount
-# [[mount]]
-# host = "~/.gitconfig"
-# target = "/root/.gitconfig"
-# mode = "ro"           # "ro" (default) or "rw"
-# optional = false
-```
-
-## State & Cache Paths
-
-- State directory: `$VENESECTION_STATE_DIR` or `${XDG_STATE_HOME:-~/.local/state}/venesection`
-- Cache directory: `$VENESECTION_CACHE_DIR` or `${XDG_CACHE_HOME:-~/.cache}/venesection`
-
-## Self-Hosting & Antigravity Plugin
-
-- **`system.conf`:** This repository ships its own pinned `system.conf` (Blood `0.0.23` SHA-256-verified in a 30-day shared `blood` cache + Clang 21 + `lld` + `git`/`rg`/`fd`/`jq`). Run `venesection up --copy .` and `venesection exec --cwd /work/venesection -- blood test` to test changes inside a clean Venesection sandbox.
-- **Antigravity plugin (`agy-plugin/`):** Ready-to-install Antigravity plugin bundle (`plugin.json`, `skills/venesection/SKILL.md`, `rules/AGENTS.md`, `assets/logo.svg`). Copy `agy-plugin/` to `~/.gemini/config/plugins/venesection/`.
-
-## Roadmap & License
-
-- See [ROADMAP.md](ROADMAP.md) for planned milestones.
-- Licensed under the [MIT License](LICENSE).
+- [`/docs/GETTING_STARTED.md`](/docs/GETTING_STARTED.md) - Prerequisites, Nix / Blood `v0.0.23` build, self-hosting setup, and Antigravity plugin installation
+- [`/docs/ARCHITECTURE.md`](/docs/ARCHITECTURE.md) - Pure-Blood workspace layout, capability isolation, namespace anchor lifecycle, and security invariants
+- [`/docs/CLI_REFERENCE.md`](/docs/CLI_REFERENCE.md) - Complete CLI subcommands, aliases, flags, exit codes, and environment variables
+- [`/docs/SYSTEM_CONF.md`](/docs/SYSTEM_CONF.md) - `system.conf` TOML schema, inline flake locking, persistent cache TTLs, mounts, and language recipes
+- [`/docs/BENCHMARKS.md`](/docs/BENCHMARKS.md) - Verified `v0.1.1` vs `v0.1.0` benchmarks, memory/binary footprint, and optimization methodology
+- [`/docs/ROADMAP.md`](/docs/ROADMAP.md) - Shipped `v0.1.x` milestones and `v0.2`–`v1.0` engineering roadmap (also linked at [`/ROADMAP.md`](/ROADMAP.md))
+- [`/AGENTS.md`](/AGENTS.md) - Repository map and verification gates for coding agents
+- [`/LICENSE`](/LICENSE) - MIT License

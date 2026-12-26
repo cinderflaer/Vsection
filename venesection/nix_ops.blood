@@ -189,11 +189,16 @@ pub fn gc_meta_path(layout: state.Layout, env_id: str) -> str {
     "$root.meta.json"
 }
 
+pub struct BuiltRootfs {
+    pub env_id: str
+    pub store_path: str
+}
+
 pub fn ensure_rootfs_built(
     layout: state.Layout,
     cfg: conf.SystemConf,
     now: u64,
-) -> str needs { std.sys.Fs, std.sys.Process, linux_ns.Linux } fails { CliError } {
+) -> BuiltRootfs needs { std.sys.Fs, std.sys.Process, linux_ns.Linux } fails { CliError } {
     conf.require_locked(cfg) catch {
         e => fail cli_err("${e.msg}\nRun 'venesection lock' to pin [nix] and [[flake]] entries.")
     }
@@ -214,22 +219,28 @@ pub fn ensure_rootfs_built(
             }
             if kind == 1 && store_path.starts_with("/nix/store/") {
                 let created_at = now
+                let need_write = true
                 let raw_opt: Option<str> = try std.sys.Fs.read_text(meta_path)
                 if raw_opt is .Some(existing_raw) {
                     let decoded = try state.decode_gc_meta(existing_raw)
                     if decoded is .Ok(m) {
                         created_at = m.created_at
+                        if m.store_path == store_path && now >= m.last_used_at && (now - m.last_used_at) < 60 {
+                            need_write = false
+                        }
                     }
                 }
-                let meta = state.GcRootMeta {
-                    env_id: env_id.clone()
-                    store_path: store_path.clone()
-                    ttl_secs: GC_ROOT_DEFAULT_TTL_SECS
-                    created_at: created_at
-                    last_used_at: now
+                if need_write {
+                    let meta = state.GcRootMeta {
+                        env_id: env_id.clone()
+                        store_path: store_path.clone()
+                        ttl_secs: GC_ROOT_DEFAULT_TTL_SECS
+                        created_at: created_at
+                        last_used_at: now
+                    }
+                    write_str_atomic(meta_path, state.encode_gc_meta(meta))?
                 }
-                write_str_atomic(meta_path, state.encode_gc_meta(meta))?
-                return store_path
+                return BuiltRootfs { env_id: env_id, store_path: store_path }
             }
         }
     }
@@ -264,12 +275,12 @@ pub fn ensure_rootfs_built(
         e => fail cli_err("failed to resolve built rootfs '$gc_root': ${e.kind}")
     }
     let meta = state.GcRootMeta {
-        env_id: env_id
+        env_id: env_id.clone()
         store_path: store_path.clone()
         ttl_secs: GC_ROOT_DEFAULT_TTL_SECS
         created_at: now
         last_used_at: now
     }
     write_str_atomic(meta_path, state.encode_gc_meta(meta))?
-    store_path
+    BuiltRootfs { env_id: env_id, store_path: store_path }
 }

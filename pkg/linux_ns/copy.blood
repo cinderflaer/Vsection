@@ -1,0 +1,276 @@
+namespace linux_ns
+
+priv fn copy_file_fd_data(src_fd: i32, dst_fd: i32, label: str) needs { Linux } fails { Error } {
+    // Fast path 1: O(1) kernel CoW reflink (Btrfs / XFS / bcachefs).
+    let clone_res = try Linux.ioctl_fd(dst_fd, std.ffi.CULong.from_u64(FICLONE), src_fd)
+    if clone_res.is_ok() {
+        return
+    }
+
+    // Fast path 2: in-kernel copy_file_range (zero userspace copies, works cross-FS on Linux 5.3+).
+    let use_fallback = false
+    while true {
+        let n_res = try Linux.copy_file_range(
+            src_fd,
+            .None,
+            dst_fd,
+            .None,
+            std.ffi.CSize.from_u64(67108864),
+            0,
+        )
+        match n_res {
+            .Ok(n_sz) => {
+                let n = std.ffi.CSsize.to_i64(n_sz)
+                if n == 0 {
+                    return
+                }
+            }
+            .Err(e) => {
+                if e.code == std.os.EINTR {
+                    continue
+                }
+                if e.code == std.os.EXDEV || e.code == std.os.ENOSYS || e.code == std.os.EINVAL || e.code == EOPNOTSUPP {
+                    use_fallback = true
+                    break
+                }
+                fail errno_error("copy_file_range($label)", e)
+            }
+        }
+    }
+
+    if use_fallback {
+        let buf = Vec.filled<u8>(65536, 0u8)
+        let buf_len = buf.len()
+        while true {
+            let r_sz = Linux.read(src_fd, mut buf, std.ffi.CSize.from_u64(buf_len)) catch {
+                e => {
+                    if e.code == std.os.EINTR {
+                        continue
+                    }
+                    fail errno_error("read($label)", e)
+                }
+            }
+            let got = std.ffi.CSsize.to_i64(r_sz)
+            if got <= 0 {
+                break
+            }
+            write_all_fd(dst_fd, buf[0..got.to_u64()])?
+        }
+    }
+}
+
+priv fn copy_reg_at(
+    src_dirfd: i32,
+    dst_dirfd: i32,
+    cname: std.ffi.CStr,
+    label: str,
+) needs { Linux } fails { Error } {
+    let sfd = Linux.openat(src_dirfd, cname, O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+        e => fail errno_error("openat(src, $label)", e)
+    }
+    defer close_quiet(sfd)
+
+    let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+    let _ = Linux.fstat(sfd, mut st) catch {
+        e => fail errno_error("fstat($label)", e)
+    }
+    let perm = read_u32_le(st, STAT_MODE_OFF) & 0o777
+
+    let dfd = Linux.openat(dst_dirfd, cname, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, perm) catch {
+        e => fail errno_error("openat(dst, $label)", e)
+    }
+    let cres = try copy_file_fd_data(sfd, dfd, label)
+    // Preserve exact permission bits (e.g. executable scripts) regardless of umask.
+    let _ = Linux.fchmod(dfd, perm) catch { std.os.Errno { .. } => 0i32 }
+    close_quiet(dfd)
+    if cres is .Err(err) {
+        fail err
+    }
+}
+
+priv fn copy_symlink_at(
+    src_dirfd: i32,
+    dst_dirfd: i32,
+    cname: std.ffi.CStr,
+    label: str,
+) needs { Linux } fails { Error } {
+    let buf = Vec.filled<u8>(4096, 0u8)
+    let buf_len = buf.len()
+    let n_sz = Linux.readlinkat(src_dirfd, cname, mut buf, std.ffi.CSize.from_u64(buf_len)) catch {
+        e => fail errno_error("readlinkat($label)", e)
+    }
+    let got = std.ffi.CSsize.to_i64(n_sz)
+    if got < 0 || got.to_u64() >= buf_len {
+        fail Error { code: -1, msg: "symlink target too long: $label" }
+    }
+    let target = std.text.from_utf8_slice(buf[0..got.to_u64()]) catch {
+        std.Malformed { .. } => fail Error { code: -1, msg: "non-UTF-8 symlink target: $label" }
+    }
+    provide { std.mem.Arena } {
+        let ctgt = cstr_or_err(target)?
+        let _ = Linux.symlinkat(ctgt, dst_dirfd, cname) catch {
+            e => fail errno_error("symlinkat($label)", e)
+        }
+    }
+}
+
+priv fn copy_dirfd_recursive(src_fd: i32, dst_fd: i32, label: str) needs { Linux } fails { Error } {
+    let entries = read_dirfd_entries(src_fd, label)?
+    for entry in entries {
+        let name = entry.name
+        let dtype = entry.dtype
+        provide { std.mem.Arena } {
+            let cname = cstr_or_err(name)?
+            let kind: u8 = if dtype == DT_REG {
+                1
+            } else if dtype == DT_DIR {
+                2
+            } else if dtype == DT_LNK {
+                3
+            } else if dtype == DT_UNKNOWN {
+                let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+                let _ = Linux.fstatat(src_fd, cname, mut st, AT_SYMLINK_NOFOLLOW) catch {
+                    e => fail errno_error("fstatat($label/$name)", e)
+                }
+                let ftype = read_u32_le(st, STAT_MODE_OFF) & S_IFMT
+                if ftype == S_IFREG {
+                    1
+                } else if ftype == S_IFDIR {
+                    2
+                } else if ftype == S_IFLNK {
+                    3
+                } else {
+                    0
+                }
+            } else {
+                0
+            }
+
+            if kind == 1 {
+                copy_reg_at(src_fd, dst_fd, cname, "$label/$name")?
+            } else if kind == 3 {
+                copy_symlink_at(src_fd, dst_fd, cname, "$label/$name")?
+            } else if kind == 2 {
+                let _ = Linux.mkdirat(dst_fd, cname, 0o755) catch {
+                    e => {
+                        if e.code != std.os.EEXIST {
+                            fail errno_error("mkdirat($label/$name)", e)
+                        }
+                        0i32
+                    }
+                }
+                let child_src = Linux.openat(src_fd, cname, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+                    e => fail errno_error("openat(src_dir, $label/$name)", e)
+                }
+                let child_dst = Linux.openat(dst_fd, cname, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+                    e => {
+                        close_quiet(child_src)
+                        fail errno_error("openat(dst_dir, $label/$name)", e)
+                    }
+                }
+                let cres = try copy_dirfd_recursive(child_src, child_dst, "$label/$name")
+                close_quiet(child_dst)
+                close_quiet(child_src)
+                if cres is .Err(err) {
+                    fail err
+                }
+            } else {
+                fail Error { code: -1, msg: "unsupported file type for --copy at '$label/$name'" }
+            }
+        }
+    }
+}
+
+/// Fast recursive copy using `*at` syscalls, `d_type`, Btrfs/XFS `FICLONE` CoW reflinks,
+/// and `copy_file_range` fallback. Preserves symlinks and executable permissions; rejects special files.
+pub fn copy_tree_cow(src: str, dst: str) needs { Linux } fails { Error } {
+    let ftype: u32 = 0
+    let perm: u32 = 0o644
+    provide { std.mem.Arena } {
+        let csrc = cstr_or_err(src)?
+        let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+        let _ = Linux.lstat(csrc, mut st) catch {
+            e => fail errno_error("lstat($src)", e)
+        }
+        let mode = read_u32_le(st, STAT_MODE_OFF)
+        ftype = mode & S_IFMT
+        perm = mode & 0o777
+    }
+
+    if ftype == S_IFREG {
+        provide { std.mem.Arena } {
+            let csrc = cstr_or_err(src)?
+            let cdst = cstr_or_err(dst)?
+            let sfd = Linux.open(csrc, O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+                e => fail errno_error("open($src)", e)
+            }
+            defer close_quiet(sfd)
+            let dfd = Linux.open(cdst, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, perm) catch {
+                e => fail errno_error("open($dst)", e)
+            }
+            let cres = try copy_file_fd_data(sfd, dfd, src)
+            let _ = Linux.fchmod(dfd, perm) catch { std.os.Errno { .. } => 0i32 }
+            close_quiet(dfd)
+            if cres is .Err(err) {
+                fail err
+            }
+        }
+        return
+    }
+
+    if ftype == S_IFLNK {
+        let (dir, name) = split_dir_and_name(src)?
+        provide { std.mem.Arena } {
+            let cdir = cstr_or_err(dir)?
+            let cname = cstr_or_err(name)?
+            let dfd = Linux.open(cdir, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0) catch {
+                e => fail errno_error("open($dir)", e)
+            }
+            defer close_quiet(dfd)
+            let buf = Vec.filled<u8>(4096, 0u8)
+            let buf_len = buf.len()
+            let n_sz = Linux.readlinkat(dfd, cname, mut buf, std.ffi.CSize.from_u64(buf_len)) catch {
+                e => fail errno_error("readlinkat($src)", e)
+            }
+            let got = std.ffi.CSsize.to_i64(n_sz)
+            if got < 0 || got.to_u64() >= buf_len {
+                fail Error { code: -1, msg: "symlink target too long: $src" }
+            }
+            let target = std.text.from_utf8_slice(buf[0..got.to_u64()]) catch {
+                std.Malformed { .. } => fail Error { code: -1, msg: "non-UTF-8 symlink target: $src" }
+            }
+            let ctgt = cstr_or_err(target)?
+            let cdst = cstr_or_err(dst)?
+            let _ = Linux.symlink(ctgt, cdst) catch {
+                e => fail errno_error("symlink($dst)", e)
+            }
+        }
+        return
+    }
+
+    if ftype == S_IFDIR {
+        mkdir_p(dst, 0o755)?
+        provide { std.mem.Arena } {
+            let csrc = cstr_or_err(src)?
+            let cdst = cstr_or_err(dst)?
+            let sfd = Linux.open(csrc, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+                e => fail errno_error("open($src)", e)
+            }
+            let dfd = Linux.open(cdst, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+                e => {
+                    close_quiet(sfd)
+                    fail errno_error("open($dst)", e)
+                }
+            }
+            let cres = try copy_dirfd_recursive(sfd, dfd, src)
+            close_quiet(dfd)
+            close_quiet(sfd)
+            if cres is .Err(err) {
+                fail err
+            }
+        }
+        return
+    }
+
+    fail Error { code: -1, msg: "unsupported file type for --copy at '$src'" }
+}

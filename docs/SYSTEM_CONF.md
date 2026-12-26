@@ -1,0 +1,111 @@
+# `system.conf` Specification
+
+`system.conf` is a single self-contained TOML file defining a 100% reproducible Venesection workspace.
+
+## Full Schema
+
+```toml
+[system]
+name = "myproj"                 # required: [a-zA-Z0-9._-]{1,64}, cannot start with '.'
+hostname = "myproj"             # optional: defaults to system.name (written to upper/etc at runtime)
+shell = "/bin/bash"             # optional: defaults to "/bin/bash"
+workdir = "/work"               # optional: normalized absolute guest path, default "/work"
+network = true                  # optional: true = host netns + /etc/resolv.conf; false = CLONE_NEWNET
+gui = false                     # optional: true = Wayland socket + /dev/dri passthrough
+base = "linux-fhs"              # optional: default "linux-fhs"
+
+[nix]
+nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
+rev = "d2459b10f99a84d4807eb2be29a0bb2ff2330323" # required 40-lowercase-hex commit SHA
+nar_hash = "sha256-..."                          # required SRI sha256 hash
+
+[env]
+LANG = "C.UTF-8"
+RUST_BACKTRACE = "1"
+
+[packages]
+# Validated Nixpkgs attribute paths ([a-zA-Z0-9_+-] segments separated by '.')
+devtools = ["git", "ripgrep", "fd", "jq", "curl"]
+
+# Optional pinned external flake packages (name must match [a-zA-Z_][a-zA-Z0-9_-]{0,63}, non-keyword)
+# [[flake]]
+# name = "mytool"
+# url = "github:owner/repo"
+# attr = "packages.x86_64-linux.default"
+# rev = "0123456789abcdef0123456789abcdef01234567"
+# nar_hash = "sha256-..."
+# follows_nixpkgs = true        # default true: binds external flake's nixpkgs input to [nix]
+
+[setup]
+# Run once inside the fresh guest during `venesection up`.
+# Non-zero exit rolls back and wipes the session unless `--keep-on-fail` is passed.
+on_create = [
+    "git config --global init.defaultBranch main",
+]
+
+# Persistent caches that SURVIVE `down` / `run` exit
+[[cache]]
+name = "cargo"                  # [a-zA-Z0-9._-]{1,64}
+target = "/root/.cargo"         # absolute guest path (not reserved system roots)
+ttl = "14d"                     # positive Ns / Nm / Nh / Nd / Nw or "forever"
+scope = "shared"                # "shared" (longest TTL wins across projects) or "project" (default)
+
+# Optional explicit host bind mounts (NONE by default)
+# [[mount]]
+# host = "~/.gitconfig"         # directory, regular file, or Unix domain socket
+# target = "/root/.gitconfig"
+# mode = "ro"                   # "ro" (default, strictly enforced) or "rw"
+# optional = false              # false (default) fails `up` fast if host path is missing
+```
+
+## Validation & Reproducibility Rules
+
+- **No silent drift:** `build`, `up`, and `run` refuse any `system.conf` lacking a 40-lowercase-hex `[nix].rev`, a `sha256-` `[nix].nar_hash`, or pins on any `[[flake]]` entry. Run `venesection lock` to update pins inline while preserving comments and formatting.
+- **Canonical `env_id`:** 16 lowercase hex chars from BLAKE3 over `(base, nix.rev, nix.nar_hash, sorted devtools, sorted flakes)`. Two projects with the same inputs share one `/nix/store` GC root (`0.98 ms` warm hit) while keeping isolated per-session `/etc/{hosts,passwd,profile}`.
+- **Reserved guest targets:** `workdir`, `cache.target`, and `mount.target` cannot equal `/`, `/proc`, `/dev`, `/sys`, `/nix`, `/nix/store`, `/tmp`, or `/run`, cannot sit under `/proc/`, `/dev/`, `/sys/`, or `/nix/store/`, and cannot overlap each other. Subpaths under `/tmp/*` and `/run/*` are allowed.
+- **Cache TTL semantics:** `ttl` must be strictly positive (`> 0`) or `"forever"`. Ephemeral directories simply omit `[[cache]]`. When two projects declare the same `scope = "shared"` cache name with different TTLs, the **longest TTL wins** (`"forever"` beats any finite duration). Active sessions always protect their bound caches and GC roots from `cache prune`.
+
+## Ready-to-Use Language Cache Recipes
+
+```toml
+# Blood (used by Venesection's own /system.conf)
+[[cache]]
+name = "blood"
+target = "/root/.cache/blood"
+ttl = "30d"
+scope = "shared"
+
+# Rust / Cargo
+[[cache]]
+name = "cargo"
+target = "/root/.cargo"
+ttl = "14d"
+scope = "shared"
+
+# Go modules + build cache
+[[cache]]
+name = "gomod"
+target = "/root/go/pkg/mod"
+ttl = "14d"
+scope = "shared"
+
+[[cache]]
+name = "gobuild"
+target = "/root/.cache/go-build"
+ttl = "7d"
+scope = "shared"
+
+# Python (pip / uv)
+[[cache]]
+name = "pip"
+target = "/root/.cache/pip"
+ttl = "7d"
+scope = "shared"
+
+# Node (pnpm store)
+[[cache]]
+name = "pnpm"
+target = "/root/.local/share/pnpm/store"
+ttl = "14d"
+scope = "shared"
+```

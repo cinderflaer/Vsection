@@ -32,6 +32,7 @@ pub fn ensure_caches_for_session(
         let incoming_ttl = conf.ttl_to_secs(spec.ttl)
         let ttl_secs = incoming_ttl
         let created_at = now
+        let need_write = true
 
         let has_meta = std.sys.Fs.exists(meta_path) catch {
             std.sys.IoError { .. } => false
@@ -45,21 +46,26 @@ pub fn ensure_caches_for_session(
                     if scope_s == "shared" {
                         ttl_secs = state.merge_shared_ttl(existing.ttl_secs, incoming_ttl)
                     }
+                    if existing.ttl_secs == ttl_secs && existing.target == spec.target && now >= existing.last_used_at && (now - existing.last_used_at) < 60 {
+                        need_write = false
+                    }
                 }
             }
         }
 
-        let meta = state.CacheMeta {
-            key: key.clone()
-            name: spec.name.clone()
-            scope: scope_s
-            project: cfg.name.clone()
-            target: spec.target.clone()
-            ttl_secs: ttl_secs
-            created_at: created_at
-            last_used_at: now
+        if need_write {
+            let meta = state.CacheMeta {
+                key: key.clone()
+                name: spec.name.clone()
+                scope: scope_s
+                project: cfg.name.clone()
+                target: spec.target.clone()
+                ttl_secs: ttl_secs
+                created_at: created_at
+                last_used_at: now
+            }
+            write_str_atomic(meta_path, state.encode_cache_meta(meta))?
         }
-        write_str_atomic(meta_path, state.encode_cache_meta(meta))?
 
         mounts.push(linux_ns.BindMount {
             host_path: data_dir

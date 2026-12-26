@@ -106,50 +106,6 @@ priv fn path_basename(p: str) -> str {
     parts[parts.len() - 1].clone()
 }
 
-priv fn copy_tree_recursive(src: str, dst: str) needs { std.sys.Fs, linux_ns.Linux } fails { CliError } {
-    let st = std.sys.Fs.lstat(src) catch {
-        e => fail cli_err("failed to stat '$src': ${e.kind}")
-    }
-    if st.kind == .File {
-        let _ = std.sys.Fs.copy_file(src, dst) catch {
-            e => fail cli_err("failed to copy '$src' -> '$dst': ${e.kind}")
-        }
-        return
-    }
-    if st.kind == .Symlink {
-        let link_target = std.sys.Fs.read_link(src) catch {
-            e => fail cli_err("failed to read symlink '$src': ${e.kind}")
-        }
-        provide { std.mem.Arena } {
-            let ctgt = std.ffi.CStr.from_str(link_target) catch {
-                std.Malformed { .. } => fail cli_err("symlink target contains NUL byte: '$src'")
-            }
-            let cdst = std.ffi.CStr.from_str(dst) catch {
-                std.Malformed { .. } => fail cli_err("symlink destination contains NUL byte: '$dst'")
-            }
-            let _ = linux_ns.Linux.symlink(ctgt, cdst) catch {
-                e => fail cli_err("failed to preserve symlink '$src' -> '$dst': errno ${e.code}")
-            }
-        }
-        return
-    }
-    if st.kind == .Dir {
-        std.sys.Fs.make_dir_all(dst) catch {
-            e => fail cli_err("failed to create dir '$dst': ${e.kind}")
-        }
-        let entries = std.sys.Fs.list(src) catch {
-            e => fail cli_err("failed to list dir '$src': ${e.kind}")
-        }
-        for entry in entries {
-            let child_src = std.path.join(src, entry.name)
-            let child_dst = std.path.join(dst, entry.name)
-            copy_tree_recursive(child_src, child_dst)?
-        }
-        return
-    }
-    fail cli_err("unsupported file type for --copy at '$src'")
-}
-
 priv fn copy_into_work(src_raw: str, work_dir: str, home: str) needs { std.sys.Fs, linux_ns.Linux } fails { CliError } {
     let expanded = expand_tilde(src_raw, home)
     let resolved = std.sys.Fs.resolve(expanded) catch {
@@ -160,7 +116,9 @@ priv fn copy_into_work(src_raw: str, work_dir: str, home: str) needs { std.sys.F
         fail cli_err("invalid --copy source path '$src_raw'")
     }
     let dst = std.path.join(work_dir, base)
-    copy_tree_recursive(resolved, dst)?
+    linux_ns.copy_tree_cow(resolved, dst) catch {
+        e => fail cli_err("failed to copy '$src_raw' -> '$dst': ${e.msg}")
+    }
 }
 
 priv fn clone_into_work(clone_url: str, work_dir: str) needs { std.sys.Process } fails { CliError } {
@@ -374,24 +332,46 @@ pub fn destroy_session_by_record(
     }
 }
 
+priv fn maybe_auto_prune(layout: state.Layout, now: u64) needs { std.sys.Fs, linux_ns.Linux } {
+    let stamp_path = std.path.join(layout.cache_dir, ".last_prune")
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(stamp_path)
+    if raw_opt is .Some(raw) {
+        let ts_opt: Option<u64> = try std.num.parse_u64(raw.trim())
+        if ts_opt is .Some(last_ts) {
+            if now >= last_ts && (now - last_ts) < 60 {
+                return
+            }
+        }
+    }
+    let loaded = load_all_sessions(layout)
+    let active = collect_active_refs(loaded)
+    let _ = prune_caches(layout, active.cache_keys, active.env_ids, now, false) catch {
+        CliError { .. } => PruneReport { pruned_caches: [], pruned_gc_roots: [], skipped_active: [] }
+    }
+    let mk_res = try std.sys.Fs.make_dir_all(layout.cache_dir)
+    if mk_res.is_ok() {
+        let wr_res = try write_str_atomic(stamp_path, "$now\n")
+        if wr_res is .Err(_) {
+            return
+        }
+    }
+}
+
 pub fn create_session(
     layout: state.Layout,
     opts: UpOptions,
 ) -> state.SessionRecord needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, linux_ns.Linux } fails { CliError } {
     let now = now_unix_secs()
 
-    // 1. Auto-prune expired persistent caches & GC roots (sparing active sessions).
-    let loaded = load_all_sessions(layout)
-    let active = collect_active_refs(loaded)
-    let _ = prune_caches(layout, active.cache_keys, active.env_ids, now, false) catch {
-        CliError { .. } => PruneReport { pruned_caches: [], pruned_gc_roots: [], skipped_active: [] }
-    }
+    // 1. Auto-prune expired persistent caches & GC roots (throttled to once per 60s; explicit `cache prune` is immediate).
+    maybe_auto_prune(layout, now)
 
     // 2. Resolve project or scratch config + build/reuse rootfs.
     let resolved = resolve_config_for_session(opts)?
     let cfg = resolved.cfg
-    let rootfs_path = ensure_rootfs_built(layout, cfg, now)?
-    let env_id = conf.compute_env_id(cfg)
+    let built = ensure_rootfs_built(layout, cfg, now)?
+    let rootfs_path = built.store_path
+    let env_id = built.env_id
 
     // 3. Determine unique session ID.
     let session_id = if opts.name is .Some(n) {
@@ -501,7 +481,7 @@ pub fn create_session(
         .None
     }
 
-    // 8. Write AnchorConfig JSON and spawn the namespace anchor.
+    // 8. Spawn the namespace anchor directly in memory (zero anchor.json write, zero self re-exec).
     let anchor_cfg = linux_ns.AnchorConfig {
         session_dir: sdir.clone()
         rootfs_path: rootfs_path.clone()
@@ -515,21 +495,7 @@ pub fn create_session(
         caches: ensured_caches.mounts
         mounts: bind_mounts
     }
-    let anchor_cfg_path = std.path.join(sdir, "anchor.json")
-    write_str_atomic(anchor_cfg_path, std.json.encode(anchor_cfg)) catch {
-        e => {
-            rollback_wipe_dir(sdir)
-            fail e
-        }
-    }
-
-    let exe_path = std.sys.Process.self_path() catch {
-        e => {
-            rollback_wipe_dir(sdir)
-            fail cli_err("failed to locate own executable path: ${e.kind}")
-        }
-    }
-    let handle = linux_ns.spawn_anchor(exe_path, sdir, anchor_cfg_path) catch {
+    let handle = linux_ns.spawn_anchor_direct(sdir, anchor_cfg) catch {
         e => {
             rollback_wipe_dir(sdir)
             fail cli_err("failed to start session anchor: ${e.msg}")
@@ -603,10 +569,37 @@ pub fn create_session(
     rec
 }
 
+priv fn try_load_session_direct(
+    layout: state.Layout,
+    id: str,
+) -> Option<state.SessionRecord> needs { std.sys.Fs } {
+    if !conf.validate_ident(id) {
+        return .None
+    }
+    let json_path = state.session_json_path(layout, id)
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(json_path)
+    if raw_opt is .Some(raw) {
+        let dec_res = try state.decode_session(raw)
+        if dec_res is .Ok(rec) {
+            return .Some(rec)
+        }
+    }
+    .None
+}
+
 priv fn pick_live_session(
     layout: state.Layout,
     requested: Option<str>,
 ) -> state.SessionRecord needs { std.sys.Fs, linux_ns.Linux } fails { CliError } {
+    // O(1) fast path when the caller explicitly names a session ID: skip directory scan & system.conf parse.
+    if requested is .Some(req_id) {
+        if try_load_session_direct(layout, req_id) is .Some(rec) {
+            if linux_ns.is_anchor_alive(rec.anchor_pid, rec.anchor_start_ticks) {
+                return rec
+            }
+            fail cli_err("session '$req_id' is stale (anchor process is no longer running)")
+        }
+    }
     let loaded = load_all_sessions(layout)
     let local_proj = resolve_local_project_name()
     state.select_session(loaded.records, loaded.alive, requested, local_proj) catch {
@@ -737,6 +730,16 @@ pub fn cmd_down(
     session_opt: Option<str>,
     all: bool,
 ) needs { std.sys.Fs, std.sys.Stdio, linux_ns.Linux } fails { CliError } {
+    // O(1) fast path when caller names an exact session ID (works for both live and stale sessions).
+    if !all {
+        if session_opt is .Some(req_id) {
+            if try_load_session_direct(layout, req_id) is .Some(rec) {
+                destroy_session_by_record(layout, rec)?
+                write_stdout("Destroyed ${rec.id}\n")?
+                return
+            }
+        }
+    }
     let loaded = load_all_sessions(layout)
     if all {
         let count: u64 = 0

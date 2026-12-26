@@ -294,6 +294,92 @@ test "run_anchor_main writes ERR to ready_fd on early failure" {
         assert res.is_err()
         let line = read_all_fd(fds[0], 1024)?
         assert line.starts_with("ERR:")
-        assert line.contains("too long")
+        assert line.contains("ENOENT")
+    }
+}
+
+test "unix socket bind and connect work when path exceeds 107 bytes" {
+    provide { Linux } {
+        let base = "/tmp/venesection-longsock-${Linux.getpid()}"
+        let deep = "$base/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/cccccccccccccccc"
+        mkdir_p(deep, 0o755)?
+        defer {
+            let _ = try wipe_dir_safe(base)
+        }
+
+        let sock_path = "$deep/anchor.sock"
+        assert sock_path.len() > SOCKADDR_UN_PATH_MAX
+
+        let srv = Linux.socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0) catch { e => fail errno_error("socket", e) }
+        defer close_quiet(srv)
+        bind_unix_socket(srv, sock_path)?
+        let _ = Linux.listen(srv, 4) catch { e => fail errno_error("listen", e) }
+
+        let cli = Linux.socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0) catch { e => fail errno_error("socket", e) }
+        defer close_quiet(cli)
+        assert connect_unix_socket(cli, sock_path)
+    }
+}
+
+test "copy_tree_cow preserves contents, executable mode, symlinks, and CoW independence" {
+    provide { Linux } {
+        let base = "/tmp/venesection-cow-${Linux.getpid()}"
+        let src = "$base/src"
+        let dst = "$base/dst"
+        mkdir_p("$src/sub", 0o755)?
+        defer {
+            let _ = try wipe_dir_safe(base)
+        }
+
+        write_file_create("$src/script.sh", "#!/bin/sh\necho hi\n", 0o755)?
+        write_file_create("$src/sub/data.txt", "original-payload", 0o644)?
+        create_symlink("data.txt", "$src/sub/link.txt")?
+
+        copy_tree_cow(src, dst)?
+
+        // Contents and symlink preserved
+        assert read_file_fd_text("$dst/sub/data.txt")? == "original-payload"
+        assert read_file_fd_text("$dst/sub/link.txt")? == "original-payload"
+
+        // Executable mode preserved
+        provide { std.mem.Arena } {
+            let cs = cstr_or_err("$dst/script.sh")?
+            let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+            let _ = Linux.lstat(cs, mut st) catch { e => fail errno_error("lstat", e) }
+            assert (read_u32_le(st, STAT_MODE_OFF) & 0o111) == 0o111
+        }
+
+        // CoW independence: mutating dst does not mutate src
+        write_file_create("$dst/sub/data.txt", "mutated-copy", 0o644)?
+        assert read_file_fd_text("$src/sub/data.txt")? == "original-payload"
+        assert read_file_fd_text("$dst/sub/data.txt")? == "mutated-copy"
+    }
+}
+
+test "wipe_dir_safe removes 0555 and 0000 dirs without following symlinks" {
+    provide { Linux } {
+        let base = "/tmp/venesection-wipe-perm-${Linux.getpid()}"
+        let victim = "$base/victim"
+        let sentinel = "$base/sentinel"
+        mkdir_p("$victim/ro/locked", 0o755)?
+        mkdir_p(sentinel, 0o755)?
+        defer {
+            let _ = try wipe_dir_safe(base)
+        }
+
+        write_file_create("$sentinel/keep.txt", "untouched", 0o644)?
+        write_file_create("$victim/ro/locked/inner.txt", "wipe-me", 0o444)?
+        create_symlink(sentinel, "$victim/ro/escape")?
+
+        provide { std.mem.Arena } {
+            let cl = cstr_or_err("$victim/ro/locked")?
+            let _ = Linux.chmod(cl, 0o000) catch { e => fail errno_error("chmod", e) }
+            let cr = cstr_or_err("$victim/ro")?
+            let _ = Linux.chmod(cr, 0o555) catch { e => fail errno_error("chmod", e) }
+        }
+
+        wipe_dir_safe(victim)?
+        assert stat_path_kind(victim)? == 0
+        assert read_file_fd_text("$sentinel/keep.txt")? == "untouched"
     }
 }

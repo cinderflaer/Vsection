@@ -99,64 +99,154 @@ pub fn is_anchor_alive(pid: u64, start_ticks: u64) -> bool needs { Linux } {
     actual_ticks == start_ticks
 }
 
-priv fn list_dir_entries_nofollow(path: str) -> Vec<str> needs { Linux } fails { Error } {
-    let entries: Vec<str> = []
-    provide { std.mem.Arena } {
-        let cpath = cstr_or_err(path)?
-        let fd = Linux.open(cpath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
-            e => fail errno_error("open_dir($path)", e)
-        }
-        defer close_quiet(fd)
+priv struct DirEnt {
+    pub name: str
+    pub dtype: u8
+}
 
-        let buf = Vec.filled<u8>(8192, 0u8)
-        let buf_len = buf.len()
-        while true {
-            let n_raw = Linux.getdents64_sys(
-                std.ffi.CLong.from_i64(SYS_GETDENTS64),
-                fd,
-                mut buf,
-                std.ffi.CSize.from_u64(buf_len),
-            ) catch {
-                e => {
-                    if e.code == std.os.EINTR {
-                        continue
-                    }
-                    fail errno_error("getdents64($path)", e)
+priv fn read_dirfd_entries(dirfd: i32, dir_label: str) -> Vec<DirEnt> needs { Linux } fails { Error } {
+    let entries: Vec<DirEnt> = []
+    let buf = Vec.filled<u8>(32768, 0u8)
+    let buf_len = buf.len()
+    while true {
+        let n_raw = Linux.getdents64_sys(
+            std.ffi.CLong.from_i64(SYS_GETDENTS64),
+            dirfd,
+            mut buf,
+            std.ffi.CSize.from_u64(buf_len),
+        ) catch {
+            e => {
+                if e.code == std.os.EINTR {
+                    continue
                 }
+                fail errno_error("getdents64($dir_label)", e)
             }
-            let n = std.ffi.CLong.to_i64(n_raw)
-            if n <= 0 {
+        }
+        let n = std.ffi.CLong.to_i64(n_raw)
+        if n <= 0 {
+            break
+        }
+        let total = n.to_u64()
+        let off: u64 = 0
+        while off + DIRENT_NAME_OFF < total {
+            let reclen = read_u16_le(buf, off + DIRENT_RECLEN_OFF).to_u64()
+            if reclen == 0 || off + reclen > total {
                 break
             }
-            let total = n.to_u64()
-            let off: u64 = 0
-            while off + DIRENT_NAME_OFF < total {
-                let reclen = read_u16_le(buf, off + DIRENT_RECLEN_OFF).to_u64()
-                if reclen == 0 || off + reclen > total {
-                    break
-                }
-                let name_start = off + DIRENT_NAME_OFF
-                let name_end = name_start
-                while name_end < off + reclen && buf[name_end] != 0u8 {
-                    name_end += 1
-                }
-                let name_bytes = buf[name_start..name_end]
-                let name = std.text.from_utf8_slice(name_bytes) catch {
-                    std.Malformed { .. } => fail Error { code: -1, msg: "non-UTF-8 filename in $path" }
-                }
-                if name != "." && name != ".." {
-                    entries.push(name)
-                }
-                off += reclen
+            let dtype = buf[off + DIRENT_TYPE_OFF]
+            let name_start = off + DIRENT_NAME_OFF
+            let name_end = name_start
+            while name_end < off + reclen && buf[name_end] != 0u8 {
+                name_end += 1
             }
+            let name_bytes = buf[name_start..name_end]
+            let name = std.text.from_utf8_slice(name_bytes) catch {
+                std.Malformed { .. } => fail Error { code: -1, msg: "non-UTF-8 filename in $dir_label" }
+            }
+            if name != "." && name != ".." {
+                entries.push(DirEnt { name: name, dtype: dtype })
+            }
+            off += reclen
         }
     }
     entries
 }
 
-/// Recursively deletes `path` using `lstat` and `O_NOFOLLOW`, NEVER following symlinks.
+priv fn open_child_dir_writable(parent_fd: i32, cname: std.ffi.CStr, label: str) -> i32 needs { Linux } fails { Error } {
+    let first = try Linux.openat(parent_fd, cname, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0)
+    match first {
+        .Ok(fd) => {
+            // Ensure directory is writable/searchable so unlinkat inside succeeds on 0555 dirs.
+            let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+            let sres = try Linux.fstat(fd, mut st)
+            if sres.is_ok() {
+                let mode = read_u32_le(st, STAT_MODE_OFF)
+                if (mode & 0o700) != 0o700 {
+                    let _ = Linux.fchmod(fd, 0o700) catch { std.os.Errno { .. } => 0i32 }
+                }
+            }
+            fd
+        }
+        .Err(e) => {
+            if e.code == std.os.EACCES {
+                // Verify via fstatat(AT_SYMLINK_NOFOLLOW) that target is truly a directory before fchmodat.
+                let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+                let _ = Linux.fstatat(parent_fd, cname, mut st, AT_SYMLINK_NOFOLLOW) catch {
+                    se => fail errno_error("fstatat($label)", se)
+                }
+                let mode = read_u32_le(st, STAT_MODE_OFF)
+                if (mode & S_IFMT) != S_IFDIR {
+                    fail Error { code: std.os.ENOTDIR, msg: "not a directory: $label" }
+                }
+                let _ = Linux.fchmodat(parent_fd, cname, 0o700, 0) catch {
+                    ce => fail errno_error("fchmodat($label)", ce)
+                }
+                Linux.openat(parent_fd, cname, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+                    re => fail errno_error("openat($label)", re)
+                }
+            } else {
+                fail errno_error("openat($label)", e)
+            }
+        }
+    }
+}
+
+priv fn wipe_dirfd_contents(dirfd: i32, dir_label: str) needs { Linux } fails { Error } {
+    let entries = read_dirfd_entries(dirfd, dir_label)?
+    for entry in entries {
+        let child_name = entry.name
+        let dtype = entry.dtype
+        provide { std.mem.Arena } {
+            let cname = cstr_or_err(child_name)?
+            let is_dir = if dtype == DT_DIR {
+                true
+            } else if dtype != DT_UNKNOWN {
+                false
+            } else {
+                let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+                let _ = Linux.fstatat(dirfd, cname, mut st, AT_SYMLINK_NOFOLLOW) catch {
+                    e => {
+                        if e.code == std.os.ENOENT {
+                            continue
+                        }
+                        fail errno_error("fstatat($dir_label/$child_name)", e)
+                    }
+                }
+                (read_u32_le(st, STAT_MODE_OFF) & S_IFMT) == S_IFDIR
+            }
+
+            if !is_dir {
+                // Fast path: zero lstat, direct relative unlinkat (never follows symlinks).
+                let _ = Linux.unlinkat(dirfd, cname, 0) catch {
+                    e => {
+                        if e.code != std.os.ENOENT {
+                            fail errno_error("unlinkat($dir_label/$child_name)", e)
+                        }
+                        0i32
+                    }
+                }
+            } else {
+                let child_fd = open_child_dir_writable(dirfd, cname, "$dir_label/$child_name")?
+                let wres = try wipe_dirfd_contents(child_fd, "$dir_label/$child_name")
+                close_quiet(child_fd)
+                if wres is .Err(err) {
+                    fail err
+                }
+                let _ = Linux.unlinkat(dirfd, cname, AT_REMOVEDIR) catch {
+                    e => {
+                        if e.code != std.os.ENOENT {
+                            fail errno_error("unlinkat(AT_REMOVEDIR, $dir_label/$child_name)", e)
+                        }
+                        0i32
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Recursively deletes `path` using `lstat`, `O_NOFOLLOW`, and `*at` syscalls, NEVER following symlinks.
 pub fn wipe_dir_safe(path: str) needs { Linux } fails { Error } {
-    let mode: u32 = 0
     let is_dir = false
     provide { std.mem.Arena } {
         let cpath = cstr_or_err(path)?
@@ -169,9 +259,8 @@ pub fn wipe_dir_safe(path: str) needs { Linux } fails { Error } {
                 fail errno_error("lstat($path)", e)
             }
         }
-        mode = read_u32_le(buf, STAT_MODE_OFF)
+        let mode = read_u32_le(buf, STAT_MODE_OFF)
         if (mode & S_IFMT) != S_IFDIR {
-            // Symlink, regular file, socket, fifo, etc.: unlink directly, never follow.
             let _ = Linux.unlink(cpath) catch {
                 e => {
                     if e.code != std.os.ENOENT {
@@ -183,20 +272,27 @@ pub fn wipe_dir_safe(path: str) needs { Linux } fails { Error } {
             return
         }
         is_dir = true
-        // Only chmod after lstat confirmed a real directory (never chmod a symlink).
         if (mode & 0o700) != 0o700 {
             let _ = Linux.chmod(cpath, 0o700) catch { std.os.Errno { .. } => 0i32 }
         }
     }
 
     if is_dir {
-        let entries = list_dir_entries_nofollow(path)?
-        for entry in entries {
-            let child = std.path.join(path, entry)
-            wipe_dir_safe(child)?
-        }
         provide { std.mem.Arena } {
             let cpath = cstr_or_err(path)?
+            let root_fd = Linux.open(cpath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+                e => {
+                    if e.code == std.os.ENOENT {
+                        return
+                    }
+                    fail errno_error("open($path)", e)
+                }
+            }
+            let wres = try wipe_dirfd_contents(root_fd, path)
+            close_quiet(root_fd)
+            if wres is .Err(err) {
+                fail err
+            }
             let _ = Linux.rmdir(cpath) catch {
                 e => {
                     if e.code != std.os.ENOENT {

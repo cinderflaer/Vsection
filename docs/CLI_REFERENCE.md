@@ -1,0 +1,52 @@
+# CLI Reference
+
+## Top-Level Commands
+
+| Command | Aliases | Description |
+| :--- | :--- | :--- |
+| `venesection init [--name NAME] [--packages a,b] [PATH]` | — | Scaffold a pinned `system.conf` (default `./system.conf`), auto-pinning host `nixpkgs` from `/etc/nixos/flake.lock` |
+| `venesection lock [-c FILE]` | — | Resolve `[nix]` and all `[[flake]]` `rev` + `nar_hash` via `nix flake metadata --json` and edit `system.conf` inline without stripping comments |
+| `venesection build [-c FILE]` | — | Validate locked `system.conf` and build or reuse cached FHS rootfs (`env_id=...`, `rootfs=/nix/store/...`) |
+| `venesection up [OPTIONS]` | — | Spawn a disposable session, run `[setup].on_create`, and print session ID + host `work/` path |
+| `venesection enter [SESSION]` | `login`, `shell` | Open an interactive `root@<hostname>` login shell (`<shell> -l`) in `workdir` |
+| `venesection exec [SESSION] [--cwd DIR] [--] <CMD...>` | — | Execute `<CMD...>` inside the session and exit with its exact code (`128 + sig` on signal) |
+| `venesection path [SESSION]` | — | Print the absolute host path to `<session>/work` |
+| `venesection ls [--json]` | `status` | List active and stale sessions (ID, `env_id`, status, PID, age, host `work/` path) |
+| `venesection down [SESSION \| --all]` | `destroy`, `rm` | Stop session anchor, reap all guest PIDs, and wipe 100% of `<session>` (`work/` + `upper/`); configured caches survive |
+| `venesection run [OPTIONS] [-- <CMD...>]` | — | One-shot `up` → `enter` (or `exec <CMD...>`) → guaranteed `down` wipe on exit |
+| `venesection cache ls [--json]` | — | List persistent caches and Nix build GC roots with TTL, age, and expiry status |
+| `venesection cache prune [--dry-run]` | — | Delete expired caches and build GC roots while sparing anything bound by a live session |
+| `venesection cache rm <SCOPE/NAME>` | — | Delete one non-active cache (`shared/<name>` or `project/<proj>/<name>`) |
+| `venesection cache clear --yes` | — | Delete all non-active persistent caches |
+| `venesection --version` | `-V`, `version` | Print version (`venesection 0.1.0`) |
+| `venesection --help` | `-h`, `help` | Print top-level usage |
+
+## `up` and `run` Options
+
+| Flag | Applies To | Behavior |
+| :--- | :--- | :--- |
+| `-c`, `--config <FILE>` | `up`, `run`, `lock`, `build` | Use an explicit `system.conf` path instead of `./system.conf` (or scratch mode) |
+| `--name <SESSION>` | `up` | Assign an explicit session ID (`[a-zA-Z0-9._-]{1,64}`, cannot start with `.`) |
+| `--with <pkg1,pkg2>` | `up`, `run` | Append extra `nixpkgs` attributes to the session's rootfs closure |
+| `--clone <URL>` | `up`, `run` | `git clone <URL>` directly into disposable `<session>/work` before starting |
+| `--copy <PATH>` | `up`, `run` | Copy local file or directory into disposable `<session>/work` (Btrfs `FICLONE` CoW reflink; host original untouched; preserves symlinks & executable bits) |
+| `--no-net` | `up`, `run` | Isolate network namespace (`CLONE_NEWNET`, loopback-only) |
+| `--gui` | `up`, `run` | Bind-mount host Wayland socket (`$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY` → `/run/venesection-wayland`) and `/dev/dri` if present |
+| `--keep-on-fail` | `up` | Keep session alive for debugging if a `[setup].on_create` command exits non-zero (default: atomic rollback + wipe) |
+| `--print-path` | `up` | Print only the absolute host `work/` path on stdout (for `WORK=$(venesection up --print-path)`) |
+
+## Session Auto-Selection Rules
+
+When `[SESSION]` is omitted on `enter`, `exec`, `path`, or `down`:
+1. If an explicit `[SESSION]` ID is passed, Venesection uses an O(1) direct `session.json` lookup (zero directory scan).
+2. If omitted and `./system.conf` exists, Venesection matches the sole live session whose project `name` matches `system.name`.
+3. Otherwise, if exactly one live session exists (or one stale session on `down`), Venesection selects it automatically; if multiple exist, it exits non-zero listing the active IDs.
+
+## Environment Variables
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `VENESECTION_STATE_DIR` | `${XDG_STATE_HOME:-~/.local/state}/venesection` | Root directory for active sessions (`sessions/<id>/`) |
+| `VENESECTION_CACHE_DIR` | `${XDG_CACHE_HOME:-~/.cache}/venesection` | Root directory for `builds/`, `gc-roots/`, and `caches/` |
+| `VENESECTION_BIN` | `target/venesection` | Binary path used by live E2E tests in `venesection/e2e_tests.blood` |
+| `XDG_CONFIG_HOME` | `~/.config` | Checked for `<dir>/venesection/default.conf` in zero-config scratch mode |

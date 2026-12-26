@@ -23,6 +23,7 @@ pub const MS_STRICTATIME: u64 = 0x1000000
 pub const MNT_DETACH: i32 = 2
 pub const SYS_PIVOT_ROOT: i64 = 155
 pub const SYS_GETDENTS64: i64 = 217
+pub const SYS_PIDFD_OPEN: i64 = 434
 
 pub const O_RDONLY: i32 = 0
 pub const O_WRONLY: i32 = 1
@@ -34,6 +35,14 @@ pub const O_DIRECTORY: i32 = 65536
 pub const O_NOFOLLOW: i32 = 131072
 pub const O_CLOEXEC: i32 = 524288
 
+pub const AT_SYMLINK_NOFOLLOW: i32 = 0x100
+pub const AT_REMOVEDIR: i32 = 0x200
+
+pub const DT_UNKNOWN: u8 = 0
+pub const DT_DIR: u8 = 4
+pub const DT_REG: u8 = 8
+pub const DT_LNK: u8 = 10
+
 pub const S_IFMT: u32 = 0o170000
 pub const S_IFDIR: u32 = 0o040000
 pub const S_IFLNK: u32 = 0o120000
@@ -43,6 +52,9 @@ pub const AF_UNIX: i32 = 1
 pub const SOCK_STREAM: i32 = 1
 pub const SOCK_NONBLOCK: i32 = 2048
 pub const SOCK_CLOEXEC: i32 = 524288
+
+pub const FICLONE: u64 = 0x40049409
+pub const EOPNOTSUPP: i32 = 95
 
 pub const PR_SET_PDEATHSIG: i32 = 1
 pub const WNOHANG: i32 = 1
@@ -55,6 +67,7 @@ pub const POLLIN: i16 = 1
 pub const STAT_BUF_SIZE: u64 = 144
 pub const STAT_MODE_OFF: u64 = 24
 pub const DIRENT_RECLEN_OFF: u64 = 16
+pub const DIRENT_TYPE_OFF: u64 = 18
 pub const DIRENT_NAME_OFF: u64 = 19
 pub const SOCKADDR_UN_SIZE: u64 = 110
 pub const SOCKADDR_UN_PATH_MAX: u64 = 107
@@ -72,8 +85,10 @@ pub shareable extern service Linux {
     fn umount2(target: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "umount2"
     fn pivot_root_sys(nr: std.ffi.CLong, new_root: std.ffi.CStr, put_old: std.ffi.CStr) -> std.ffi.CLong fails { std.os.Errno } = "syscall"
     fn getdents64_sys(nr: std.ffi.CLong, fd: i32, @ptr mut buf: [u8], count: std.ffi.CSize) -> std.ffi.CLong fails { std.os.Errno } = "syscall"
+    fn pidfd_open_sys(nr: std.ffi.CLong, pid: i32, flags: u32) -> std.ffi.CLong fails { std.os.Errno } = "syscall"
     fn sethostname(@ptr name: [u8], len: std.ffi.CSize) -> i32 fails { std.os.Errno } = "sethostname"
     fn chdir(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "chdir"
+    fn fchdir(fd: i32) -> i32 fails { std.os.Errno } = "fchdir"
     fn getuid() -> u32 = "getuid"
     fn getgid() -> u32 = "getgid"
     fn getpid() -> i32 = "getpid"
@@ -85,6 +100,7 @@ pub shareable extern service Linux {
     fn setsid() -> i32 fails { std.os.Errno } = "setsid"
     fn exit_raw(status: i32) = "_exit"
     fn open(path: std.ffi.CStr, flags: i32, mode: u32) -> i32 fails { std.os.Errno } = "open"
+    fn openat(dirfd: i32, path: std.ffi.CStr, flags: i32, mode: u32) -> i32 fails { std.os.Errno } = "openat"
     fn close(fd: i32) -> i32 fails { std.os.Errno } = "close"
     fn read(fd: i32, @ptr mut buf: [u8], count: std.ffi.CSize) -> std.ffi.CSsize fails { std.os.Errno } = "read"
     fn write(fd: i32, @ptr buf: [u8], count: std.ffi.CSize) -> std.ffi.CSsize fails { std.os.Errno } = "write"
@@ -98,13 +114,30 @@ pub shareable extern service Linux {
     fn usleep(usec: u32) -> i32 = "usleep"
     fn lstat(path: std.ffi.CStr, @ptr mut buf: [u8]) -> i32 fails { std.os.Errno } = "lstat"
     fn stat(path: std.ffi.CStr, @ptr mut buf: [u8]) -> i32 fails { std.os.Errno } = "stat"
+    fn fstat(fd: i32, @ptr mut buf: [u8]) -> i32 fails { std.os.Errno } = "fstat"
+    fn fstatat(dirfd: i32, path: std.ffi.CStr, @ptr mut buf: [u8], flags: i32) -> i32 fails { std.os.Errno } = "fstatat"
     fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod"
+    fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod"
+    fn fchmodat(dirfd: i32, path: std.ffi.CStr, mode: u32, flags: i32) -> i32 fails { std.os.Errno } = "fchmodat"
     fn mkdir(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mkdir"
+    fn mkdirat(dirfd: i32, path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mkdirat"
     fn symlink(target: std.ffi.CStr, linkpath: std.ffi.CStr) -> i32 fails { std.os.Errno } = "symlink"
+    fn symlinkat(target: std.ffi.CStr, newdirfd: i32, linkpath: std.ffi.CStr) -> i32 fails { std.os.Errno } = "symlinkat"
+    fn readlinkat(dirfd: i32, path: std.ffi.CStr, @ptr mut buf: [u8], bufsiz: std.ffi.CSize) -> std.ffi.CSsize fails { std.os.Errno } = "readlinkat"
     fn unlink(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "unlink"
+    fn unlinkat(dirfd: i32, path: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "unlinkat"
     fn rmdir(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "rmdir"
     fn dup2(oldfd: i32, newfd: i32) -> i32 fails { std.os.Errno } = "dup2"
     fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32 fails { std.os.Errno } = "fcntl"
+    fn ioctl_fd(fd: i32, req: std.ffi.CULong, arg_fd: i32) -> i32 fails { std.os.Errno } = "ioctl"
+    fn copy_file_range(
+        fd_in: i32,
+        off_in: Option<std.ffi.MutPtr<i64>>,
+        fd_out: i32,
+        off_out: Option<std.ffi.MutPtr<i64>>,
+        len: std.ffi.CSize,
+        flags: u32,
+    ) -> std.ffi.CSsize fails { std.os.Errno } = "copy_file_range"
 }
 
 priv fn keep<T>(_v: T) {}
@@ -260,6 +293,129 @@ priv fn make_sockaddr_un(path: str) -> Vec<u8> fails { Error } {
         addr[2 + i] = bytes[i]
     }
     addr
+}
+
+priv fn split_dir_and_name(path: str) -> (str, str) fails { Error } {
+    let len = path.len()
+    let found = false
+    let slash: u64 = 0
+    for i in 0..len {
+        let idx = len - 1 - i
+        if path.byte(idx) == 47u8 {
+            slash = idx
+            found = true
+            break
+        }
+    }
+    if !found || slash + 1 >= len {
+        fail Error { code: -1, msg: "invalid unix socket path: $path" }
+    }
+    let dir = if slash == 0 { "/" } else { path[0..slash].clone() }
+    let name = path[(slash + 1)..len].clone()
+    (dir, name)
+}
+
+/// Binds an AF_UNIX socket even when `sock_path` exceeds Linux's 107-byte sun_path limit.
+priv fn bind_unix_socket(sock_fd: i32, sock_path: str) needs { Linux } fails { Error } {
+    if sock_path.len() <= SOCKADDR_UN_PATH_MAX {
+        let addr = make_sockaddr_un(sock_path)?
+        defer keep(addr)
+        let _ = Linux.bind(sock_fd, addr, SOCKADDR_UN_SIZE.to_u32()) catch {
+            e => fail errno_error("bind($sock_path)", e)
+        }
+        return
+    }
+    let (dir, name) = split_dir_and_name(sock_path)?
+    let addr = make_sockaddr_un(name)?
+    defer keep(addr)
+    provide { std.mem.Arena } {
+        let saved_cwd = Linux.open(c".", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0) catch {
+            e => fail errno_error("open(.)", e)
+        }
+        defer close_quiet(saved_cwd)
+        let cdir = cstr_or_err(dir)?
+        let _ = Linux.chdir(cdir) catch {
+            e => fail errno_error("chdir($dir)", e)
+        }
+        let bind_res = try Linux.bind(sock_fd, addr, SOCKADDR_UN_SIZE.to_u32())
+        let _ = Linux.fchdir(saved_cwd) catch { std.os.Errno { .. } => 0i32 }
+        if bind_res is .Err(e) {
+            fail errno_error("bind($sock_path)", e)
+        }
+    }
+}
+
+/// Connects an AF_UNIX socket even when `sock_path` exceeds Linux's 107-byte sun_path limit.
+priv fn connect_unix_socket(sock_fd: i32, sock_path: str) -> bool needs { Linux } {
+    if sock_path.len() <= SOCKADDR_UN_PATH_MAX {
+        let addr = make_sockaddr_un(sock_path) catch { Error { .. } => return false }
+        defer keep(addr)
+        let res = try Linux.connect(sock_fd, addr, SOCKADDR_UN_SIZE.to_u32())
+        return res.is_ok()
+    }
+    let split_res = try split_dir_and_name(sock_path)
+    let (dir, name) = match split_res {
+        .Ok(p) => p
+        .Err(_) => return false
+    }
+    let addr = make_sockaddr_un(name) catch { Error { .. } => return false }
+    defer keep(addr)
+    provide { std.mem.Arena } {
+        let saved_cwd = Linux.open(c".", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0) catch {
+            std.os.Errno { .. } => return false
+        }
+        defer close_quiet(saved_cwd)
+        let cdir = cstr_or_err(dir) catch { Error { .. } => return false }
+        let ch_res = try Linux.chdir(cdir)
+        if ch_res.is_err() {
+            return false
+        }
+        let conn_res = try Linux.connect(sock_fd, addr, SOCKADDR_UN_SIZE.to_u32())
+        let _ = Linux.fchdir(saved_cwd) catch { std.os.Errno { .. } => 0i32 }
+        conn_res.is_ok()
+    }
+}
+
+/// Creates relative path components under an already-existing `base_dir` without re-walking `base_dir`.
+priv fn mkdir_rel(base_dir: str, rel_path: str, mode: u32) needs { Linux } fails { Error } {
+    let trimmed = rel_path.clone()
+    while trimmed.starts_with("/") {
+        trimmed = trimmed[1..trimmed.len()].clone()
+    }
+    if trimmed.is_empty() {
+        return
+    }
+    let cur = base_dir.clone()
+    let len = trimmed.len()
+    let pos: u64 = 0
+    provide { std.mem.Arena } {
+        while pos < len {
+            let next_slash = len
+            for i in pos..len {
+                if trimmed.byte(i) == 47u8 {
+                    next_slash = i
+                    break
+                }
+            }
+            if next_slash > pos {
+                let seg = trimmed[pos..next_slash]
+                if seg != "." {
+                    cur.push("/")
+                    cur.push(seg)
+                    let cpath = cstr_or_err(cur)?
+                    let _ = Linux.mkdir(cpath, mode) catch {
+                        e => {
+                            if e.code != std.os.EEXIST {
+                                fail errno_error("mkdir($cur)", e)
+                            }
+                            0i32
+                        }
+                    }
+                }
+            }
+            pos = next_slash + 1
+        }
+    }
 }
 
 priv fn mkdir_p(path: str, mode: u32) needs { Linux } fails { Error } {

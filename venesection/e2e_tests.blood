@@ -617,6 +617,15 @@ test "live e2e full suite against release binary" {
         let bad_flake_build = run_bin(bin, ["build", "-c", bad_flake_conf.clone()], work_proj, env)
         assert exit_code_of(bad_flake_build) != 0
 
+        // 6d. Deep state dir (>115-byte anchor.sock path) succeeds cleanly on `run`
+        let deep_state = std.path.join(root, "deep_state_0123456789/nested_0123456789/path_0123456789/extra_0123456789")
+        std.sys.Fs.make_dir_all(deep_state) catch { std.sys.IoError { .. } => assert false }
+        let deep_env = build_test_env(deep_state, cache_dir, home_dir)
+        let deep_run = run_bin(bin, ["run", "-c", main_conf.clone(), "--", "sh", "-c", "echo DEEP_SOCK_OK"], work_proj, deep_env)
+        assert exit_code_of(deep_run) == 0
+        assert deep_run.stdout.trim() == "DEEP_SOCK_OK"
+        assert dir_entry_count(std.path.join(deep_state, "sessions")) == 0
+
         // Report informational warm timings (no wall-clock assertions!)
         let timing_msg = "E2E TIMINGS (ms): warm_build=$warm_build_ms warm_up=$warm_up_ms warm_exec=$warm_exec_ms warm_down=$warm_down_ms warm_run=$warm_run_ms\n"
         let wres = try write_stdout(timing_msg)
