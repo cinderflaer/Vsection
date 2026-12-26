@@ -111,6 +111,7 @@ pub enum Command {
     Reset { session: Option<str>, name: str }
     Run { opts: RunOptions }
     Cache { sub: CacheCommand }
+    Mcp
     Anchor { args: AnchorArgs }
 }
 
@@ -155,6 +156,7 @@ pub fn usage_text() -> str {
     out.push("  cache prune [--dry-run]                        Remove expired caches and GC roots\n")
     out.push("  cache rm <SCOPE/NAME>                          Remove one persistent cache\n")
     out.push("  cache clear --yes                              Remove all non-active persistent caches\n")
+    out.push("  mcp [--stdio]                                  Run native Pure-Blood MCP server over stdio\n")
     out
 }
 
@@ -780,6 +782,20 @@ priv fn parse_cache(args: Vec<str>) -> Command fails { CliError } {
     fail usage_err("unknown cache subcommand: $sub (expected ls, prune, rm, clear)")
 }
 
+priv fn parse_mcp(args: Vec<str>) -> Command fails { CliError } {
+    for i in 1..args.len() {
+        let a = args[i]
+        if a == "--stdio" {
+            // Optional explicit stdio transport alias.
+        } else if a == "-h" || a == "--help" {
+            return .Help
+        } else {
+            fail usage_err("unknown flag for mcp: $a")
+        }
+    }
+    .Mcp
+}
+
 priv fn parse_anchor(args: Vec<str>) -> Command fails { CliError } {
     if args.len() != 4 {
         fail usage_err("internal __anchor requires <session_dir> <cfg_path> <ready_fd>")
@@ -861,6 +877,9 @@ pub fn parse_args(args: Vec<str>) -> Command fails { CliError } {
     }
     if cmd == "cache" {
         return parse_cache(args)?
+    }
+    if cmd == "mcp" {
+        return parse_mcp(args)?
     }
     if cmd == "__anchor" {
         return parse_anchor(args)?
@@ -1353,6 +1372,38 @@ test "cli parse --mode on up and run and reject invalid values" {
     }
     let missing = try parse_args(["up", "--mode"])
     match missing {
+        .Err(e) => assert e.code == 2
+        .Ok(_) => assert false
+    }
+}
+
+test "cli parse mcp command and flags" {
+    let m1 = parse_args(["mcp"])?
+    match m1 {
+        .Mcp => assert true
+        _ => assert false
+    }
+
+    let m2 = parse_args(["mcp", "--stdio"])?
+    match m2 {
+        .Mcp => assert true
+        _ => assert false
+    }
+
+    let m_help = parse_args(["mcp", "--help"])?
+    match m_help {
+        .Help => assert true
+        _ => assert false
+    }
+
+    let bad = try parse_args(["mcp", "--port", "8080"])
+    match bad {
+        .Err(e) => assert e.code == 2
+        .Ok(_) => assert false
+    }
+
+    let bad_pos = try parse_args(["mcp", "extra"])
+    match bad_pos {
         .Err(e) => assert e.code == 2
         .Ok(_) => assert false
     }

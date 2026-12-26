@@ -1533,3 +1533,161 @@ test "E2E mock-shim vm backend: preflight failure, up spawns virtiofsd + qemu, l
         assert !(std.sys.Fs.exists(vm_sdir) catch { std.sys.IoError { .. } => true })
     }
 }
+
+test "e2e live mcp server stdio lifecycle" {
+    assert version_text().starts_with("venesection ")
+    provide { std.sys.Host, linux_ns.Linux } {
+        let bin_opt = find_release_binary()
+        let .Some(bin) = bin_opt else {
+            return
+        }
+
+        let tmp = std.r#test.TempDir.with_prefix("venesection-mcp-e2e")?
+        defer {
+            let _ = try tmp.close()
+        }
+        let state_dir = std.path.join(tmp.path(), "state")
+        let cache_dir = std.path.join(tmp.path(), "cache")
+        let home_dir = std.path.join(tmp.path(), "home")
+        let work_proj = std.path.join(tmp.path(), "proj")
+        std.sys.Fs.make_dir_all(state_dir)?
+        std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.Fs.make_dir_all(home_dir)?
+        std.sys.Fs.make_dir_all(work_proj)?
+
+        let env = build_test_env(state_dir, cache_dir, home_dir)
+        let main_conf = std.path.join(work_proj, "system.conf")
+        let init_res = run_bin(bin, ["init", "--name", "mcptest", "--packages", "jq", main_conf.clone()], work_proj, env)
+        assert_cmd_ok("init mcp", init_res)
+
+        let reqs = std.bytes.Bytes.new()
+        reqs.push_str(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"e2e","version":"1.0"}}}"#)
+        reqs.push_byte(10u8)
+        reqs.push_str(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+        reqs.push_byte(10u8)
+        reqs.push_str(r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#)
+        reqs.push_byte(10u8)
+        reqs.push_str(r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#)
+        reqs.push_byte(10u8)
+        reqs.push_str(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"venesection_up","arguments":{"name":"mcp-sess","config":""#)
+        reqs.push_str(main_conf)
+        reqs.push_str(r#""}}}"#)
+        reqs.push_byte(10u8)
+        reqs.push_str(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"venesection_exec","arguments":{"session":"mcp-sess","command":["sh","-c","echo MCP_EXEC_OK && id -u"]}}}"#)
+        reqs.push_byte(10u8)
+        reqs.push_str(r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"venesection_ls","arguments":{}}}"#)
+        reqs.push_byte(10u8)
+        reqs.push_str(r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"venesection_down","arguments":{"session":"mcp-sess"}}}"#)
+        reqs.push_byte(10u8)
+        reqs.push_str(r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"venesection_nonexistent","arguments":{}}}"#)
+        reqs.push_byte(10u8)
+
+        let cmd = std.sys.Command {
+            program: bin
+            args: ["mcp"]
+            cwd: work_proj
+            env: .Some(env)
+            stdout: .Capture
+            stderr: .Capture
+            timeout_ns: 0
+        }
+        let child = std.sys.spawn_io(
+            cmd,
+            std.sys.SpawnOptions {
+                stdin: .Pipe
+                stdout: .Capture
+                stderr: .Capture
+                own_group: false
+                reset_sigpipe: false
+                detached: false
+            },
+        )?
+        let write_res = try child.write_all(reqs.view_of())
+        if write_res is .Err(_) {
+            child.abort()
+            assert false
+            return
+        }
+        child.close_stdin()
+        let out = child.close()?
+        assert exit_code_of(out) == 0
+
+        // Expect exactly 8 response lines (notifications/initialized MUST produce zero output).
+        let resp_lines: Vec<str> = []
+        for raw_line in out.stdout.lines() {
+            let trimmed = raw_line.trim()
+            if !trimmed.is_empty() {
+                resp_lines.push(trimmed)
+            }
+        }
+        if resp_lines.len() != 8 {
+            std.sys.Stdio.eprintln("MCP E2E expected 8 lines, got ${resp_lines.len()}:\nstdout:\n${out.stdout}\nstderr:\n${out.stderr}")
+            assert false
+        }
+
+        // 1. initialize
+        let b1 = std.bytes.of_str(resp_lines[0])
+        let r1 = parse_json_doc(b1.view_of())
+        assert r1.field("id")?.as_i64()? == 1
+        assert r1.field("result")?.field("protocolVersion")?.as_str()? == "2025-03-26"
+        assert r1.field("result")?.field("serverInfo")?.field("name")?.as_str()? == "venesection"
+
+        // 2. ping (id 2 confirms notification emitted nothing in between)
+        let b2 = std.bytes.of_str(resp_lines[1])
+        let r2 = parse_json_doc(b2.view_of())
+        assert r2.field("id")?.as_i64()? == 2
+        let _ = r2.field("result")?
+
+        // 3. tools/list -> all 12 tools
+        let b3 = std.bytes.of_str(resp_lines[2])
+        let r3 = parse_json_doc(b3.view_of())
+        assert r3.field("id")?.as_i64()? == 3
+        let count: u64 = 0
+        let tools_iter = r3.field("result")?.field("tools")?
+        while true {
+            let next = tools_iter.next_elem()?
+            let .Some(_) = next else { break }
+            count += 1
+        }
+        assert count == 12
+
+        // 4. venesection_up
+        let b4 = std.bytes.of_str(resp_lines[3])
+        let r4 = parse_json_doc(b4.view_of())
+        assert r4.field("id")?.as_i64()? == 4
+        assert !r4.field("result")?.field("isError")?.as_bool()?
+
+        // 5. venesection_exec
+        let b5 = std.bytes.of_str(resp_lines[4])
+        let r5 = parse_json_doc(b5.view_of())
+        assert r5.field("id")?.as_i64()? == 5
+        assert !r5.field("result")?.field("isError")?.as_bool()?
+        let exec_text = r5.field("result")?.field("content")?.index(0)?.field("text")?.as_str()?
+        assert exec_text.contains("MCP_EXEC_OK")
+        assert exec_text.contains("0")
+
+        // 6. venesection_ls
+        let b6 = std.bytes.of_str(resp_lines[5])
+        let r6 = parse_json_doc(b6.view_of())
+        assert r6.field("id")?.as_i64()? == 6
+        assert !r6.field("result")?.field("isError")?.as_bool()?
+        let ls_text = r6.field("result")?.field("content")?.index(0)?.field("text")?.as_str()?
+        assert ls_text.contains("mcp-sess")
+
+        // 7. venesection_down
+        let b7 = std.bytes.of_str(resp_lines[6])
+        let r7 = parse_json_doc(b7.view_of())
+        assert r7.field("id")?.as_i64()? == 7
+        assert !r7.field("result")?.field("isError")?.as_bool()?
+
+        // 8. unknown tool -> JSON-RPC -32602
+        let b8 = std.bytes.of_str(resp_lines[7])
+        let r8 = parse_json_doc(b8.view_of())
+        assert r8.field("id")?.as_i64()? == 8
+        assert r8.field("error")?.field("code")?.as_i64()? == -32602
+
+        // Session directory must be completely wiped.
+        let sdir = std.path.join(state_dir, "sessions/mcp-sess")
+        assert !(std.sys.Fs.exists(sdir) catch { std.sys.IoError { .. } => true })
+    }
+}

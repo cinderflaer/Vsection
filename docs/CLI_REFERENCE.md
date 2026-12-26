@@ -24,6 +24,7 @@
 | `venesection cache prune [--dry-run]` | — | Delete expired caches/build GC roots and LRU-evict inactive caches exceeding `max_size`, sparing anything bound by a live session |
 | `venesection cache rm <SCOPE/NAME>` | — | Delete one non-active cache (`shared/<name>` or `project/<proj>/<name>`) |
 | `venesection cache clear --yes` | — | Delete all non-active persistent caches |
+| `venesection mcp [--stdio]` | — | Run native Pure-Blood MCP server (JSON-RPC 2.0 NDJSON over stdio; 12 tools covering workspace lifecycle, exec, diff, export, snapshots, and caches) |
 | `venesection --version` | `-V`, `version` | Print version (`venesection 0.1.0`) |
 | `venesection --help` | `-h`, `help` | Print top-level usage |
 

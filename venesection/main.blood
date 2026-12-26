@@ -102,6 +102,10 @@ priv fn dispatch(cmd: Command) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
             let layout = resolve_layout_from_env()?
             cmd_run(layout, opts)?
         }
+        .Mcp => {
+            cmd_mcp()?
+            0
+        }
         .Cache { sub } => {
             let layout = resolve_layout_from_env()?
             let now = now_unix_secs()

@@ -1,0 +1,1422 @@
+namespace venesection
+
+// Native Pure-Blood MCP stdio JSON-RPC 2.0 server (`venesection mcp`).
+//
+// Transport: newline-delimited JSON-RPC 2.0 over stdin/stdout.
+// Stdout invariant: ONLY valid single-line JSON-RPC 2.0 messages are written
+// to stdout. All diagnostics go to stderr.
+
+pub fn mcp_max_line_bytes() -> u64 {
+    1048576
+}
+
+pub fn mcp_max_output_bytes() -> u64 {
+    262144
+}
+
+priv fn mcp_default_protocol() -> str {
+    "2025-03-26"
+}
+
+priv fn mcp_negotiate_protocol(requested: str) -> str {
+    if requested == "2025-03-26" || requested == "2025-06-18" || requested == "2024-11-05" {
+        return requested.clone()
+    }
+    mcp_default_protocol()
+}
+
+pub struct McpError {
+    pub code: i64
+    pub msg: str
+}
+
+priv fn mcp_err(code: i64, msg: str) -> McpError {
+    McpError { code: code, msg: msg.clone() }
+}
+
+pub struct McpToolCallSpec {
+    pub argv: Vec<str>
+    pub host_cwd: str
+    pub timeout_ns: u64
+}
+
+pub struct McpCallOutput {
+    pub text: str
+    pub is_error: bool
+}
+
+priv fn has_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn trim_crlf(raw: [u8]) -> [u8] {
+    let end = raw.len()
+    while end > 0 && (raw[end - 1] == 13u8 || raw[end - 1] == 10u8) {
+        end -= 1
+    }
+    raw[0..end]
+}
+
+priv fn is_ws_only(raw: [u8]) -> bool {
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b != 32u8 && b != 9u8 && b != 13u8 && b != 10u8 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn mcp_jsonrpc_error(id_raw: str, code: i64, msg: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_raw("id", id_raw) catch {
+        std.json.Bad { .. } => w.field_null("id")
+    }
+    w.key("error")
+    w.begin_object()
+    w.field_i64("code", code)
+    w.field_str("message", msg)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn mcp_jsonrpc_result_raw(id_raw: str, result_json: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_raw("id", id_raw) catch {
+        std.json.Bad { .. } => w.field_null("id")
+    }
+    w.field_raw("result", result_json) catch {
+        std.json.Bad { .. } => {
+            w.key("result")
+            w.begin_object()
+            w.end_object()
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+pub fn mcp_truncate_output(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut = s.floor_char_boundary(max_bytes)
+    let out = s[0..cut].clone()
+    out.push("\n... [truncated]")
+    out
+}
+
+priv fn mcp_format_tool_result(text: str, is_error: bool) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("content")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", text)
+    w.end_object()
+    w.end_array()
+    w.field_bool("isError", is_error)
+    w.end_object()
+    w.finish()
+}
+
+priv fn write_prop_str(mut w: std.json.Writer, name: str, desc: str) {
+    w.key(name)
+    w.begin_object()
+    w.field_str("type", "string")
+    w.field_str("description", desc)
+    w.end_object()
+}
+
+priv fn write_prop_bool(mut w: std.json.Writer, name: str, desc: str) {
+    w.key(name)
+    w.begin_object()
+    w.field_str("type", "boolean")
+    w.field_str("description", desc)
+    w.end_object()
+}
+
+priv fn write_prop_int(mut w: std.json.Writer, name: str, desc: str, min_val: i64) {
+    w.key(name)
+    w.begin_object()
+    w.field_str("type", "integer")
+    w.field_i64("minimum", min_val)
+    w.field_str("description", desc)
+    w.end_object()
+}
+
+priv fn write_prop_str_array(mut w: std.json.Writer, name: str, desc: str, min_items: i64) {
+    w.key(name)
+    w.begin_object()
+    w.field_str("type", "array")
+    w.key("items")
+    w.begin_object()
+    w.field_str("type", "string")
+    w.end_object()
+    if min_items > 0 {
+        w.field_i64("minItems", min_items)
+    }
+    w.field_str("description", desc)
+    w.end_object()
+}
+
+priv fn write_prop_enum(mut w: std.json.Writer, name: str, desc: str, values: Vec<str>) {
+    w.key(name)
+    w.begin_object()
+    w.field_str("type", "string")
+    w.key("enum")
+    w.begin_array()
+    for v in values {
+        w.str(v)
+    }
+    w.end_array()
+    w.field_str("description", desc)
+    w.end_object()
+}
+
+priv fn write_required(mut w: std.json.Writer, req: Vec<str>) {
+    w.key("required")
+    w.begin_array()
+    for r in req {
+        w.str(r)
+    }
+    w.end_array()
+}
+
+priv fn write_up_run_common_props(mut w: std.json.Writer) {
+    write_prop_str(mut w, "config", "Path to system.conf")
+    write_prop_str(mut w, "copy", "Host file or directory path to CoW-copy into /work")
+    write_prop_str(mut w, "clone", "Git repository URL to clone into /work")
+    write_prop_str_array(mut w, "with_packages", "Extra nixpkgs attributes to include", 0)
+    write_prop_enum(mut w, "network", "Network mode: host, none, or allowlist", ["host", "none", "allowlist"])
+    write_prop_str_array(mut w, "allow_hosts", "Allowed HOST[:PORT] entries (implies allowlist mode)", 0)
+    write_prop_str(mut w, "user", "Guest user spec (e.g. root, nobody, name, uid:gid)")
+    write_prop_str(mut w, "memory_max", "Memory cap (e.g. 256M, 2G)")
+    write_prop_int(mut w, "pids_max", "Maximum PID/task count (>= 1)", 1)
+    write_prop_str(mut w, "cpu_quota", "CPU bandwidth cap (e.g. 50%, 150%)")
+    write_prop_enum(mut w, "mode", "Isolation backend mode", ["ns", "nspawn", "vm"])
+    write_prop_str(mut w, "cwd", "Host working directory for resolving relative paths")
+}
+
+pub fn mcp_tools_list_json() -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("tools")
+    w.begin_array()
+
+    // 1. venesection_up
+    w.begin_object()
+    w.field_str("name", "venesection_up")
+    w.field_str("description", "Spawn a disposable, rootless Linux FHS workspace session.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    write_prop_str(mut w, "name", "Explicit session ID ([a-zA-Z0-9._-]{1,64}, no leading dot)")
+    write_up_run_common_props(mut w)
+    w.end_object()
+    write_required(mut w, [])
+    w.field_bool("additionalProperties", false)
+    w.end_object()
+    w.end_object()
+
+    // 2. venesection_exec
+    w.begin_object()
+    w.field_str("name", "venesection_exec")
+    w.field_str("description", "Execute a command inside a running Venesection session.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    write_prop_str(mut w, "session", "Session ID (auto-selected when omitted)")
+    write_prop_str_array(mut w, "command", "Command argv array to execute inside the session", 1)
+    write_prop_str(mut w, "cwd", "Working directory inside the guest")
+    write_prop_str(mut w, "user", "Guest user spec override for this command")
+    write_prop_int(mut w, "timeout_secs", "Optional timeout in seconds (0 = none, max 3600)", 0)
+    w.end_object()
+    write_required(mut w, ["command"])
+    w.field_bool("additionalProperties", false)
+    w.end_object()
+    w.end_object()
+
+    // 3. venesection_run
+    w.begin_object()
+    w.field_str("name", "venesection_run")
+    w.field_str("description", "One-shot workspace: spawn, execute command, and wipe completely on exit.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    write_prop_str_array(mut w, "command", "Command argv array to execute inside the disposable session", 1)
+    write_up_run_common_props(mut w)
+    write_prop_int(mut w, "timeout_secs", "Optional timeout in seconds (0 = none, max 3600)", 0)
+    w.end_object()
+    write_required(mut w, ["command"])
+    w.field_bool("additionalProperties", false)
+    w.end_object()
+    w.end_object()
+
+    // 4. venesection_down
+    w.begin_object()
+    w.field_str("name", "venesection_down")
+    w.field_str("description", "Terminate a session and wipe its work/ and overlayfs directories.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    write_prop_str(mut w, "session", "Session ID to destroy")
+    write_prop_bool(mut w, "all", "Destroy all sessions")
+    w.end_object()
+    write_required(mut w, [])
+    w.field_bool("additionalProperties", false)
+    w.end_object()
+    w.end_object()
+
+    // 5. venesection_ls
+    w.begin_object()
+    w.field_str("name", "venesection_ls")
+    w.field_str("description", "List active and stale Venesection sessions as JSON.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    w.end_object()
+    write_required(mut w, [])
+    w.field_bool("additionalProperties", false)
+    w.end_object()
+    w.end_object()
+
+    // 6. venesection_path
+    w.begin_object()
+    w.field_str("name", "venesection_path")
+    w.field_str("description", "Return the absolute host path to a session's work/ directory.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    write_prop_str(mut w, "session", "Session ID (auto-selected when omitted)")
+    w.end_object()
+    write_required(mut w, [])
+    w.field_bool("additionalProperties", false)
+    w.end_object()
+    w.end_object()
+
+    // 7. venesection_diff
+    w.begin_object()
+    w.field_str("name", "venesection_diff")
+    w.field_str("description", "Safely inspect modified files and whiteouts in work/ or upper/ as JSON.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    write_prop_str(mut w, "session", "Session ID (auto-selected when omitted)")
+    write_prop_enum(mut w, "scope", "Inspection scope: work, upper, or all", ["work", "upper", "all"])
+    w.end_object()
+    write_required(mut w, [])
+    w.field_bool("additionalProperties", false)
+    w.end_object()
+    w.end_object()
+
+    // 8. venesection_export
+    w.begin_object()
+    w.field_str("name", "venesection_export")
+    w.field_str("description", "Safely copy a file or directory out of a session without following guest symlinks.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    write_prop_str(mut w, "session", "Session ID (auto-selected when omitted)")
+    write_prop_str(mut w, "src_path", "Source path relative to work/ (or upper/ when upper=true)")
+    write_prop_str(mut w, "dest_path", "Destination path on the host")
+    write_prop_bool(mut w, "upper", "Export from upper/ instead of work/")
+    write_prop_bool(mut w, "force", "Overwrite existing destination")
+    w.end_object()
+    write_required(mut w, ["src_path", "dest_path"])
+    w.field_bool("additionalProperties", false)
+    w.end_object()
+    w.end_object()
+
+    // 9. venesection_snapshot
+    w.begin_object()
+    w.field_str("name", "venesection_snapshot")
+    w.field_str("description", "Create, list, or remove CoW snapshots of a session.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    write_prop_enum(mut w, "action", "Snapshot action: create, ls, or rm", ["create", "ls", "rm"])
+    write_prop_str(mut w, "session", "Session ID (auto-selected when omitted)")
+    write_prop_str(mut w, "name", "Snapshot name (required for create and rm)")
+    w.end_object()
+    write_required(mut w, ["action"])
+    w.field_bool("additionalProperties", false)
+    w.end_object()
+    w.end_object()
+
+    // 10. venesection_reset
+    w.begin_object()
+    w.field_str("name", "venesection_reset")
+    w.field_str("description", "Roll back a session to a previously created snapshot.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    write_prop_str(mut w, "session", "Session ID (auto-selected when omitted)")
+    write_prop_str(mut w, "name", "Snapshot name to restore")
+    w.end_object()
+    write_required(mut w, ["name"])
+    w.field_bool("additionalProperties", false)
+    w.end_object()
+    w.end_object()
+
+    // 11. venesection_cache_ls
+    w.begin_object()
+    w.field_str("name", "venesection_cache_ls")
+    w.field_str("description", "List persistent caches and Nix build GC roots as JSON.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    w.end_object()
+    write_required(mut w, [])
+    w.field_bool("additionalProperties", false)
+    w.end_object()
+    w.end_object()
+
+    // 12. venesection_cache_prune
+    w.begin_object()
+    w.field_str("name", "venesection_cache_prune")
+    w.field_str("description", "Prune expired persistent caches and unused GC roots.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    write_prop_bool(mut w, "dry_run", "Report what would be pruned without deleting")
+    w.end_object()
+    write_required(mut w, [])
+    w.field_bool("additionalProperties", false)
+    w.end_object()
+    w.end_object()
+
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn mcp_initialize_json(requested_version: str) -> str {
+    let ver = mcp_negotiate_protocol(requested_version)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("protocolVersion", ver)
+    w.key("capabilities")
+    w.begin_object()
+    w.key("tools")
+    w.begin_object()
+    w.field_bool("listChanged", false)
+    w.end_object()
+    w.end_object()
+    w.key("serverInfo")
+    w.begin_object()
+    w.field_str("name", "venesection")
+    w.field_str("version", "0.1.0")
+    w.end_object()
+    w.field_str(
+        "instructions",
+        "Use venesection_up or venesection_run to spawn disposable rootless Linux FHS workspaces; edit files on the host via the returned work/ path, run commands with venesection_exec, and tear down with venesection_down.",
+    )
+    w.end_object()
+    w.finish()
+}
+
+priv fn expect_str_value(cur: std.json.Cursor, field_name: str, allow_empty: bool) -> str fails { McpError } {
+    let k = cur.kind() catch {
+        std.json.Bad { .. } => fail mcp_err(-32602, "invalid JSON value for '$field_name'")
+    }
+    if k != .Str {
+        fail mcp_err(-32602, "parameter '$field_name' must be a string")
+    }
+    let s = cur.as_str() catch {
+        std.json.Bad { .. } => fail mcp_err(-32602, "invalid string value for '$field_name'")
+    }
+    if !allow_empty && s.is_empty() {
+        fail mcp_err(-32602, "parameter '$field_name' must not be empty")
+    }
+    if has_nul(s) {
+        fail mcp_err(-32602, "parameter '$field_name' must not contain NUL bytes")
+    }
+    s
+}
+
+priv fn expect_bool_value(cur: std.json.Cursor, field_name: str) -> bool fails { McpError } {
+    let k = cur.kind() catch {
+        std.json.Bad { .. } => fail mcp_err(-32602, "invalid JSON value for '$field_name'")
+    }
+    if k != .Bool {
+        fail mcp_err(-32602, "parameter '$field_name' must be a boolean")
+    }
+    cur.as_bool() catch {
+        std.json.Bad { .. } => fail mcp_err(-32602, "invalid boolean value for '$field_name'")
+    }
+}
+
+priv fn expect_int_value(cur: std.json.Cursor, field_name: str) -> i64 fails { McpError } {
+    let k = cur.kind() catch {
+        std.json.Bad { .. } => fail mcp_err(-32602, "invalid JSON value for '$field_name'")
+    }
+    if k != .Number {
+        fail mcp_err(-32602, "parameter '$field_name' must be an integer")
+    }
+    cur.as_i64() catch {
+        std.json.Bad { .. } => fail mcp_err(-32602, "parameter '$field_name' must be an integer")
+    }
+}
+
+priv fn expect_str_array(cur: std.json.Cursor, field_name: str, non_empty: bool) -> Vec<str> fails { McpError } {
+    let k = cur.kind() catch {
+        std.json.Bad { .. } => fail mcp_err(-32602, "invalid JSON value for '$field_name'")
+    }
+    if k != .Array {
+        fail mcp_err(-32602, "parameter '$field_name' must be an array of strings")
+    }
+    let out: Vec<str> = []
+    let iter = cur
+    while true {
+        let next = iter.next_elem() catch {
+            std.json.Bad { .. } => fail mcp_err(-32602, "invalid array in '$field_name'")
+        }
+        let .Some(elem) = next else { break }
+        let s = expect_str_value(elem, field_name, false)?
+        out.push(s)
+    }
+    if non_empty && out.is_empty() {
+        fail mcp_err(-32602, "parameter '$field_name' must not be empty")
+    }
+    out
+}
+
+priv fn expect_ident_value(cur: std.json.Cursor, field_name: str) -> str fails { McpError } {
+    let s = expect_str_value(cur, field_name, false)?
+    if s.starts_with("-") || !conf.validate_ident(s) {
+        fail mcp_err(-32602, "invalid '$field_name': '$s' (expected 1..64 chars matching [a-zA-Z0-9._-], no leading dot or dash)")
+    }
+    s
+}
+
+priv fn expect_non_flag_path(cur: std.json.Cursor, field_name: str) -> str fails { McpError } {
+    let s = expect_str_value(cur, field_name, false)?
+    if s.starts_with("-") {
+        fail mcp_err(-32602, "parameter '$field_name' must not start with '-'")
+    }
+    s
+}
+
+priv fn timeout_secs_to_ns(secs: i64) -> u64 fails { McpError } {
+    if secs < 0 {
+        fail mcp_err(-32602, "parameter 'timeout_secs' must be >= 0")
+    }
+    if secs == 0 {
+        return 0
+    }
+    let clamped = if secs > 3600 { 3600i64 } else { secs }
+    clamped.to_u64() * 1000000000u64
+}
+
+priv fn check_args_is_object(args_opt: Option<std.json.Cursor>) -> Option<std.json.Cursor> fails { McpError } {
+    if args_opt is .Some(c) {
+        let k = c.kind() catch {
+            std.json.Bad { .. } => fail mcp_err(-32602, "invalid arguments JSON")
+        }
+        if k != .Object {
+            fail mcp_err(-32602, "tools/call 'arguments' must be an object")
+        }
+        return .Some(c)
+    }
+    .None
+}
+
+priv fn push_up_or_run_arg(
+    key: str,
+    val: std.json.Cursor,
+    mut argv: Vec<str>,
+    move host_cwd: str,
+) -> (bool, str) fails { McpError } {
+    if key == "config" {
+        let v = expect_str_value(val, key, false)?
+        argv.push("--config")
+        argv.push(v)
+        return (true, host_cwd)
+    }
+    if key == "copy" {
+        let v = expect_str_value(val, key, false)?
+        argv.push("--copy")
+        argv.push(v)
+        return (true, host_cwd)
+    }
+    if key == "clone" {
+        let v = expect_str_value(val, key, false)?
+        argv.push("--clone")
+        argv.push(v)
+        return (true, host_cwd)
+    }
+    if key == "with_packages" {
+        let pkgs = expect_str_array(val, key, false)?
+        if !pkgs.is_empty() {
+            argv.push("--with")
+            argv.push(std.text.join(pkgs, ","))
+        }
+        return (true, host_cwd)
+    }
+    if key == "network" {
+        let v = expect_str_value(val, key, false)?
+        if v != "host" && v != "none" && v != "allowlist" {
+            fail mcp_err(-32602, "invalid 'network': '$v' (expected host, none, or allowlist)")
+        }
+        argv.push("--network")
+        argv.push(v)
+        return (true, host_cwd)
+    }
+    if key == "allow_hosts" {
+        let hosts = expect_str_array(val, key, false)?
+        for h in hosts {
+            argv.push("--allow-host")
+            argv.push(h.clone())
+        }
+        return (true, host_cwd)
+    }
+    if key == "user" {
+        let v = expect_str_value(val, key, false)?
+        argv.push("--user")
+        argv.push(v)
+        return (true, host_cwd)
+    }
+    if key == "memory_max" {
+        let v = expect_str_value(val, key, false)?
+        argv.push("--memory-max")
+        argv.push(v)
+        return (true, host_cwd)
+    }
+    if key == "pids_max" {
+        let n = expect_int_value(val, key)?
+        if n < 1 {
+            fail mcp_err(-32602, "parameter 'pids_max' must be >= 1")
+        }
+        argv.push("--pids-max")
+        argv.push(std.text.show(n))
+        return (true, host_cwd)
+    }
+    if key == "cpu_quota" {
+        let v = expect_str_value(val, key, false)?
+        argv.push("--cpu-quota")
+        argv.push(v)
+        return (true, host_cwd)
+    }
+    if key == "mode" {
+        let v = expect_str_value(val, key, false)?
+        if v != "ns" && v != "nspawn" && v != "vm" {
+            fail mcp_err(-32602, "invalid 'mode': '$v' (expected ns, nspawn, or vm)")
+        }
+        argv.push("--mode")
+        argv.push(v)
+        return (true, host_cwd)
+    }
+    if key == "cwd" {
+        let v = expect_str_value(val, key, false)?
+        return (true, v)
+    }
+    (false, host_cwd)
+}
+
+pub fn mcp_build_tool_spec(tool_name: str, args_opt: Option<std.json.Cursor>) -> McpToolCallSpec fails { McpError } {
+    let checked = check_args_is_object(args_opt)?
+    let argv: Vec<str> = []
+    let host_cwd = ""
+    let timeout_ns: u64 = 0
+
+    if tool_name == "venesection_up" {
+        argv.push("up")
+        if checked is .Some(c) {
+            let iter = c
+            while true {
+                let next = iter.next_field() catch {
+                    std.json.Bad { .. } => fail mcp_err(-32602, "malformed arguments object")
+                }
+                let .Some(f) = next else { break }
+                let k = f.key_str() catch {
+                    std.json.Bad { .. } => fail mcp_err(-32602, "malformed argument key")
+                }
+                if k == "name" {
+                    let v = expect_ident_value(f.value, k)?
+                    argv.push("--name")
+                    argv.push(v)
+                } else {
+                    let (handled, next_cwd) = push_up_or_run_arg(k, f.value, mut argv, move host_cwd)?
+                    if !handled {
+                        fail mcp_err(-32602, "unknown argument '$k' for venesection_up")
+                    }
+                    host_cwd = next_cwd
+                }
+            }
+        }
+        return McpToolCallSpec { argv: argv, host_cwd: host_cwd, timeout_ns: 0 }
+    }
+
+    if tool_name == "venesection_exec" {
+        let session: Option<str> = .None
+        let guest_cwd: Option<str> = .None
+        let user: Option<str> = .None
+        let cmd_args: Option<Vec<str>> = .None
+        if checked is .Some(c) {
+            let iter = c
+            while true {
+                let next = iter.next_field() catch {
+                    std.json.Bad { .. } => fail mcp_err(-32602, "malformed arguments object")
+                }
+                let .Some(f) = next else { break }
+                let k = f.key_str() catch {
+                    std.json.Bad { .. } => fail mcp_err(-32602, "malformed argument key")
+                }
+                if k == "session" {
+                    session = .Some(expect_ident_value(f.value, k)?)
+                } else if k == "command" {
+                    cmd_args = .Some(expect_str_array(f.value, k, true)?)
+                } else if k == "cwd" {
+                    guest_cwd = .Some(expect_str_value(f.value, k, false)?)
+                } else if k == "user" {
+                    user = .Some(expect_str_value(f.value, k, false)?)
+                } else if k == "timeout_secs" {
+                    timeout_ns = timeout_secs_to_ns(expect_int_value(f.value, k)?)?
+                } else {
+                    fail mcp_err(-32602, "unknown argument '$k' for venesection_exec")
+                }
+            }
+        }
+        let .Some(cmd_vec) = cmd_args else {
+            fail mcp_err(-32602, "missing required argument 'command' for venesection_exec")
+        }
+        argv.push("exec")
+        if session is .Some(s) {
+            argv.push(s)
+        }
+        if guest_cwd is .Some(d) {
+            argv.push("--cwd")
+            argv.push(d)
+        }
+        if user is .Some(u) {
+            argv.push("--user")
+            argv.push(u)
+        }
+        argv.push("--")
+        for part in cmd_vec {
+            argv.push(part.clone())
+        }
+        return McpToolCallSpec { argv: argv, host_cwd: "", timeout_ns: timeout_ns }
+    }
+
+    if tool_name == "venesection_run" {
+        let cmd_args: Option<Vec<str>> = .None
+        argv.push("run")
+        if checked is .Some(c) {
+            let iter = c
+            while true {
+                let next = iter.next_field() catch {
+                    std.json.Bad { .. } => fail mcp_err(-32602, "malformed arguments object")
+                }
+                let .Some(f) = next else { break }
+                let k = f.key_str() catch {
+                    std.json.Bad { .. } => fail mcp_err(-32602, "malformed argument key")
+                }
+                if k == "command" {
+                    cmd_args = .Some(expect_str_array(f.value, k, true)?)
+                } else if k == "timeout_secs" {
+                    timeout_ns = timeout_secs_to_ns(expect_int_value(f.value, k)?)?
+                } else {
+                    let (handled, next_cwd) = push_up_or_run_arg(k, f.value, mut argv, move host_cwd)?
+                    if !handled {
+                        fail mcp_err(-32602, "unknown argument '$k' for venesection_run")
+                    }
+                    host_cwd = next_cwd
+                }
+            }
+        }
+        let .Some(cmd_vec) = cmd_args else {
+            fail mcp_err(-32602, "missing required argument 'command' for venesection_run")
+        }
+        argv.push("--")
+        for part in cmd_vec {
+            argv.push(part.clone())
+        }
+        return McpToolCallSpec { argv: argv, host_cwd: host_cwd, timeout_ns: timeout_ns }
+    }
+
+    if tool_name == "venesection_down" {
+        let session: Option<str> = .None
+        let all = false
+        if checked is .Some(c) {
+            let iter = c
+            while true {
+                let next = iter.next_field() catch {
+                    std.json.Bad { .. } => fail mcp_err(-32602, "malformed arguments object")
+                }
+                let .Some(f) = next else { break }
+                let k = f.key_str() catch {
+                    std.json.Bad { .. } => fail mcp_err(-32602, "malformed argument key")
+                }
+                if k == "session" {
+                    session = .Some(expect_ident_value(f.value, k)?)
+                } else if k == "all" {
+                    all = expect_bool_value(f.value, k)?
+                } else {
+                    fail mcp_err(-32602, "unknown argument '$k' for venesection_down")
+                }
+            }
+        }
+        if all && session.is_some() {
+            fail mcp_err(-32602, "cannot combine 'all: true' with 'session'")
+        }
+        argv.push("down")
+        if all {
+            argv.push("--all")
+        } else if session is .Some(s) {
+            argv.push(s)
+        }
+        return McpToolCallSpec { argv: argv, host_cwd: "", timeout_ns: 0 }
+    }
+
+    if tool_name == "venesection_ls" {
+        if checked is .Some(c) {
+            let iter = c
+            let next = iter.next_field() catch {
+                std.json.Bad { .. } => fail mcp_err(-32602, "malformed arguments object")
+            }
+            if next is .Some(f) {
+                let k = f.key_str() catch {
+                    std.json.Bad { .. } => fail mcp_err(-32602, "malformed argument key")
+                }
+                fail mcp_err(-32602, "unknown argument '$k' for venesection_ls")
+            }
+        }
+        return McpToolCallSpec { argv: ["ls", "--json"], host_cwd: "", timeout_ns: 0 }
+    }
+
+    if tool_name == "venesection_path" {
+        let session: Option<str> = .None
+        if checked is .Some(c) {
+            let iter = c
+            while true {
+                let next = iter.next_field() catch {
+                    std.json.Bad { .. } => fail mcp_err(-32602, "malformed arguments object")
+                }
+                let .Some(f) = next else { break }
+                let k = f.key_str() catch {
+                    std.json.Bad { .. } => fail mcp_err(-32602, "malformed argument key")
+                }
+                if k == "session" {
+                    session = .Some(expect_ident_value(f.value, k)?)
+                } else {
+                    fail mcp_err(-32602, "unknown argument '$k' for venesection_path")
+                }
+            }
+        }
+        argv.push("path")
+        if session is .Some(s) {
+            argv.push(s)
+        }
+        return McpToolCallSpec { argv: argv, host_cwd: "", timeout_ns: 0 }
+    }
+
+    if tool_name == "venesection_diff" {
+        let session: Option<str> = .None
+        let scope = "work"
+        if checked is .Some(c) {
+            let iter = c
+            while true {
+                let next = iter.next_field() catch {
+                    std.json.Bad { .. } => fail mcp_err(-32602, "malformed arguments object")
+                }
+                let .Some(f) = next else { break }
+                let k = f.key_str() catch {
+                    std.json.Bad { .. } => fail mcp_err(-32602, "malformed argument key")
+                }
+                if k == "session" {
+                    session = .Some(expect_ident_value(f.value, k)?)
+                } else if k == "scope" {
+                    let s = expect_str_value(f.value, k, false)?
+                    if s != "work" && s != "upper" && s != "all" {
+                        fail mcp_err(-32602, "invalid 'scope': '$s' (expected work, upper, or all)")
+                    }
+                    scope = s
+                } else {
+                    fail mcp_err(-32602, "unknown argument '$k' for venesection_diff")
+                }
+            }
+        }
+        argv.push("diff")
+        if session is .Some(s) {
+            argv.push(s)
+        }
+        argv.push("--$scope")
+        argv.push("--json")
+        return McpToolCallSpec { argv: argv, host_cwd: "", timeout_ns: 0 }
+    }
+
+    if tool_name == "venesection_export" {
+        let session: Option<str> = .None
+        let src_path: Option<str> = .None
+        let dest_path: Option<str> = .None
+        let upper = false
+        let force = false
+        if checked is .Some(c) {
+            let iter = c
+            while true {
+                let next = iter.next_field() catch {
+                    std.json.Bad { .. } => fail mcp_err(-32602, "malformed arguments object")
+                }
+                let .Some(f) = next else { break }
+                let k = f.key_str() catch {
+                    std.json.Bad { .. } => fail mcp_err(-32602, "malformed argument key")
+                }
+                if k == "session" {
+                    session = .Some(expect_ident_value(f.value, k)?)
+                } else if k == "src_path" {
+                    src_path = .Some(expect_non_flag_path(f.value, k)?)
+                } else if k == "dest_path" {
+                    dest_path = .Some(expect_non_flag_path(f.value, k)?)
+                } else if k == "upper" {
+                    upper = expect_bool_value(f.value, k)?
+                } else if k == "force" {
+                    force = expect_bool_value(f.value, k)?
+                } else {
+                    fail mcp_err(-32602, "unknown argument '$k' for venesection_export")
+                }
+            }
+        }
+        let .Some(src) = src_path else {
+            fail mcp_err(-32602, "missing required argument 'src_path' for venesection_export")
+        }
+        let .Some(dest) = dest_path else {
+            fail mcp_err(-32602, "missing required argument 'dest_path' for venesection_export")
+        }
+        argv.push("export")
+        if session is .Some(s) {
+            argv.push(s)
+        }
+        argv.push(src)
+        argv.push(dest)
+        if upper {
+            argv.push("--upper")
+        }
+        if force {
+            argv.push("--force")
+        }
+        return McpToolCallSpec { argv: argv, host_cwd: "", timeout_ns: 0 }
+    }
+
+    if tool_name == "venesection_snapshot" {
+        let action: Option<str> = .None
+        let session: Option<str> = .None
+        let name: Option<str> = .None
+        if checked is .Some(c) {
+            let iter = c
+            while true {
+                let next = iter.next_field() catch {
+                    std.json.Bad { .. } => fail mcp_err(-32602, "malformed arguments object")
+                }
+                let .Some(f) = next else { break }
+                let k = f.key_str() catch {
+                    std.json.Bad { .. } => fail mcp_err(-32602, "malformed argument key")
+                }
+                if k == "action" {
+                    let a = expect_str_value(f.value, k, false)?
+                    if a != "create" && a != "ls" && a != "rm" {
+                        fail mcp_err(-32602, "invalid 'action': '$a' (expected create, ls, or rm)")
+                    }
+                    action = .Some(a)
+                } else if k == "session" {
+                    session = .Some(expect_ident_value(f.value, k)?)
+                } else if k == "name" {
+                    name = .Some(expect_ident_value(f.value, k)?)
+                } else {
+                    fail mcp_err(-32602, "unknown argument '$k' for venesection_snapshot")
+                }
+            }
+        }
+        let .Some(act) = action else {
+            fail mcp_err(-32602, "missing required argument 'action' for venesection_snapshot")
+        }
+        argv.push("snapshot")
+        argv.push(act.clone())
+        if act == "ls" {
+            if name.is_some() {
+                fail mcp_err(-32602, "argument 'name' is not valid for snapshot action 'ls'")
+            }
+            if session is .Some(s) {
+                argv.push(s)
+            }
+            argv.push("--json")
+        } else {
+            let .Some(snap_name) = name else {
+                fail mcp_err(-32602, "missing required argument 'name' for snapshot action '$act'")
+            }
+            if session is .Some(s) {
+                argv.push(s)
+            }
+            argv.push(snap_name)
+        }
+        return McpToolCallSpec { argv: argv, host_cwd: "", timeout_ns: 0 }
+    }
+
+    if tool_name == "venesection_reset" {
+        let session: Option<str> = .None
+        let name: Option<str> = .None
+        if checked is .Some(c) {
+            let iter = c
+            while true {
+                let next = iter.next_field() catch {
+                    std.json.Bad { .. } => fail mcp_err(-32602, "malformed arguments object")
+                }
+                let .Some(f) = next else { break }
+                let k = f.key_str() catch {
+                    std.json.Bad { .. } => fail mcp_err(-32602, "malformed argument key")
+                }
+                if k == "session" {
+                    session = .Some(expect_ident_value(f.value, k)?)
+                } else if k == "name" {
+                    name = .Some(expect_ident_value(f.value, k)?)
+                } else {
+                    fail mcp_err(-32602, "unknown argument '$k' for venesection_reset")
+                }
+            }
+        }
+        let .Some(snap_name) = name else {
+            fail mcp_err(-32602, "missing required argument 'name' for venesection_reset")
+        }
+        argv.push("reset")
+        if session is .Some(s) {
+            argv.push(s)
+        }
+        argv.push(snap_name)
+        return McpToolCallSpec { argv: argv, host_cwd: "", timeout_ns: 0 }
+    }
+
+    if tool_name == "venesection_cache_ls" {
+        if checked is .Some(c) {
+            let iter = c
+            let next = iter.next_field() catch {
+                std.json.Bad { .. } => fail mcp_err(-32602, "malformed arguments object")
+            }
+            if next is .Some(f) {
+                let k = f.key_str() catch {
+                    std.json.Bad { .. } => fail mcp_err(-32602, "malformed argument key")
+                }
+                fail mcp_err(-32602, "unknown argument '$k' for venesection_cache_ls")
+            }
+        }
+        return McpToolCallSpec { argv: ["cache", "ls", "--json"], host_cwd: "", timeout_ns: 0 }
+    }
+
+    if tool_name == "venesection_cache_prune" {
+        let dry_run = false
+        if checked is .Some(c) {
+            let iter = c
+            while true {
+                let next = iter.next_field() catch {
+                    std.json.Bad { .. } => fail mcp_err(-32602, "malformed arguments object")
+                }
+                let .Some(f) = next else { break }
+                let k = f.key_str() catch {
+                    std.json.Bad { .. } => fail mcp_err(-32602, "malformed argument key")
+                }
+                if k == "dry_run" {
+                    dry_run = expect_bool_value(f.value, k)?
+                } else {
+                    fail mcp_err(-32602, "unknown argument '$k' for venesection_cache_prune")
+                }
+            }
+        }
+        argv.push("cache")
+        argv.push("prune")
+        if dry_run {
+            argv.push("--dry-run")
+        }
+        return McpToolCallSpec { argv: argv, host_cwd: "", timeout_ns: 0 }
+    }
+
+    fail mcp_err(-32602, "unknown tool '$tool_name'")
+}
+
+priv fn mcp_run_self(spec: McpToolCallSpec) -> McpCallOutput needs { std.sys.Fs, std.sys.Process } {
+    let self_bin = std.sys.Fs.resolve("/proc/self/exe") catch {
+        std.sys.IoError { .. } => "venesection"
+    }
+    let cmd = std.sys.Command {
+        program: self_bin
+        args: spec.argv.clone()
+        cwd: spec.host_cwd.clone()
+        env: .None
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: spec.timeout_ns
+    }
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => {
+            return McpCallOutput {
+                text: "failed to execute venesection: ${e.kind}"
+                is_error: true
+            }
+        }
+    }
+    let exit_code: u8 = match out.status {
+        .Code { code } => code
+        .Signal { number } => 128u8 + number
+        .Unknown => 255u8
+    }
+    let stdout_s = mcp_truncate_output(out.stdout, mcp_max_output_bytes())
+    let stderr_s = mcp_truncate_output(out.stderr, mcp_max_output_bytes())
+
+    if exit_code == 0 {
+        let text = stdout_s.clone()
+        if !stderr_s.is_empty() {
+            if !text.is_empty() {
+                text.push("\n")
+            }
+            text.push("[stderr]\n")
+            text.push(stderr_s)
+        }
+        if text.is_empty() {
+            text = "ok"
+        }
+        return McpCallOutput { text: text, is_error: false }
+    }
+
+    let text = "exit_code: $exit_code"
+    if !stdout_s.is_empty() {
+        text.push("\n")
+        text.push(stdout_s)
+    }
+    if !stderr_s.is_empty() {
+        text.push("\n[stderr]\n")
+        text.push(stderr_s)
+    }
+    McpCallOutput { text: text, is_error: true }
+}
+
+// Pure JSON-RPC 2.0 handler returning an optional single-line JSON response.
+// Returns `.None` for blank lines and notifications (requests without `"id"`).
+pub fn mcp_handle_line_with(
+    raw_line: [u8],
+    run_tool: (McpToolCallSpec) -> McpCallOutput,
+) -> Option<str> {
+    let trimmed = trim_crlf(raw_line)
+    if trimmed.is_empty() || is_ws_only(trimmed) {
+        return .None
+    }
+    if trimmed.len() > mcp_max_line_bytes() {
+        return .Some(mcp_jsonrpc_error("null", -32700, "parse error: line exceeds 1 MiB limit"))
+    }
+
+    // Validate full JSON syntax and detect trailing tokens.
+    let val_cur = std.json.Cursor.new(trimmed)
+    let first_opt = val_cur.next_doc() catch {
+        std.json.Bad { .. } => {
+            return .Some(mcp_jsonrpc_error("null", -32700, "parse error: invalid JSON"))
+        }
+    }
+    if first_opt.is_none() {
+        return .None
+    }
+    let trailing = val_cur.next_doc() catch {
+        std.json.Bad { .. } => {
+            return .Some(mcp_jsonrpc_error("null", -32700, "parse error: trailing invalid JSON"))
+        }
+    }
+    if trailing.is_some() {
+        return .Some(mcp_jsonrpc_error("null", -32700, "parse error: unexpected trailing JSON value"))
+    }
+
+    let root = std.json.Cursor.new(trimmed)
+    let root_kind = root.kind() catch {
+        std.json.Bad { .. } => {
+            return .Some(mcp_jsonrpc_error("null", -32700, "parse error: invalid JSON"))
+        }
+    }
+    if root_kind != .Object {
+        return .Some(mcp_jsonrpc_error("null", -32600, "invalid request: expected JSON object"))
+    }
+
+    let jsonrpc_ver: Option<str> = .None
+    let method: Option<str> = .None
+    let has_id = false
+    let id_raw = "null"
+    let has_params = false
+    let invalid_id = false
+    let invalid_field = false
+
+    let iter = root
+    while true {
+        let next = iter.next_field() catch {
+            std.json.Bad { .. } => {
+                return .Some(mcp_jsonrpc_error("null", -32700, "parse error: malformed JSON object"))
+            }
+        }
+        let .Some(f) = next else { break }
+        let k = f.key_str() catch {
+            std.json.Bad { .. } => {
+                return .Some(mcp_jsonrpc_error("null", -32700, "parse error: malformed field key"))
+            }
+        }
+        if k == "jsonrpc" {
+            let vk = f.value.kind() catch { std.json.Bad { .. } => .Null }
+            if vk == .Str {
+                let s_res = try f.value.as_str()
+                if s_res is .Ok(s) {
+                    jsonrpc_ver = .Some(s)
+                } else {
+                    invalid_field = true
+                }
+            } else {
+                invalid_field = true
+            }
+        } else if k == "method" {
+            let vk = f.value.kind() catch { std.json.Bad { .. } => .Null }
+            if vk == .Str {
+                let s_res = try f.value.as_str()
+                if s_res is .Ok(s) {
+                    method = .Some(s)
+                } else {
+                    invalid_field = true
+                }
+            } else {
+                invalid_field = true
+            }
+        } else if k == "id" {
+            has_id = true
+            let vk = f.value.kind() catch { std.json.Bad { .. } => .Object }
+            if vk == .Str || vk == .Number || vk == .Null {
+                let raw_b = f.value.raw() catch {
+                    std.json.Bad { .. } => {
+                        invalid_id = true
+                        []
+                    }
+                }
+                if !invalid_id {
+                    id_raw = std.text.from_utf8_slice(raw_b) catch {
+                        std.Malformed { .. } => {
+                            invalid_id = true
+                            "null"
+                        }
+                    }
+                }
+            } else {
+                invalid_id = true
+            }
+        } else if k == "params" {
+            has_params = true
+        }
+    }
+
+    if invalid_id {
+        return .Some(mcp_jsonrpc_error("null", -32600, "invalid request: 'id' must be string, number, or null"))
+    }
+    if invalid_field {
+        let resp_id = if has_id { id_raw } else { "null" }
+        return .Some(mcp_jsonrpc_error(resp_id, -32600, "invalid request: invalid 'jsonrpc' or 'method' type"))
+    }
+    let .Some(ver) = jsonrpc_ver else {
+        let resp_id = if has_id { id_raw } else { "null" }
+        return .Some(mcp_jsonrpc_error(resp_id, -32600, "invalid request: missing 'jsonrpc'"))
+    }
+    if ver != "2.0" {
+        let resp_id = if has_id { id_raw } else { "null" }
+        return .Some(mcp_jsonrpc_error(resp_id, -32600, "invalid request: 'jsonrpc' must be '2.0'"))
+    }
+    let .Some(meth) = method else {
+        let resp_id = if has_id { id_raw } else { "null" }
+        return .Some(mcp_jsonrpc_error(resp_id, -32600, "invalid request: missing 'method'"))
+    }
+
+    // Notifications (no "id" field) MUST receive no response.
+    if !has_id {
+        return .None
+    }
+
+    if meth == "initialize" {
+        let req_ver = ""
+        if has_params {
+            let p = root.field("params") catch {
+                std.json.Bad { .. } => {
+                    return .Some(mcp_jsonrpc_error(id_raw, -32602, "invalid params: expected object"))
+                }
+            }
+            let pk = p.kind() catch { std.json.Bad { .. } => .Null }
+            if pk != .Object {
+                return .Some(mcp_jsonrpc_error(id_raw, -32602, "invalid params: expected object"))
+            }
+            let pv = p.opt_str("protocolVersion") catch {
+                std.json.Bad { .. } => {
+                    return .Some(mcp_jsonrpc_error(id_raw, -32602, "invalid params: 'protocolVersion' must be a string"))
+                }
+            }
+            if pv is .Some(s) {
+                req_ver = s
+            }
+        }
+        return .Some(mcp_jsonrpc_result_raw(id_raw, mcp_initialize_json(req_ver)))
+    }
+
+    if meth == "ping" {
+        return .Some(mcp_jsonrpc_result_raw(id_raw, "{}"))
+    }
+
+    if meth == "tools/list" {
+        return .Some(mcp_jsonrpc_result_raw(id_raw, mcp_tools_list_json()))
+    }
+
+    if meth == "tools/call" {
+        if !has_params {
+            return .Some(mcp_jsonrpc_error(id_raw, -32602, "invalid params: missing 'params'"))
+        }
+        let p = root.field("params") catch {
+            std.json.Bad { .. } => {
+                return .Some(mcp_jsonrpc_error(id_raw, -32602, "invalid params: missing 'params'"))
+            }
+        }
+        let pk = p.kind() catch { std.json.Bad { .. } => .Null }
+        if pk != .Object {
+            return .Some(mcp_jsonrpc_error(id_raw, -32602, "invalid params: expected object"))
+        }
+        let tool_name_opt: Option<str> = .None
+        let has_arguments = false
+        let iter2 = p
+        while true {
+            let next = iter2.next_field() catch {
+                std.json.Bad { .. } => {
+                    return .Some(mcp_jsonrpc_error(id_raw, -32602, "invalid params: malformed object"))
+                }
+            }
+            let .Some(f) = next else { break }
+            let k = f.key_str() catch {
+                std.json.Bad { .. } => {
+                    return .Some(mcp_jsonrpc_error(id_raw, -32602, "invalid params: malformed key"))
+                }
+            }
+            if k == "name" {
+                let name = expect_str_value(f.value, "name", false) catch {
+                    e => return .Some(mcp_jsonrpc_error(id_raw, e.code, e.msg))
+                }
+                tool_name_opt = .Some(name)
+            } else if k == "arguments" {
+                has_arguments = true
+            } else {
+                return .Some(mcp_jsonrpc_error(id_raw, -32602, "invalid params: unknown field '$k'"))
+            }
+        }
+        let .Some(tool_name) = tool_name_opt else {
+            return .Some(mcp_jsonrpc_error(id_raw, -32602, "invalid params: missing required 'name'"))
+        }
+        let tool_args_opt: Option<std.json.Cursor> = if has_arguments {
+            let ac = p.field("arguments") catch {
+                std.json.Bad { .. } => {
+                    return .Some(mcp_jsonrpc_error(id_raw, -32602, "invalid params: malformed 'arguments'"))
+                }
+            }
+            .Some(ac)
+        } else {
+            .None
+        }
+        let spec = mcp_build_tool_spec(tool_name, tool_args_opt) catch {
+            e => return .Some(mcp_jsonrpc_error(id_raw, e.code, e.msg))
+        }
+        let call_out = run_tool(spec)
+        return .Some(mcp_jsonrpc_result_raw(id_raw, mcp_format_tool_result(call_out.text, call_out.is_error)))
+    }
+
+    .Some(mcp_jsonrpc_error(id_raw, -32601, "method not found: $meth"))
+}
+
+priv fn write_mcp_line(line: str) -> bool needs { std.sys.Stdio } fails { CliError } {
+    let out = std.bytes.Bytes.with_capacity(line.len() + 1)
+    out.push_str(line)
+    out.push_byte(10u8)
+    std.sys.Stdio.write_out_or_broken_pipe(out.view_of()) catch {
+        std.sys.IoError { kind, .. } => fail cli_err("mcp stdout write failed: $kind")
+    }
+}
+
+pub fn cmd_mcp() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CliError } {
+    let max_line = mcp_max_line_bytes()
+    let pending: Vec<u8> = []
+    let discarding_oversized = false
+    let chunk = std.bytes.Bytes.with_capacity(16384)
+
+    while true {
+        chunk.clear()
+        let n = std.sys.Stdio.read_in(mut chunk) catch {
+            std.sys.IoError { kind, .. } => fail cli_err("mcp stdin read failed: $kind")
+        }
+        if n == 0 {
+            if discarding_oversized {
+                let err_line = mcp_jsonrpc_error("null", -32700, "parse error: line exceeds 1 MiB limit")
+                let _ = write_mcp_line(err_line)?
+            } else if !pending.is_empty() {
+                let resp = mcp_handle_line_with(pending.view_of()) { spec => mcp_run_self(spec) }
+                if resp is .Some(line) {
+                    let _ = write_mcp_line(line)?
+                }
+            }
+            return
+        }
+
+        let view = chunk.view_of()
+        for i in 0..view.len() {
+            let b = view[i]
+            if b == 10u8 {
+                if discarding_oversized {
+                    discarding_oversized = false
+                    pending.clear()
+                    let err_line = mcp_jsonrpc_error("null", -32700, "parse error: line exceeds 1 MiB limit")
+                    if !write_mcp_line(err_line)? {
+                        return
+                    }
+                } else {
+                    let resp = mcp_handle_line_with(pending.view_of()) { spec => mcp_run_self(spec) }
+                    pending.clear()
+                    if resp is .Some(line) {
+                        if !write_mcp_line(line)? {
+                            return
+                        }
+                    }
+                }
+            } else if !discarding_oversized {
+                if pending.len() >= max_line {
+                    discarding_oversized = true
+                    pending.clear()
+                } else {
+                    pending.push(b)
+                }
+            }
+        }
+    }
+}

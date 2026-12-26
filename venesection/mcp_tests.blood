@@ -1,0 +1,327 @@
+namespace venesection
+
+priv fn stub_run_ok(spec: McpToolCallSpec) -> McpCallOutput {
+    McpCallOutput {
+        text: std.text.join(spec.argv, " ")
+        is_error: false
+    }
+}
+
+priv fn parse_json_doc(bytes: [u8]) -> std.json.Cursor {
+    std.json.Cursor.new(bytes)
+}
+
+priv fn assert_error_code(resp: Option<str>, expected_code: i64, expected_id_raw: str) {
+    let .Some(line) = resp else {
+        assert false
+        return
+    }
+    let buf = std.bytes.of_str(line)
+    let root = parse_json_doc(buf.view_of())
+    let id_cur = root.field("id") catch {
+        std.json.Bad { .. } => {
+            assert false
+            return
+        }
+    }
+    let id_b = id_cur.raw() catch {
+        std.json.Bad { .. } => {
+            assert false
+            return
+        }
+    }
+    let id_s = std.text.from_utf8_slice(id_b) catch {
+        std.Malformed { .. } => {
+            assert false
+            return
+        }
+    }
+    assert id_s == expected_id_raw
+    let err_cur = root.field("error") catch {
+        std.json.Bad { .. } => {
+            assert false
+            return
+        }
+    }
+    let code = err_cur.field("code") catch {
+        std.json.Bad { .. } => {
+            assert false
+            return
+        }
+    }
+    let got = code.as_i64() catch {
+        std.json.Bad { .. } => {
+            assert false
+            return
+        }
+    }
+    assert got == expected_code
+}
+
+priv fn build_spec_from_json(tool: str, args_json: str) -> McpToolCallSpec fails { McpError } {
+    let buf = std.bytes.of_str(args_json)
+    let cur = parse_json_doc(buf.view_of())
+    mcp_build_tool_spec(tool, .Some(cur))?
+}
+
+test "mcp jsonrpc id preservation, errors, and notifications" {
+    // Blank and whitespace-only lines yield no response.
+    assert mcp_handle_line_with(std.bytes.of_str("").view_of()) { s => stub_run_ok(s) }.is_none()
+    assert mcp_handle_line_with(std.bytes.of_str("   \r\n").view_of()) { s => stub_run_ok(s) }.is_none()
+
+    // Notification without id produces no response.
+    let notif = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+    assert mcp_handle_line_with(std.bytes.of_str(notif).view_of()) { s => stub_run_ok(s) }.is_none()
+
+    let other_notif = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#
+    assert mcp_handle_line_with(std.bytes.of_str(other_notif).view_of()) { s => stub_run_ok(s) }.is_none()
+
+    // Integer, string, and null id are preserved verbatim.
+    let ping_int = mcp_handle_line_with(std.bytes.of_str(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).view_of()) { s => stub_run_ok(s) }
+    let .Some(p1) = ping_int else {
+        assert false
+        return
+    }
+    let p1b = std.bytes.of_str(p1)
+    assert parse_json_doc(p1b.view_of()).field("id")?.as_i64()? == 1
+
+    let ping_str = mcp_handle_line_with(std.bytes.of_str(r#"{"jsonrpc":"2.0","id":"req-42","method":"ping"}"#).view_of()) { s => stub_run_ok(s) }
+    let .Some(p2) = ping_str else {
+        assert false
+        return
+    }
+    let p2b = std.bytes.of_str(p2)
+    assert parse_json_doc(p2b.view_of()).field("id")?.as_str()? == "req-42"
+
+    let ping_null = mcp_handle_line_with(std.bytes.of_str(r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#).view_of()) { s => stub_run_ok(s) }
+    let .Some(p3) = ping_null else {
+        assert false
+        return
+    }
+    let p3b = std.bytes.of_str(p3)
+    let null_id_raw = parse_json_doc(p3b.view_of()).field("id")?.raw()?
+    assert std.text.from_utf8_slice(null_id_raw)? == "null"
+
+    // Parse errors (-32700).
+    let bad_json = mcp_handle_line_with(std.bytes.of_str("{broken").view_of()) { s => stub_run_ok(s) }
+    assert_error_code(bad_json, -32700, "null")
+
+    let trailing = mcp_handle_line_with(std.bytes.of_str(r#"{"jsonrpc":"2.0","id":1,"method":"ping"} 123"#).view_of()) { s => stub_run_ok(s) }
+    assert_error_code(trailing, -32700, "null")
+
+    let huge = std.bytes.Bytes.with_capacity(mcp_max_line_bytes() + 16)
+    for _ in 0..(mcp_max_line_bytes() + 16) {
+        huge.push_byte(97u8)
+    }
+    let huge_resp = mcp_handle_line_with(huge.view_of()) { s => stub_run_ok(s) }
+    assert_error_code(huge_resp, -32700, "null")
+
+    // Invalid request (-32600).
+    assert_error_code(
+        mcp_handle_line_with(std.bytes.of_str("[1,2,3]").view_of()) { s => stub_run_ok(s) },
+        -32600,
+        "null",
+    )
+    assert_error_code(
+        mcp_handle_line_with(std.bytes.of_str(r#"{"jsonrpc":"1.0","id":7,"method":"ping"}"#).view_of()) { s => stub_run_ok(s) },
+        -32600,
+        "7",
+    )
+    assert_error_code(
+        mcp_handle_line_with(std.bytes.of_str(r#"{"jsonrpc":"2.0","id":9}"#).view_of()) { s => stub_run_ok(s) },
+        -32600,
+        "9",
+    )
+    assert_error_code(
+        mcp_handle_line_with(std.bytes.of_str(r#"{"jsonrpc":"2.0","id":true,"method":"ping"}"#).view_of()) { s => stub_run_ok(s) },
+        -32600,
+        "null",
+    )
+
+    // Unknown method (-32601).
+    assert_error_code(
+        mcp_handle_line_with(std.bytes.of_str(r#"{"jsonrpc":"2.0","id":5,"method":"nope/foo"}"#).view_of()) { s => stub_run_ok(s) },
+        -32601,
+        "5",
+    )
+}
+
+test "mcp initialize negotiation and tools/list schema validity" {
+    let init_2025_06 = mcp_handle_line_with(
+        std.bytes.of_str(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#).view_of(),
+    ) { s => stub_run_ok(s) }
+    let .Some(r1) = init_2025_06 else {
+        assert false
+        return
+    }
+    let r1b = std.bytes.of_str(r1)
+    let res1 = parse_json_doc(r1b.view_of()).field("result")?
+    assert res1.field("protocolVersion")?.as_str()? == "2025-06-18"
+    assert res1.field("serverInfo")?.field("name")?.as_str()? == "venesection"
+    assert res1.field("serverInfo")?.field("version")?.as_str()? == "0.1.0"
+    assert !res1.field("capabilities")?.field("tools")?.field("listChanged")?.as_bool()?
+
+    let init_2024 = mcp_handle_line_with(
+        std.bytes.of_str(r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#).view_of(),
+    ) { s => stub_run_ok(s) }
+    let .Some(r2) = init_2024 else {
+        assert false
+        return
+    }
+    let r2b = std.bytes.of_str(r2)
+    assert parse_json_doc(r2b.view_of()).field("result")?.field("protocolVersion")?.as_str()? == "2024-11-05"
+
+    let init_unknown = mcp_handle_line_with(
+        std.bytes.of_str(r#"{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":"1999-01-01"}}"#).view_of(),
+    ) { s => stub_run_ok(s) }
+    let .Some(r3) = init_unknown else {
+        assert false
+        return
+    }
+    let r3b = std.bytes.of_str(r3)
+    assert parse_json_doc(r3b.view_of()).field("result")?.field("protocolVersion")?.as_str()? == "2025-03-26"
+
+    let list_resp = mcp_handle_line_with(
+        std.bytes.of_str(r#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#).view_of(),
+    ) { s => stub_run_ok(s) }
+    let .Some(lr) = list_resp else {
+        assert false
+        return
+    }
+    let lrb = std.bytes.of_str(lr)
+    let tools_cur = parse_json_doc(lrb.view_of()).field("result")?.field("tools")?
+    let expected: Vec<str> = [
+        "venesection_up",
+        "venesection_exec",
+        "venesection_run",
+        "venesection_down",
+        "venesection_ls",
+        "venesection_path",
+        "venesection_diff",
+        "venesection_export",
+        "venesection_snapshot",
+        "venesection_reset",
+        "venesection_cache_ls",
+        "venesection_cache_prune",
+    ]
+    let found: Vec<str> = []
+    let iter = tools_cur
+    while true {
+        let next = iter.next_elem()?
+        let .Some(t) = next else { break }
+        let name = t.field("name")?.as_str()?
+        let schema = t.field("inputSchema")?
+        assert schema.field("type")?.as_str()? == "object"
+        assert !schema.field("additionalProperties")?.as_bool()?
+        let _ = schema.field("properties")?
+        let _ = schema.field("required")?
+        found.push(name)
+    }
+    assert found.len() == expected.len()
+    for name in expected {
+        assert found.contains(name)
+    }
+}
+
+test "mcp build tool specs for all 12 tools" {
+    let up = build_spec_from_json(
+        "venesection_up",
+        r#"{"name":"dev1","config":"system.conf","copy":".","with_packages":["jq","git"],"network":"allowlist","allow_hosts":["example.com:443"],"user":"nobody","memory_max":"512M","pids_max":64,"cpu_quota":"50%","mode":"ns","cwd":"/tmp"}"#,
+    )?
+    assert up.host_cwd == "/tmp"
+    assert up.argv[0] == "up"
+    assert up.argv.contains("--name")
+    assert up.argv.contains("dev1")
+    assert up.argv.contains("--with")
+    assert up.argv.contains("jq,git")
+    assert up.argv.contains("--allow-host")
+    assert up.argv.contains("example.com:443")
+    assert up.argv.contains("--pids-max")
+    assert up.argv.contains("64")
+
+    let ex = build_spec_from_json(
+        "venesection_exec",
+        r#"{"session":"dev1","command":["sh","-c","echo ok"],"cwd":"/work","user":"root","timeout_secs":15}"#,
+    )?
+    assert ex.timeout_ns == 15000000000u64
+    assert ex.argv == ["exec", "dev1", "--cwd", "/work", "--user", "root", "--", "sh", "-c", "echo ok"]
+
+    let rn = build_spec_from_json(
+        "venesection_run",
+        r#"{"command":["id"],"with_packages":["jq"],"network":"none","cwd":"/tmp","timeout_secs":9999}"#,
+    )?
+    assert rn.host_cwd == "/tmp"
+    assert rn.timeout_ns == 3600000000000u64
+    assert rn.argv == ["run", "--with", "jq", "--network", "none", "--", "id"]
+
+    let dn = build_spec_from_json("venesection_down", r#"{"session":"dev1"}"#)?
+    assert dn.argv == ["down", "dev1"]
+    let dn_all = build_spec_from_json("venesection_down", r#"{"all":true}"#)?
+    assert dn_all.argv == ["down", "--all"]
+
+    let ls = mcp_build_tool_spec("venesection_ls", .None)?
+    assert ls.argv == ["ls", "--json"]
+
+    let path = build_spec_from_json("venesection_path", r#"{"session":"dev1"}"#)?
+    assert path.argv == ["path", "dev1"]
+
+    let diff = build_spec_from_json("venesection_diff", r#"{"session":"dev1","scope":"upper"}"#)?
+    assert diff.argv == ["diff", "dev1", "--upper", "--json"]
+
+    let exp = build_spec_from_json(
+        "venesection_export",
+        r#"{"session":"dev1","src_path":"a.txt","dest_path":"/tmp/b.txt","upper":true,"force":true}"#,
+    )?
+    assert exp.argv == ["export", "dev1", "a.txt", "/tmp/b.txt", "--upper", "--force"]
+
+    let sc = build_spec_from_json("venesection_snapshot", r#"{"action":"create","session":"dev1","name":"s1"}"#)?
+    assert sc.argv == ["snapshot", "create", "dev1", "s1"]
+    let sl = build_spec_from_json("venesection_snapshot", r#"{"action":"ls","session":"dev1"}"#)?
+    assert sl.argv == ["snapshot", "ls", "dev1", "--json"]
+    let sr = build_spec_from_json("venesection_snapshot", r#"{"action":"rm","name":"s1"}"#)?
+    assert sr.argv == ["snapshot", "rm", "s1"]
+
+    let rst = build_spec_from_json("venesection_reset", r#"{"session":"dev1","name":"s1"}"#)?
+    assert rst.argv == ["reset", "dev1", "s1"]
+
+    let cls = mcp_build_tool_spec("venesection_cache_ls", .None)?
+    assert cls.argv == ["cache", "ls", "--json"]
+
+    let cp = build_spec_from_json("venesection_cache_prune", r#"{"dry_run":true}"#)?
+    assert cp.argv == ["cache", "prune", "--dry-run"]
+}
+
+test "mcp rejects invalid params and flag injection with -32602" {
+    assert_error_code(
+        mcp_handle_line_with(
+            std.bytes.of_str(r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"venesection_bogus"}}"#).view_of(),
+        ) { s => stub_run_ok(s) },
+        -32602,
+        "10",
+    )
+    assert (try build_spec_from_json("venesection_exec", r#"{"command":[]}"#)).is_err()
+    assert (try build_spec_from_json("venesection_exec", r#"{}"#)).is_err()
+    assert (try build_spec_from_json("venesection_exec", r#"{"command":["id"],"timeout_secs":-5}"#)).is_err()
+    assert (try build_spec_from_json("venesection_exec", r#"{"session":"--all","command":["id"]}"#)).is_err()
+    assert (try build_spec_from_json("venesection_down", r#"{"session":"s1","all":true}"#)).is_err()
+    assert (try build_spec_from_json("venesection_diff", r#"{"scope":"bogus"}"#)).is_err()
+    assert (try build_spec_from_json("venesection_export", r#"{"src_path":"--force","dest_path":"/tmp/x"}"#)).is_err()
+    assert (try build_spec_from_json("venesection_export", r#"{"src_path":"a","dest_path":"--force"}"#)).is_err()
+    assert (try build_spec_from_json("venesection_snapshot", r#"{"action":"create"}"#)).is_err()
+    assert (try build_spec_from_json("venesection_snapshot", r#"{"action":"drop","name":"s1"}"#)).is_err()
+    assert (try build_spec_from_json("venesection_snapshot", r#"{"action":"create","name":"../evil"}"#)).is_err()
+    assert (try build_spec_from_json("venesection_reset", r#"{"name":"../evil"}"#)).is_err()
+    assert (try build_spec_from_json("venesection_up", r#"{"mode":"docker"}"#)).is_err()
+    assert (try build_spec_from_json("venesection_up", r#"{"network":"bridge"}"#)).is_err()
+    assert (try build_spec_from_json("venesection_up", r#"{"pids_max":0}"#)).is_err()
+    assert (try build_spec_from_json("venesection_ls", r#"{"extra":1}"#)).is_err()
+}
+
+test "mcp output truncation preserves utf8 boundary" {
+    assert mcp_truncate_output("hello", 10) == "hello"
+    let t = mcp_truncate_output("abcdef", 3)
+    assert t == "abc\n... [truncated]"
+    // Multi-byte UTF-8: 'é' is 2 bytes (bytes 1..3), cutting at 2 must back up to 1.
+    let utf = mcp_truncate_output("aéx", 2)
+    assert utf == "a\n... [truncated]"
+}

@@ -94,12 +94,23 @@ venesection down demo-dev
 venesection cache ls
 ```
 
-### Self-Hosting & Antigravity Plugin
+### Self-Hosting, MCP Server & Antigravity Plugin
 
 - **Self-hosting ([`/system.conf`](/system.conf)):** Develop, test, and build Venesection itself inside a Venesection sandbox (SHA-256-verified Blood `0.0.23` persisted in a 30-day shared `blood` cache + Clang 21 + `lld`):
   ```sh
   venesection up --name venesection-dev --copy .
   venesection exec venesection-dev --cwd /work/venesection -- blood test pkg/conf pkg/nixgen pkg/state
+  ```
+- **Native MCP server (`venesection mcp`):** Exposes 12 tools (`venesection_up`, `venesection_exec`, `venesection_run`, `venesection_down`, `venesection_ls`, `venesection_path`, `venesection_diff`, `venesection_export`, `venesection_snapshot`, `venesection_reset`, `venesection_cache_ls`, `venesection_cache_prune`) over newline-delimited JSON-RPC 2.0 stdio with zero external dependencies. Example MCP client config (Antigravity / Claude / Cursor):
+  ```json
+  {
+    "mcpServers": {
+      "venesection": {
+        "command": "venesection",
+        "args": ["mcp"]
+      }
+    }
+  }
   ```
 - **Antigravity plugin ([`/agy-plugin/`](/agy-plugin/plugin.json)):** Install into Antigravity so coding agents automatically route throwaway tests and `system.conf` projects through `venesection`:
   ```sh
