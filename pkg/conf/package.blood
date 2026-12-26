@@ -1,0 +1,5 @@
+Package {
+    name: "conf"
+    caps: []
+    deps: [Dep { name: "toml", source: .Blood }]
+}

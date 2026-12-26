@@ -1,0 +1,6 @@
+namespace linux_ns
+
+pub struct NsError {
+    pub code: i32
+    pub msg: str
+}

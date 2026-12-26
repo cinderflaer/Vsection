@@ -1,0 +1,50 @@
+Package {
+    name: "linux_ns"
+    ffi: Ffi {
+        symbols: [
+            "unshare"
+            "setns"
+            "mount"
+            "umount2"
+            "syscall"
+            "sethostname"
+            "chdir"
+            "getuid"
+            "getgid"
+            "getpid"
+            "fork"
+            "waitpid"
+            "execve"
+            "kill"
+            "prctl"
+            "setsid"
+            "_exit"
+            "open"
+            "close"
+            "read"
+            "write"
+            "pipe"
+            "socket"
+            "bind"
+            "listen"
+            "accept"
+            "connect"
+            "lstat"
+            "stat"
+            "chmod"
+            "mkdir"
+            "symlink"
+            "unlink"
+            "rmdir"
+            "opendir"
+            "readdir"
+            "closedir"
+            "dup2"
+            "fcntl"
+        ]
+        common: Link {
+            c_sources: []
+        }
+    }
+    deps: []
+}

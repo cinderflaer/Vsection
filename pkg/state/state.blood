@@ -1,0 +1,5 @@
+namespace state
+
+pub struct Error {
+    pub msg: str
+}

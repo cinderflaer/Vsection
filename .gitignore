@@ -1,0 +1,10 @@
+/target/
+/result
+/result-*
+/.blood/
+*.out
+*.o
+*.a
+*.so
+*.dylib
+.DS_Store

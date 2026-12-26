@@ -1,0 +1,5 @@
+namespace nixgen
+
+pub struct GenError {
+    pub msg: str
+}

@@ -1,0 +1,7 @@
+namespace conf
+
+pub struct Error {
+    pub line: u64
+    pub col: u64
+    pub msg: str
+}

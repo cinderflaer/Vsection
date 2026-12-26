@@ -1,0 +1,10 @@
+Package {
+    name: "venesection"
+    entry: "venesection.main"
+    deps: [
+        Dep { name: "conf", source: .Path { path: "../pkg/conf" }, caps: [] }
+        Dep { name: "nixgen", source: .Path { path: "../pkg/nixgen" }, caps: [] }
+        Dep { name: "state", source: .Path { path: "../pkg/state" }, caps: [] }
+        Dep { name: "linux_ns", source: .Path { path: "../pkg/linux_ns" }, allow_ffi: true }
+    ]
+}

@@ -1,0 +1,10 @@
+Workspace {
+    members: [
+        "pkg/conf"
+        "pkg/nixgen"
+        "pkg/state"
+        "pkg/linux_ns"
+        "venesection"
+    ]
+    toolchain: "0.0.23"
+}
