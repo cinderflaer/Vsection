@@ -276,7 +276,7 @@
               export BLOOD_TOOLCHAIN="local"
               mkdir -p "$HOME" "$BLOOD_CACHE_DIR" "$out"
 
-              "${h.bloodSandbox}/bin/blood" test pkg/conf pkg/nixgen pkg/state | tee "$out/test.log"
+              "${h.bloodSandbox}/bin/blood" test pkg/conf pkg/store pkg/state | tee "$out/test.log"
             '';
           };
 

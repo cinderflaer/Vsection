@@ -2,33 +2,36 @@
 
 <p align="center"><img src="/docs/assets/venesection-arch.svg" alt="Venesection Architecture" width="100%"></p>
 
-Venesection is a single-workspace, **100% Pure Blood `v0.0.23`** repository rooted at [`/workspace.blood`](/workspace.blood).
-The workspace contains **5 packages** (**30** source/test `.blood` files across `pkg/` and `venesection/`, **36** total `.blood` files including manifests, **22,028** lines) with **0** `.c`/`.h` source files and **0** `std.Unsafe` blocks. The workspace test suite comprises **91** unit and live rootless E2E tests (`blood test --show-output`), gated by [`/.github/workflows/ci.yml`](/.github/workflows/ci.yml).
+Venesection is a single-workspace, **100% Pure Blood `v0.0.23`** repository rooted at [`/workspace.blood`](/workspace.blood) with **zero Nix CLI dependency**.
+The workspace contains **5 packages** (**35** source/test `.blood` files across `pkg/` and `venesection/`, **41** total `.blood` files including manifests, **24,089** lines) with **0** `.c`/`.h` source files and **0** `std.Unsafe` blocks. The workspace test suite comprises **90** unit and live rootless E2E tests (`blood test --show-output`), gated by [`/.github/workflows/ci.yml`](/.github/workflows/ci.yml).
 
 ## Workspace Layout
 
 | Package | Path | Files | Capabilities / FFI | Responsibility |
 | :--- | :--- | ---: | :--- | :--- |
-| `conf` | [`/pkg/conf/`](/pkg/conf/package.blood) | 5 | `caps: []` (pure) | `system.conf` TOML parsing via `pkg/toml`, strict identifier/path/Nix-ident validation, duration TTL parsing, canonical BLAKE3 `env_id`, comment-preserving CST lock updates, scratch config synthesis |
-| `nixgen` | [`/pkg/nixgen/`](/pkg/nixgen/package.blood) | 2 | `caps: []` (pure) | Deterministic `flake.nix` + pinned `flake.lock` v7 generation for generic `linux-fhs` rootfs closures, `[[flake]]` `follows = "nixpkgs"` wiring, `/etc/nixos/flake.lock` + `nix flake metadata` parser |
-| `state` | [`/pkg/state/`](/pkg/state/package.blood) | 2 | `caps: []` (pure, `deps: []`) | XDG state/cache layout resolution, `@derive(std.Json)` codecs (`SessionRecord`, `CacheMeta`, `GcRootMeta`, `SnapshotMeta`), `fs_backend_name`, shared longest-TTL merge, expiry math, `/proc/<pid>/stat` last-`)` parser, session auto-selection |
-| `linux_ns` | [`/pkg/linux_ns/`](/pkg/linux_ns/package.blood) | 13 | `ffi` (`c_sources: []`) | Direct glibc `extern service Linux` bindings: rootless `unshare`/`uid_map`/`gid_map`, `overlayfs` + `pivot_root`, `/proc/self/mountinfo`-preserving RO bind mounts, `anchor.sock` control loop, `spawn_anchor_direct`, rootless cgroups v2 (`cgroup.blood`: direct `cgroupfs` + `systemd-run --user --scope`), `setns` join/exec, `pidfd_open` teardown, `*at` + `d_type` symlink-safe wipe, Btrfs `FICLONE` CoW `--copy` & `copy_tree_snapshot`, `statfs` FS detection, `rename` atomic swaps |
-| `venesection` | [`/venesection/`](/venesection/package.blood) | 8 | `Host` + `allow_ffi: true` | CLI parser, native Pure-Blood MCP stdio JSON-RPC 2.0 server (`mcp.blood`), Nix/lock/build orchestration, cache lifecycle & 60s auto-prune throttling, session orchestration (`up`/`enter`/`exec`/`down`/`run`), unit & live rootless E2E test suites |
+| `conf` | [`/pkg/conf/`](/pkg/conf/package.blood) | 7 | `caps: []` (pure) | Flat app-list `system.conf` TOML parsing, friendly app catalog & `@version` alias expansion (`apps.blood`), `system.lock` codec (`lockfile.blood`), starter templates (`templates.blood`), strict validation (`validate.blood`), canonical BLAKE3 `env_id` |
+| `store` | [`/pkg/store/`](/pkg/store/package.blood) | 7 | `caps: []` (pure) | Pure-Blood `cache.nixos.org` binary cache client: `nixbase32` encoding/decoding, `narinfo` parser & `cache.nixos.org-1` Ed25519 signature verification, Hydra channel metadata (`hydra.blood`), zero-copy NAR archive reader/writer (`nar.blood`), FHS rootfs layout builder (`rootfs.blood`) |
+| `state` | [`/pkg/state/`](/pkg/state/package.blood) | 3 | `caps: []` (pure, `deps: []`) | XDG state/cache layout resolution, `@derive(std.Json)` codecs (`SessionRecord`, `CacheMeta`, `GcRootMeta`, `SnapshotMeta`), `fs_backend_name`, shared longest-TTL merge, expiry math, `/proc/<pid>/stat` last-`)` parser, session auto-selection |
+| `linux_ns` | [`/pkg/linux_ns/`](/pkg/linux_ns/package.blood) | 14 | `ffi` (`c_sources: []`) | Direct glibc `extern service Linux` bindings: rootless `unshare`/`uid_map`/`gid_map`, `overlayfs` + `pivot_root`, `/proc/self/mountinfo`-preserving RO bind mounts, `anchor.sock` control loop, `spawn_anchor_direct`, rootless cgroups v2 (`cgroup.blood`), `setns` join/exec, `pidfd_open` teardown, `*at` + `d_type` symlink-safe wipe, Btrfs `FICLONE` CoW `--copy` & `copy_tree_snapshot`, HTTP/CONNECT allowlist proxy (`proxy.blood`) |
+| `venesection` | [`/venesection/`](/venesection/package.blood) | 9 | `Host` + `allow_ffi: true` | CLI parser (`cli.blood`), store/lock/fetch/unpack orchestration (`store_ops.blood`), native Pure-Blood MCP stdio JSON-RPC 2.0 server (`mcp.blood`, **16 tools**), cache lifecycle & auto-prune (`cache_ops.blood`), session orchestration (`session_ops.blood`), unit & live rootless E2E test suites (`e2e_tests.blood`, `mcp_tests.blood`) |
 
 ## Runtime Lifecycle
 
 ```mermaid
 sequenceDiagram
     participant Host as Host Agent / CLI
+    participant Store as pkg/store (cache.nixos.org)
     participant Anchor as PID-1 Anchor (user+mnt+uts+pid)
     participant Kernel as Linux Kernel (overlayfs / pidfd)
 
-    Host->>Host: Resolve system.conf -> env_id -> GC-root /nix/store hit (0.98ms)
+    Host->>Host: Parse system.conf -> check system.lock / env_id
+    Host->>Store: Fetch missing narinfos (verify Ed25519) + NARs (zstd/xz)
+    Store-->>Host: Unpacked <cache_dir>/store + <cache_dir>/rootfs/<env_id>
     Host->>Anchor: spawn_anchor_direct() (in-memory fork, ready pipe)
     Anchor->>Kernel: bind anchor.sock (supports >107B via fchdir)
     Anchor->>Kernel: unshare(USER|PID[|NET]) + uid_map 0->host_uid
     Anchor->>Kernel: fork PID 1 -> unshare(NS|UTS) + seed_upper_dirs (/etc/{hosts,passwd,profile})
-    Anchor->>Kernel: mount overlayfs(userxattr) + tmpfs(/tmp,/run) + /dev + /nix/store(RO) + /work + caches + mounts
+    Anchor->>Kernel: mount overlayfs(userxattr) + tmpfs(/tmp,/run) + /dev + <cache_dir>/store -> /nix/store(RO) + /work + caches + mounts
     Anchor->>Kernel: mount /proc + pivot_root(".", ".") + umount2(".", MNT_DETACH)
     Anchor-->>Host: ready pipe "OK:<pid>:<start_ticks>"
     Host->>Anchor: exec/enter -> setns(user,mnt,uts,pid[,net]) + fork() + execve()
@@ -40,10 +43,20 @@ sequenceDiagram
 
 ## Key Design Decisions
 
-### 1. Shared Generic Rootfs Closure + Runtime `upper/etc/`
-`conf.compute_env_id` hashes only `(base, nix.rev, nix.nar_hash, sorted devtools, sorted flakes)`. Per-session `hostname`, `shell`, and `workdir` are written into `<session>/upper/etc/{hosts,passwd,profile}` before mounting `overlayfs`, allowing projects with identical packages to share one `/nix/store` GC root (`0.98 ms` hit) without cross-project cache poisoning.
+### 1. Zero-Nix Store Client (`pkg/store`) + Read-Only `/nix/store` Bind Mount
+`pkg/store` implements the full binary cache protocol in pure Blood (`caps: []`, zero `std.Unsafe`, zero Nix CLI calls):
+- `nixbase32.blood`: Nix's custom base32 alphabet for store path hashes and NAR digests.
+- `narinfo.blood`: Strict `narinfo` parsing and Ed25519 signature verification against `cache.nixos.org-1`.
+- `hydra.blood`: Resolves channel revisions and package store paths from Hydra metadata without running `nix`.
+- `nar.blood`: Zero-copy NAR archive reader and tree unpacker (`.nar.zst` decompressed in-process via Pure Blood `std.compress.zstd`; optional `xz` binary fallback only for legacy `.nar.xz` archives).
+- `rootfs.blood`: Generates deterministic FHS rootfs symlink trees referencing `<cache_dir>/store`.
 
-### 2. Zero-C Pure-Blood Linux FFI (`pkg/linux_ns`)
+At runtime, Venesection bind-mounts `<cache_dir>/store` read-only at `/nix/store` inside the guest sandbox (`MS_BIND | MS_REMOUNT | MS_RDONLY | existing_flags`). On hosts that already have a matching `/nix/store` entry, `store_ops.blood` uses a local CoW reflink fast-path unless `VENESECTION_NO_HOST_STORE=1` is set (as exercised in CI and remote-fetch E2E tests).
+
+### 2. Shared Generic Rootfs Closure + Runtime `upper/etc/`
+`conf.compute_env_id` hashes `(base, channel, resolved closure)`. Per-session `hostname`, `shell`, and `workdir` are written into `<session>/upper/etc/{hosts,passwd,profile}` before mounting `overlayfs`, allowing projects with identical packages to share one cached rootfs under `<cache_dir>/rootfs/<env_id>` without cross-project cache poisoning.
+
+### 3. Zero-C Pure-Blood Linux FFI (`pkg/linux_ns`)
 All Linux syscalls bind directly to standard glibc symbols via Blood's `extern service Linux` with `c_sources: []` and zero `std.Unsafe`. Architecture-dependent constants are detected at runtime via `uname(2)` (`utsname.machine` at byte offset `260`) in [`/pkg/linux_ns/arch.blood`](/pkg/linux_ns/arch.blood):
 
 | Constant / Offset | `x86_64-linux` | `aarch64-linux` |
@@ -57,26 +70,22 @@ All Linux syscalls bind directly to standard glibc symbols via Blood's `extern s
 | `st_mode` offset | `24` | `16` |
 | `st_rdev` offset | `40` | `32` |
 | `st_size` / `st_atime` / `st_mtime` | `48` / `72,80` / `88,96` | `48` / `72,80` / `88,96` |
-| Dynamic linker (`nixgen`) | `/lib64/ld-linux-x86-64.so.2` | `/lib/ld-linux-aarch64.so.1` |
+| Dynamic linker (`rootfs.blood`) | `/lib64/ld-linux-x86-64.so.2` | `/lib/ld-linux-aarch64.so.1` |
 
-- `FICLONE` (`0x40049409`) via `ioctl` with automatic fallback to `copy_file_range` and 64 KB `read`/`write`.
-- Relative `*at` family (`openat`, `unlinkat`, `fstatat`, `fchmod`, `fchmodat`, `mkdirat`, `symlinkat`, `readlinkat`) for TOCTOU-resistant symlink-safe teardown and fast CoW copying.
+### 4. Security & Isolation Invariants
 
-### 3. Security & Isolation Invariants
-
+- **`--worktree` `.git` bind mount & trust boundary:** When `--worktree <REPO>` is passed, Venesection creates a git worktree at `<session>/work` and bind-mounts `<REPO>/.git` read-write so `git status`/`diff`/`commit` work natively inside the sandbox. This intentionally grants the guest write access to that repository's `.git` metadata (branches, index, objects) — use `--copy` instead of `--worktree` for untrusted code.
 - **Strict read-only mounts (`mode = "ro"` and `/nix/store`):** `query_mount_flags` scans `/proc/self/mountinfo` in place to preserve every locked host mount flag (`nosuid`, `nodev`, `noexec`, `noatime`, `nodiratime`, `relatime`, `strictatime`), remounts with `MS_BIND | MS_REMOUNT | MS_RDONLY | existing_flags`, and fails closed on `Errno`.
 - **Symlink-safe teardown (`wipe_dir_safe`):** Runs strictly after the PID-1 anchor has exited (`pidfd` `POLLIN` + `is_anchor_alive == false`), traverses via `O_DIRECTORY | O_NOFOLLOW`, unlinks non-directories via `unlinkat(dirfd, name, 0)`, and restores `0700` on `0555`/`0000` directories only after confirming `S_IFDIR` with `O_NOFOLLOW` / `AT_SYMLINK_NOFOLLOW`.
-- **Parallel subtree fan-out (`wipe_dir_safe` and `copy_tree_cow`):** Small trees (`< 64` entries and `< 4` dirs) stay on the zero-overhead sequential fast path. Larger trees partition disjoint subtrees across a bounded `Linux.fork()` worker pool (up to 4 workers, with optional 1-level expansion when top-level has 1–8 dirs such as `<session>/{work,upper,ovl_work,merged}` or `project/{src,target}`). Because Blood v0.0.23's `std.sys.Thread.spawn` cannot hold `needs { Linux }` and `std.tasks.PoolTasks` retains persistent carrier threads across `fork()`, using `Linux.fork()` workers with error pipes and unconditional `waitpid` reaping guarantees pure-Blood `needs { Linux }` access and strictly single-threaded state before any subsequent `spawn_anchor_direct` / `join_and_exec` `fork()`.
 - **PID-reuse protection:** Every `is_anchor_alive` and `stop_anchor` check compares `(anchor_pid, anchor_start_ticks)` parsed from field 22 after the last `)` in `/proc/<pid>/stat` (and re-verifies immediately after `pidfd_open` and before `SIGKILL`).
 - **Reserved mount target protection:** `pkg/conf` rejects `..`, NUL bytes, relative paths, overlapping targets, and reserved roots (`/`, `/proc`, `/dev`, `/sys`, `/nix`, `/nix/store`, `/tmp`, `/run`, plus subpaths under `/proc/`, `/dev/`, `/sys/`, `/nix/store/`). Subpaths under `/tmp/*` and `/run/*` are mounted *after* their `tmpfs` parents.
-- **Arbitrary socket path length:** `bind_unix_socket` and `connect_unix_socket` transparently switch to relative `anchor.sock` via `fchdir` save/restore whenever `sock_path.len() > 107` bytes.
-- **Host environment sanitization:** Guest processes receive a clean env (`HOME=<user.home>`, `USER=<user.name>`, `LOGNAME=<user.name>`, clean `PATH`, `SSL_CERT_FILE`, `TERM`, `LANG`, optional `WAYLAND_DISPLAY`/`XDG_RUNTIME_DIR`, optional `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` in allowlist mode, plus `[env]`); host secrets and `BASH_ENV` are never leaked.
-- **Outbound network allowlist proxy (`pkg/linux_ns/proxy.blood`):** When `network = "allowlist"`, the anchor always unshares `CLONE_NEWNET` (zero direct internet or raw TCP/UDP/DNS egress), brings up `lo`, bind-mounts the host-side `<session>/proxy.sock` into guest `/run/venesection-proxy.sock`, and bridges `127.0.0.1:3128` inside `anchor_control_loop` to the host proxy. The host-side pure-Blood proxy parses HTTP/1.x `CONNECT` and plain `http://` absolute-form requests (8 KiB header limit, CRLF/Host-smuggling rejection), resolves hostnames via pure-Blood `/etc/hosts` + RFC 1035 UDP DNS (zero `std.Unsafe`, zero `c_sources`), blocks private/loopback/link-local/metadata/ULA IPs unless explicitly named as a non-wildcard rule in `allow`, and relays bytes bidirectionally via `poll()`. Shutdown is PID-reuse-safe via `stop_proxy(proxy_pid, proxy_start_ticks)` (`pidfd_open` + `SIGTERM` + `SIGKILL` fallback) so guests cannot shut down the host proxy over `proxy.sock`.
-- **Non-root execution via nested user namespace (`--user` / `[system].user`):** Root sessions (`uid == 0 && gid == 0`) keep the zero-overhead fast path untouched. For non-root specs, `join_and_exec` updates `/etc/passwd` and `/etc/group` with `O_NOFOLLOW | O_APPEND`, ensures `<home>` exists, then calls `unshare(CLONE_NEWUSER)` mapping `<uid> 0 1` and `<gid> 0 1` (with `setgroups = "deny"`) and verifies `getuid() == uid && getgid() == gid`. Because guest root (`0`) maps to the host user in the outer userns, host-owned files in `/work` stay writable with zero permission friction while the process lacks mount capabilities and sees genuine non-root UID/GID.
+- **Outbound network allowlist proxy (`pkg/linux_ns/proxy.blood`):** When `network = "allowlist"`, the anchor always unshares `CLONE_NEWNET`, brings up `lo`, bind-mounts `<session>/proxy.sock` into guest `/run/venesection-proxy.sock`, and bridges `127.0.0.1:3128` to the host-side pure-Blood HTTP/CONNECT proxy. Private/loopback/link-local/metadata/ULA IPs are blocked unless explicitly named as a non-wildcard rule in `allow_hosts`.
+- **Non-root execution via nested user namespace (`--user` / `user`):** Root sessions (`uid == 0 && gid == 0`) keep the zero-overhead fast path untouched. For non-root specs, `join_and_exec` updates `/etc/passwd` and `/etc/group` with `O_NOFOLLOW | O_APPEND`, ensures `<home>` exists, then calls `unshare(CLONE_NEWUSER)` mapping `<uid> 0 1` and `<gid> 0 1` (`setgroups = "deny"`).
+- **Zero Nix CLI invariant:** `.github/workflows/ci.yml` enforces zero `nix build`, `nix flake`, or `run_nix_cmd` calls anywhere in `pkg/` or `venesection/`.
 
-### 4. Optional Heavier Backends (`mode = "nspawn"` and `mode = "vm"`)
+### 5. Optional Heavier Backends (`mode = "nspawn"` and `mode = "vm"`)
 
-All three backends share the exact same pinned `/nix/store` FHS rootfs (`env_id` is invariant across `[system].mode` and `[vm]`). Pure argv builders live in [`/pkg/linux_ns/backends.blood`](/pkg/linux_ns/backends.blood) so they are unit-testable without root or KVM.
+All three backends share the exact same cached FHS rootfs (`env_id` is invariant across `mode` and `[vm]`). Pure argv builders live in [`/pkg/linux_ns/backends.blood`](/pkg/linux_ns/backends.blood) so they are unit-testable without root or KVM.
 
 | Backend (`mode`) | Isolation Boundary | Root Required | Filesystem Sharing | Networking | Teardown |
 | :--- | :--- | :--- | :--- | :--- | :--- |

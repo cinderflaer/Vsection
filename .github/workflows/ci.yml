@@ -45,7 +45,7 @@ jobs:
       - name: Assert package capability and c_sources invariants
         run: |
           set -eu
-          for manifest in pkg/conf/package.blood pkg/nixgen/package.blood pkg/state/package.blood; do
+          for manifest in pkg/conf/package.blood pkg/store/package.blood pkg/state/package.blood; do
             if ! grep -Eq '^[[:space:]]*caps:[[:space:]]*\[\][[:space:]]*$' "$manifest"; then
               echo "Invariant violated: $manifest must declare caps: []" >&2
               exit 1
@@ -55,7 +55,16 @@ jobs:
             echo "Invariant violated: pkg/linux_ns/package.blood must declare c_sources: []" >&2
             exit 1
           fi
-          echo "OK: caps: [] on conf/nixgen/state and c_sources: [] on linux_ns."
+          echo "OK: caps: [] on conf/store/state and c_sources: [] on linux_ns."
+
+      - name: Assert zero Nix CLI invocations in pkg/ and venesection/
+        run: |
+          set -eu
+          if grep -rnE 'nix build|nix flake|run_nix_cmd' pkg/ venesection/; then
+            echo "Forbidden Nix CLI invocation found in pkg/ or venesection/." >&2
+            exit 1
+          fi
+          echo "OK: 0 nix build / nix flake / run_nix_cmd calls in pkg/ and venesection/."
 
       - name: Assert repo-root Markdown links resolve
         run: |
@@ -151,8 +160,8 @@ jobs:
             echo "AppArmor userns restriction not active on this runner."
           fi
 
-      - name: Run pure unit suites (conf, nixgen, state)
-        run: blood test pkg/conf pkg/nixgen pkg/state --show-output
+      - name: Run pure unit suites (conf, store, state)
+        run: blood test pkg/conf pkg/store pkg/state --show-output
 
       - name: Run adversarial FFI, isolation, proxy, and ABI probes (linux_ns)
         run: blood test pkg/linux_ns --show-output
@@ -177,7 +186,7 @@ jobs:
           set -eu
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang lld git curl bsdutils ca-certificates
+            clang lld git curl xz-utils bsdutils ca-certificates
 
       - name: Install Blood 0.0.23 (SHA-256 verified)
         run: |
@@ -200,12 +209,6 @@ jobs:
           echo "BLOOD_CC=clang" >> "$GITHUB_ENV"
           echo "BLOOD_WASM_LD=wasm-ld" >> "$GITHUB_ENV"
           "$install_dir/blood" --version
-
-      - name: Install Nix
-        uses: cachix/install-nix-action@v31
-        with:
-          extra_nix_config: |
-            experimental-features = nix-command flakes
 
       - name: Enable unprivileged userns if restricted by AppArmor
         run: |

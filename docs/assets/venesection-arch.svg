@@ -1,9 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" width="1200" height="420" role="img" aria-label="Venesection Architecture: Host Agent and MCPs share work/ with a rootless Linux namespace anchor backed by pinned Nix FHS rootfs and TTL-managed caches.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" width="1200" height="420" role="img" aria-label="Venesection Architecture: Host Agent and MCPs share work/ with a rootless Linux namespace anchor backed by a zero-Nix Ed25519-verified cache.nixos.org FHS rootfs and TTL-managed caches.">
   <rect width="1200" height="420" rx="12" fill="#090909"/>
 
   <!-- Title -->
   <text x="40" y="42" fill="#f5f2eb" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="16" font-weight="700">VENESECTION RUNTIME ARCHITECTURE</text>
-  <text x="1160" y="42" text-anchor="end" fill="#737373" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">Pure Blood v0.0.23 · Rootless x86_64-linux</text>
+  <text x="1160" y="42" text-anchor="end" fill="#737373" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">Pure Blood v0.0.23 · Zero-Nix · Rootless Linux</text>
   <line x1="40" y1="56" x2="1160" y2="56" stroke="#222222" stroke-width="1"/>
 
   <!-- Left column: Host PC -->
@@ -12,15 +12,15 @@
 
   <rect x="60" y="124" width="260" height="68" rx="8" fill="#1a1718" stroke="#b8142c" stroke-width="1.2"/>
   <text x="76" y="150" fill="#f5f2eb" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700">AI Agent &amp; Host MCPs</text>
-  <text x="76" y="172" fill="#a3a3a3" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">Stays on host · Native MCPs intact</text>
+  <text x="76" y="172" fill="#a3a3a3" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">Stays on host · 16 MCP tools</text>
 
   <rect x="60" y="208" width="260" height="72" rx="8" fill="#181818" stroke="#3a7ca5" stroke-width="1.2"/>
   <text x="76" y="234" fill="#f5f2eb" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700">session/work/ (user-owned)</text>
-  <text x="76" y="256" fill="#a3a3a3" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">Normal host dir · 0 UID mismatch</text>
+  <text x="76" y="256" fill="#a3a3a3" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">Direct dir or --worktree · 0 UID gap</text>
 
   <rect x="60" y="296" width="260" height="68" rx="8" fill="#181818" stroke="#2f855a" stroke-width="1.2"/>
-  <text x="76" y="322" fill="#f5f2eb" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700">system.conf (TOML)</text>
-  <text x="76" y="344" fill="#a3a3a3" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">Pinned rev + nar_hash · 100% repro</text>
+  <text x="76" y="322" fill="#f5f2eb" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700">system.conf + system.lock</text>
+  <text x="76" y="344" fill="#a3a3a3" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">apps = [...] · Ed25519-pinned NARs</text>
 
   <!-- Center column: Rootless Sandbox Anchor -->
   <rect x="404" y="80" width="420" height="304" rx="10" fill="#140c0e" stroke="#e51e3b" stroke-width="1.8"/>
@@ -36,16 +36,16 @@
 
   <rect x="424" y="296" width="380" height="68" rx="8" fill="#191919" stroke="#525252" stroke-width="1.2"/>
   <text x="440" y="322" fill="#f5f2eb" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700">enter / exec / run via setns()</text>
-  <text x="440" y="344" fill="#a3a3a3" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">warm_up 4.28ms · warm_exec 2.10ms · run 9.81ms</text>
+  <text x="440" y="344" fill="#a3a3a3" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">pkg/linux_ns (c_sources: []) · nested --user</text>
 
   <!-- Right column: Persistent Stores -->
   <rect x="888" y="80" width="272" height="304" rx="10" fill="#121212" stroke="#2e2e2e" stroke-width="1.5"/>
   <text x="908" y="108" fill="#a3a3a3" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700">SURVIVES TEARDOWN</text>
 
   <rect x="908" y="136" width="232" height="96" rx="8" fill="#171b18" stroke="#2f855a" stroke-width="1.3"/>
-  <text x="924" y="164" fill="#f5f2eb" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700">Pinned /nix/store</text>
-  <text x="924" y="186" fill="#a3a3a3" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">Immutable FHS rootfs</text>
-  <text x="924" y="206" fill="#a3a3a3" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">Bind-mounted RO (0.98ms hit)</text>
+  <text x="924" y="164" fill="#f5f2eb" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700">pkg/store Cache</text>
+  <text x="924" y="186" fill="#a3a3a3" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">cache.nixos.org (Ed25519 + NAR)</text>
+  <text x="924" y="206" fill="#a3a3a3" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">Bind-mounted RO at /nix/store</text>
 
   <rect x="908" y="256" width="232" height="108" rx="8" fill="#1c1814" stroke="#b85c38" stroke-width="1.3"/>
   <text x="924" y="284" fill="#f5f2eb" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700">[[cache]] Store (TTL)</text>
