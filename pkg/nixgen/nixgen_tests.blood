@@ -94,6 +94,8 @@ test "generate produces deterministic flake.nix and pinned flake.lock" {
     assert out1.flake_nix.contains("/etc/profile")
     assert out1.flake_nix.contains("lib64")
     assert out1.flake_nix.contains("/workspace")
+    assert out1.flake_nix.contains("cp -rs --no-preserve=mode")
+    assert !out1.flake_nix.contains("cp -as ")
 
     // flake.lock checks: valid JSON, pinned rev and narHash, version 7
     assert out1.flake_lock.contains(REV_A)
