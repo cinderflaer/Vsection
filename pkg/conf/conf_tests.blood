@@ -456,6 +456,12 @@ test "parse [limits] valid memory_max, pids_max, cpu_quota and env_id invariance
     assert p5 == 50000
     assert format_cpu_quota_pct(q5, p5) == "30%"
 
+    // Tiny quota (<0.01%) clamps to 0.01% instead of emitting 0%
+    assert format_cpu_quota_pct(1, 100000) == "0.01%"
+    // Huge period_us avoids rem * 10000 u64 overflow
+    assert format_cpu_quota_pct(9000000000000000000, 18000000000000000000) == "50%"
+    assert format_cpu_quota_pct(1, std.u64.MAX) == "0.01%"
+
     let base_toml = """
     [system]
     name = "limtest"

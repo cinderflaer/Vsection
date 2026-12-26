@@ -711,7 +711,9 @@ test "live e2e full suite against release binary" {
         assert dir_entry_count(std.path.join(deep_state, "sessions")) == 0
 
         // 6e. Rootless cgroups v2 [limits] enforced via systemd-run --user --scope (when available)
-        let has_systemd_run = std.sys.Fs.exists("/run/current-system/sw/bin/systemd-run") catch { std.sys.IoError { .. } => false }
+        let has_systemd_run = (std.sys.Fs.exists("/run/current-system/sw/bin/systemd-run") catch { std.sys.IoError { .. } => false })
+            || (std.sys.Fs.exists("/usr/bin/systemd-run") catch { std.sys.IoError { .. } => false })
+            || (std.sys.Fs.exists("/bin/systemd-run") catch { std.sys.IoError { .. } => false })
         let has_user_rt = std.sys.Env.var("XDG_RUNTIME_DIR").is_some()
         if has_systemd_run && has_user_rt {
             let lim_conf = std.path.join(work_proj, "limits.conf")

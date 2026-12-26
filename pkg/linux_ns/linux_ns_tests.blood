@@ -683,4 +683,18 @@ test "cgroup v2 helpers: parse_proc_cgroup_path, sanitize_systemd_unit, format_c
     assert format_cpu_quota_pct_ns(25500, 100000) == "25.5%"
     assert format_cpu_quota_pct_ns(15000, 50000) == "30%"
     assert format_cpu_quota_pct_ns(1234, 100000) == "1.23%"
+    assert format_cpu_quota_pct_ns(1, 100000) == "0.01%"
+    assert format_cpu_quota_pct_ns(9000000000000000000, 18000000000000000000) == "50%"
+
+    // Strict cgroup v2 path validation
+    assert is_valid_cgroup_path("/sys/fs/cgroup", true)
+    assert !is_valid_cgroup_path("/sys/fs/cgroup", false)
+    assert is_valid_cgroup_path("/sys/fs/cgroup/user.slice/venesection-demo.scope", false)
+    assert !is_valid_cgroup_path("/sys/fs/cgroup/../tmp", true)
+    assert !is_valid_cgroup_path("/sys/fs/cgroup/a/../b", false)
+    assert !is_valid_cgroup_path("/sys/fs/cgroup/./a", false)
+    assert !is_valid_cgroup_path("/sys/fs/cgroup//a", false)
+    assert !is_valid_cgroup_path("/sys/fs/cgroup/a/", false)
+    assert !is_valid_cgroup_path("/tmp/evil", true)
+    assert !is_valid_cgroup_path("", true)
 }

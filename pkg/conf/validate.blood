@@ -471,16 +471,52 @@ pub fn parse_cpu_quota(raw: str) -> (u64, u64) fails { Error } {
     (quota, period)
 }
 
+priv fn add_div_step(acc: u64, add: u64, denom: u64) -> (u64, u64) {
+    if acc >= denom - add {
+        (1, acc - (denom - add))
+    } else {
+        (0, acc + add)
+    }
+}
+
+priv fn mul10_div(r: u64, denom: u64) -> (u64, u64) {
+    let q: u64 = 0
+    let acc: u64 = 0
+    for _ in 0..10 {
+        let (carry, next) = add_div_step(acc, r, denom)
+        q += carry
+        acc = next
+    }
+    (q, acc)
+}
+
 pub fn format_cpu_quota_pct(quota_us: u64, period_us: u64) -> str {
     if period_us == 0 {
-        return "0%"
+        return "0.01%"
     }
-    // Compute percentage scaled by 100 (two decimal places) safely.
-    let whole = (quota_us / period_us) * 100
+    let whole_units = quota_us / period_us
+    let max_whole_units = std.u64.MAX / 100
     let rem = quota_us % period_us
-    let frac_hundredths = (rem * 10000) / period_us
+    let frac_hundredths: u64 = 0
+    let cur_rem = rem
+    for _ in 0..4 {
+        let (digit, next_rem) = mul10_div(cur_rem, period_us)
+        frac_hundredths = frac_hundredths * 10 + digit
+        cur_rem = next_rem
+    }
+    if whole_units > max_whole_units {
+        let capped = max_whole_units * 100
+        return "${capped}%"
+    }
     let extra_whole = frac_hundredths / 100
     let hundredths = frac_hundredths % 100
+    if whole_units == 0 && extra_whole == 0 && hundredths == 0 {
+        return "0.01%"
+    }
+    let whole = whole_units * 100
+    if whole > std.u64.MAX - extra_whole {
+        return "${whole}%"
+    }
     let pct_int = whole + extra_whole
     if hundredths == 0 {
         return "${pct_int}%"
