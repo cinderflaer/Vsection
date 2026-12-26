@@ -815,6 +815,108 @@ pub fn destroy_session_by_record(
     }
 }
 
+@derive(std.Json)
+priv struct JoinRequestPayload {
+    pub anchor_pid: u64
+    pub anchor_start_ticks: u64
+    pub network: bool
+    pub workdir: str
+    pub program: str
+    pub args: Vec<str>
+    pub env: Vec<str>
+    pub cgroup_path: str
+    pub user_name: str
+    pub user_uid: u32
+    pub user_gid: u32
+    pub user_home: str
+}
+
+priv fn payload_from_exec_request(req: linux_ns.ExecRequest) -> JoinRequestPayload {
+    JoinRequestPayload {
+        anchor_pid: req.anchor_pid
+        anchor_start_ticks: req.anchor_start_ticks
+        network: req.network
+        workdir: req.workdir.clone()
+        program: req.program.clone()
+        args: req.args.clone()
+        env: req.env.clone()
+        cgroup_path: req.cgroup_path.clone()
+        user_name: req.user_name.clone()
+        user_uid: req.user_uid
+        user_gid: req.user_gid
+        user_home: req.user_home.clone()
+    }
+}
+
+priv fn payload_to_exec_request(move p: JoinRequestPayload) -> linux_ns.ExecRequest {
+    linux_ns.ExecRequest {
+        anchor_pid: p.anchor_pid
+        anchor_start_ticks: p.anchor_start_ticks
+        network: p.network
+        workdir: p.workdir
+        program: p.program
+        args: p.args
+        env: p.env
+        cgroup_path: p.cgroup_path
+        user_name: p.user_name
+        user_uid: p.user_uid
+        user_gid: p.user_gid
+        user_home: p.user_home
+    }
+}
+
+pub fn run_join_cmd(req_path: str) -> u8 needs { std.sys.Fs, linux_ns.Linux } fails { CliError } {
+    let kind = linux_ns.lstat_path_kind(req_path) catch {
+        e => fail cli_err("failed to stat join request '$req_path': ${e.msg}")
+    }
+    if kind != 2 {
+        fail cli_err("join request '$req_path' is not a regular file (refusing symlinks)")
+    }
+    let raw = std.sys.Fs.read_text(req_path) catch {
+        std.sys.IoError { kind, .. } => fail cli_err("failed to read join request '$req_path': $kind")
+        std.Malformed { .. } => fail cli_err("join request '$req_path' is not valid UTF-8")
+    }
+    remove_if_present(req_path)
+    let payload = std.json.decode<JoinRequestPayload>(raw) catch {
+        std.json.Bad { .. } => fail cli_err("invalid join request JSON")
+    }
+    linux_ns.join_and_exec(payload_to_exec_request(move payload)) catch {
+        e => fail cli_err("join failed: ${e.msg}")
+    }
+}
+
+priv fn run_join_request(
+    session_dir: str,
+    req: linux_ns.ExecRequest,
+    err_prefix: str,
+) -> u8 needs { std.sys.Env, std.sys.Fs, linux_ns.Linux } fails { CliError } {
+    let already_bridged = std.sys.Env.var("VENESECTION_CGROUP_BRIDGED") == .Some("1")
+    if !req.cgroup_path.is_empty() && !already_bridged {
+        let self_cg = linux_ns.read_proc_cgroup_path(linux_ns.current_pid())
+        if linux_ns.needs_systemd_user_scope_bridge(self_cg, req.cgroup_path) {
+            let exe_path = std.sys.Fs.resolve("/proc/self/exe") catch {
+                e => fail cli_err("failed to resolve /proc/self/exe for systemd-run: ${e.kind}")
+            }
+            let req_path = std.path.join(session_dir, ".join-${linux_ns.current_pid()}.json")
+            let encoded = std.json.encode(payload_from_exec_request(req))
+            linux_ns.write_file_mode(req_path, std.bytes.of_str(encoded).view_of(), 0o600) catch {
+                e => fail cli_err("failed to write join request '$req_path': ${e.msg}")
+            }
+            defer remove_if_present(req_path)
+            return linux_ns.run_in_systemd_user_scope(
+                exe_path,
+                ["__join", req_path.clone()],
+                systemd_env_from_host(),
+            ) catch {
+                e => fail cli_err("$err_prefix: ${e.msg}")
+            }
+        }
+    }
+    linux_ns.join_and_exec(req) catch {
+        e => fail cli_err("$err_prefix: ${e.msg}")
+    }
+}
+
 priv fn systemd_env_from_host() -> Vec<str> needs { std.sys.Env } {
     let out: Vec<str> = []
     let keys = ["PATH", "HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"]
@@ -1519,7 +1621,7 @@ pub fn create_session(
             user_gid: 0
             user_home: root_user.home.clone()
         }
-        let code_res = try linux_ns.join_and_exec(req)
+        let code_res = try run_join_request(sdir, req, "on_create failed to execute '$hook'")
         match code_res {
             .Ok(code) => {
                 if code != 0 {
@@ -1533,7 +1635,7 @@ pub fn create_session(
                 if !opts.keep_on_fail {
                     rollback_destroy_session(layout, rec)
                 }
-                fail cli_err("on_create failed to execute '$hook': ${e.msg}")
+                fail e
             }
         }
     }
@@ -1635,9 +1737,7 @@ pub fn cmd_enter(
         user_gid: user_spec.gid
         user_home: user_spec.home.clone()
     }
-    linux_ns.join_and_exec(req) catch {
-        e => fail cli_err("enter failed: ${e.msg}")
-    }
+    run_join_request(state.session_dir(layout, rec.id), req, "enter failed")?
 }
 
 pub fn cmd_exec(
@@ -1706,9 +1806,7 @@ pub fn cmd_exec(
         user_gid: user_spec.gid
         user_home: user_spec.home.clone()
     }
-    linux_ns.join_and_exec(req) catch {
-        e => fail cli_err("exec failed: ${e.msg}")
-    }
+    run_join_request(state.session_dir(layout, rec.id), req, "exec failed")?
 }
 
 pub fn cmd_path(
@@ -2141,9 +2239,7 @@ pub fn cmd_run(
         }
     }
 
-    linux_ns.join_and_exec(req) catch {
-        e => fail cli_err("run failed: ${e.msg}")
-    }
+    run_join_request(state.session_dir(layout, rec.id), req, "run failed")?
 }
 
 priv fn validate_whiteout_rel_path(rel: str) -> bool {

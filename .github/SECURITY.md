@@ -6,7 +6,7 @@ Report suspected security vulnerabilities privately via GitHub Security Advisori
 
 https://github.com/cinderflaer/venesection/security/advisories/new
 
-Please do not open public issues for security bugs (such as read-only mount bypasses, symlink-traversal bugs during teardown wipe, PID-reuse signaling bugs, Nix expression injection, or host environment leakage).
+Please do not open public issues for security bugs (such as read-only mount bypasses, symlink-traversal bugs during teardown wipe, PID-reuse signaling bugs, NAR / narinfo signature or path-traversal bugs, or host environment leakage).
 
 Include:
 

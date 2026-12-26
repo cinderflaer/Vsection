@@ -53,6 +53,83 @@ pub fn read_proc_cgroup_path(pid: u64) -> Option<str> needs { Linux } {
     parse_proc_cgroup_path(text)
 }
 
+pub fn current_pid() -> u64 needs { Linux } {
+    Linux.getpid().to_u64()
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+pub fn systemd_user_service_prefix(cgroup_path: str) -> Option<str> {
+    if !is_valid_cgroup_path(cgroup_path, false) {
+        return .None
+    }
+    let segs = cgroup_path.split("/")
+    let prefix = ""
+    for i in 1..segs.len() {
+        let seg = segs[i]
+        prefix.push("/$seg")
+        if seg.starts_with("user@") && seg.ends_with(".service") {
+            let uid_part = seg[5..(seg.len() - 8)]
+            if is_ascii_digits(uid_part) {
+                return .Some(prefix)
+            }
+        }
+    }
+    .None
+}
+
+pub fn needs_systemd_user_scope_bridge(self_cgroup: Option<str>, target_cgroup: str) -> bool {
+    if systemd_user_service_prefix(target_cgroup) is .Some(prefix) {
+        if self_cgroup is .Some(cur) {
+            return cur != prefix && !cur.starts_with("$prefix/")
+        }
+    }
+    false
+}
+
+priv fn with_cgroup_bridged_env(host_env: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in host_env {
+        if !entry.starts_with("VENESECTION_CGROUP_BRIDGED=") {
+            out.push(entry.clone())
+        }
+    }
+    out.push("VENESECTION_CGROUP_BRIDGED=1")
+    out
+}
+
+pub fn run_in_systemd_user_scope(
+    exe_path: str,
+    args: Vec<str>,
+    host_env: Vec<str>,
+) -> u8 needs { Linux } fails { Error } {
+    let systemd_run = find_systemd_run(host_env)?
+    let cmd_args: Vec<str> = [
+        systemd_run.clone(),
+        "--user",
+        "--scope",
+        "--quiet",
+        "--collect",
+        "--",
+        exe_path.clone(),
+    ]
+    for a in args {
+        cmd_args.push(a.clone())
+    }
+    spawn_foreground_command(systemd_run, cmd_args, with_cgroup_bridged_env(host_env))?
+}
+
 pub fn sanitize_systemd_unit(session_id: str) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("venesection-")

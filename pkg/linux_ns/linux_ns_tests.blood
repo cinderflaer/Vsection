@@ -192,7 +192,12 @@ test "live rootless namespace anchor, overlayfs, pivot_root, setns, and shutdown
         close_quiet(fds[0])
         let _ = waitpid_blocking(launcher)?
 
-        let handle = parse_anchor_ready_line(ready_line)?
+        let handle = parse_anchor_ready_line(ready_line) catch {
+            e => {
+                let _ = try_write_all_fd(2, std.bytes.of_str("spawn_anchor failed: ${e.msg}\n"))
+                fail e
+            }
+        }
         assert is_anchor_alive(handle.pid, handle.start_ticks)
 
         // Verify control socket PING -> PONG
@@ -1459,4 +1464,63 @@ test "lstat_path_kind detects dangling symlinks without following them" {
         // Confirm stat_path_kind follows the dangling symlink and reports missing (0).
         assert stat_path_kind(dangling)? == 0
     }
+}
+
+test "systemd_user_service_prefix and needs_systemd_user_scope_bridge" {
+    let target = "/sys/fs/cgroup/user.slice/user-1001.slice/user@1001.service/app.slice/venesection-cg_lim_test-10584.scope"
+    let expected_prefix = "/sys/fs/cgroup/user.slice/user-1001.slice/user@1001.service"
+
+    assert systemd_user_service_prefix(target) == .Some(expected_prefix.clone())
+    assert systemd_user_service_prefix(expected_prefix) == .Some(expected_prefix.clone())
+
+    // Non-systemd / direct VENESECTION_CGROUP_ROOT paths
+    assert systemd_user_service_prefix("/sys/fs/cgroup/venesection-foo") == .None
+    assert systemd_user_service_prefix("/sys/fs/cgroup") == .None
+    assert systemd_user_service_prefix("/sys/fs/cgroup/system.slice/actions.runner.service") == .None
+
+    // Invalid / traversal / malformed user@<uid>.service segments
+    assert systemd_user_service_prefix("/sys/fs/cgroup/../user@1001.service/app.slice/a") == .None
+    assert systemd_user_service_prefix("/sys/fs/cgroup/user@abc.service/app.slice/a") == .None
+    assert systemd_user_service_prefix("/sys/fs/cgroup/user@.service/app.slice/a") == .None
+    assert systemd_user_service_prefix("/sys/fs/cgroup/user@1001x.service/app.slice/a") == .None
+    assert systemd_user_service_prefix("relative/user@1001.service/app.slice/a") == .None
+
+    // Cross-slice callers NEED the bridge
+    assert needs_systemd_user_scope_bridge(
+        .Some("/sys/fs/cgroup/system.slice/actions.runner.service"),
+        target,
+    )
+    assert needs_systemd_user_scope_bridge(
+        .Some("/sys/fs/cgroup/user.slice/user-1001.slice/session-1.scope"),
+        target,
+    )
+    assert needs_systemd_user_scope_bridge(
+        .Some("/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/term.scope"),
+        target,
+    )
+    assert needs_systemd_user_scope_bridge(
+        .Some("/sys/fs/cgroup"),
+        target,
+    )
+
+    // Same user@<uid>.service callers do NOT need the bridge
+    assert !needs_systemd_user_scope_bridge(
+        .Some(expected_prefix),
+        target,
+    )
+    assert !needs_systemd_user_scope_bridge(
+        .Some("/sys/fs/cgroup/user.slice/user-1001.slice/user@1001.service/app.slice/shell.scope"),
+        target,
+    )
+
+    // Unknown self cgroup or non-systemd target do NOT need the bridge
+    assert !needs_systemd_user_scope_bridge(.None, target)
+    assert !needs_systemd_user_scope_bridge(
+        .Some("/sys/fs/cgroup/system.slice/actions.runner.service"),
+        "/sys/fs/cgroup/venesection-direct",
+    )
+    assert !needs_systemd_user_scope_bridge(
+        .Some("/sys/fs/cgroup/system.slice/actions.runner.service"),
+        "/sys/fs/cgroup/../user@1001.service/app.slice/a",
+    )
 }
