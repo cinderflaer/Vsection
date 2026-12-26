@@ -761,7 +761,7 @@ priv fn link_tree_into_fhs(
         let src_child_host = std.path.join(host_src_dir, entry.name)
         let src_child_guest = std.path.join(guest_src_dir, entry.name)
         let dst_child = std.path.join(dst_dir, entry.name)
-        let dst_kind = linux_ns.stat_path_kind(dst_child) catch { linux_ns.Error { .. } => 0u8 }
+        let dst_kind = linux_ns.lstat_path_kind(dst_child) catch { linux_ns.Error { .. } => 0u8 }
         if entry.kind == .Dir {
             if dst_kind == 0 {
                 linux_ns.symlink_path(src_child_guest, dst_child) catch {
@@ -772,7 +772,7 @@ priv fn link_tree_into_fhs(
                     }
                 }
             } else if dst_kind == 1 {
-                let src_child_kind = linux_ns.stat_path_kind(src_child_host) catch { linux_ns.Error { .. } => 0u8 }
+                let src_child_kind = linux_ns.lstat_path_kind(src_child_host) catch { linux_ns.Error { .. } => 0u8 }
                 if src_child_kind == 1 {
                     link_tree_into_fhs(src_child_host, src_child_guest, dst_child, depth + 1)?
                 }
@@ -805,13 +805,13 @@ priv fn try_link_lib_from_pkg(
     let host_pkg = state.store_item_path(layout, pkg_base)
     for lib_name in lib_names {
         let host_lib = std.path.join(std.path.join(host_pkg, "lib"), lib_name)
-        let host_kind = linux_ns.stat_path_kind(host_lib) catch { linux_ns.Error { .. } => 0u8 }
+        let host_kind = linux_ns.lstat_path_kind(host_lib) catch { linux_ns.Error { .. } => 0u8 }
         if host_kind == 0 {
             continue
         }
         let dst = std.path.join(rootfs_stage, rel_target)
         let target = "$pkg_guest/lib/$lib_name"
-        let dst_kind = linux_ns.stat_path_kind(dst) catch { linux_ns.Error { .. } => 0u8 }
+        let dst_kind = linux_ns.lstat_path_kind(dst) catch { linux_ns.Error { .. } => 0u8 }
         if dst_kind == 0 {
             linux_ns.symlink_path(target, dst) catch {
                 e => fail cli_err("failed symlinking dynamic linker '$dst' -> '$target': ${e.msg}")
@@ -895,7 +895,7 @@ priv fn assemble_fhs_rootfs(
     // Essential FHS links: /bin/sh, /usr/bin/env, dynamic linker, CA certificates.
     if !closure.bash_path.is_empty() {
         let sh_dst = std.path.join(stage_dir, "bin/sh")
-        if (linux_ns.stat_path_kind(sh_dst) catch { linux_ns.Error { .. } => 0u8 }) == 0 {
+        if (linux_ns.lstat_path_kind(sh_dst) catch { linux_ns.Error { .. } => 0u8 }) == 0 {
             let sh_src = "${closure.bash_path}/bin/bash"
             linux_ns.symlink_path(sh_src, sh_dst) catch {
                 e => fail cli_err("failed symlinking '/bin/sh' -> '$sh_src': ${e.msg}")
@@ -904,7 +904,7 @@ priv fn assemble_fhs_rootfs(
     }
     if !closure.coreutils_path.is_empty() {
         let env_dst = std.path.join(stage_dir, "usr/bin/env")
-        if (linux_ns.stat_path_kind(env_dst) catch { linux_ns.Error { .. } => 0u8 }) == 0 {
+        if (linux_ns.lstat_path_kind(env_dst) catch { linux_ns.Error { .. } => 0u8 }) == 0 {
             let env_src = "${closure.coreutils_path}/bin/env"
             linux_ns.symlink_path(env_src, env_dst) catch {
                 e => fail cli_err("failed symlinking '/usr/bin/env' -> '$env_src': ${e.msg}")
@@ -929,12 +929,12 @@ priv fn assemble_fhs_rootfs(
         let ca_src = "${closure.cacert_path}/etc/ssl/certs/ca-bundle.crt"
         let ca_dst1 = std.path.join(stage_dir, "etc/ssl/certs/ca-bundle.crt")
         let ca_dst2 = std.path.join(stage_dir, "etc/ssl/certs/ca-certificates.crt")
-        if (linux_ns.stat_path_kind(ca_dst1) catch { linux_ns.Error { .. } => 0u8 }) == 0 {
+        if (linux_ns.lstat_path_kind(ca_dst1) catch { linux_ns.Error { .. } => 0u8 }) == 0 {
             linux_ns.symlink_path(ca_src, ca_dst1) catch {
                 e => fail cli_err("failed symlinking '/etc/ssl/certs/ca-bundle.crt' -> '$ca_src': ${e.msg}")
             }
         }
-        if (linux_ns.stat_path_kind(ca_dst2) catch { linux_ns.Error { .. } => 0u8 }) == 0 {
+        if (linux_ns.lstat_path_kind(ca_dst2) catch { linux_ns.Error { .. } => 0u8 }) == 0 {
             linux_ns.symlink_path(ca_src, ca_dst2) catch {
                 e => fail cli_err("failed symlinking '/etc/ssl/certs/ca-certificates.crt' -> '$ca_src': ${e.msg}")
             }

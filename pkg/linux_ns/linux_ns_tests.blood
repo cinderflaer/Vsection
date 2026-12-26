@@ -1434,3 +1434,29 @@ test "qemu_escape_opt escapes commas and backend validators reject colons and wh
     assert (try validate_qemu_cmdline_params("vm\t1", "/work")).is_err()
     assert (try validate_qemu_cmdline_params("vm", "/work\nfoo")).is_err()
 }
+
+test "lstat_path_kind detects dangling symlinks without following them" {
+    provide { std.sys.Host, Linux } {
+        let tmp = std.r#test.TempDir.with_prefix("vn-lstat-")?
+        let base = tmp.path()
+        defer {
+            let r = try tmp.close()
+            if r is .Err(_) {}
+        }
+        let reg = std.path.join(base, "file.txt")
+        let dir = std.path.join(base, "sub")
+        let dangling = std.path.join(base, "ld-linux-x86-64.so.2")
+        let missing = std.path.join(base, "does-not-exist")
+
+        mkdir_mode(dir, 0o755)?
+        write_file_mode(reg, std.bytes.of_str("ok").view_of(), 0o644)?
+        symlink_path("/nix/store/00000000000000000000000000000000-nonexistent/lib/ld-linux-x86-64.so.2", dangling)?
+
+        assert lstat_path_kind(missing)? == 0
+        assert lstat_path_kind(dir)? == 1
+        assert lstat_path_kind(reg)? == 2
+        assert lstat_path_kind(dangling)? == 3
+        // Confirm stat_path_kind follows the dangling symlink and reports missing (0).
+        assert stat_path_kind(dangling)? == 0
+    }
+}

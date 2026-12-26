@@ -9,7 +9,7 @@ All numbers below are measured directly on hardware — never estimated or extra
   - **Version:** `venesection 0.0.1`
   - **Binary size:** `3.03 MiB` (`3,178,608 bytes`)
   - **Peak child RSS:** `15.72 MB` (`16,100 KB`, measured via `resource.getrusage(RUSAGE_CHILDREN).ru_maxrss` across `build --frozen` + `run --frozen`)
-  - **Test suite:** `91/91` passing (`VENESECTION_BIN="$PWD/target/venesection" blood test --timeout 300 --show-output`), `0` lint findings (`blood lint`), `0` `.c`/`.h`/`.py`/`.js` files, `0` `std.Unsafe`.
+  - **Test suite:** `92/92` passing (`VENESECTION_BIN="$PWD/target/venesection" blood test --timeout 300 --show-output`), `0` lint findings (`blood lint`), `0` `.c`/`.h`/`.py`/`.js` files, `0` `std.Unsafe`.
 
 ## `v0.0.1` Latency Measurements
 

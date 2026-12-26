@@ -22,11 +22,13 @@ jobs:
             runner: ubuntu-24.04
             blood_archive: blood-0.0.23-linux-x86_64.tar.gz
             blood_sha256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+            blood_cpu: ""
           - target: aarch64-linux
             arch: aarch64
             runner: ubuntu-24.04-arm
             blood_archive: blood-0.0.23-linux-arm64.tar.gz
             blood_sha256: d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e
+            blood_cpu: generic
 
     steps:
       - name: Checkout repository
@@ -67,11 +69,23 @@ jobs:
       - name: Build release binary
         env:
           BLOOD_CC: clang
+          BLOOD_CPU: ${{ matrix.blood_cpu }}
         run: |
           set -euo pipefail
+          if [[ -z "${BLOOD_CPU}" ]]; then
+            unset BLOOD_CPU
+          fi
           mkdir -p target
           blood build venesection.main --release --opt 3 -o target/venesection
-          ./target/venesection --version
+          ver_out="$(./target/venesection --version)"
+          echo "$ver_out"
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME:-}" == v* ]]; then
+            expected="venesection ${GITHUB_REF_NAME#v}"
+            if [[ "$ver_out" != "$expected" ]]; then
+              echo "version mismatch: got '$ver_out', expected '$expected'" >&2
+              exit 1
+            fi
+          fi
 
       - name: Package release tarball and checksum
         env:
@@ -126,8 +140,13 @@ jobs:
           cd dist
           cat *.tar.gz.sha256 | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
-          gh release create "${GITHUB_REF_NAME}" \
-            *.tar.gz \
-            SHA256SUMS.txt \
-            --title "${GITHUB_REF_NAME}" \
-            --generate-notes
+          tag="${GITHUB_REF_NAME}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" *.tar.gz SHA256SUMS.txt --clobber
+          else
+            gh release create "$tag" \
+              *.tar.gz \
+              SHA256SUMS.txt \
+              --title "$tag" \
+              --generate-notes
+          fi

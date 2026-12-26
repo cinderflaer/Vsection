@@ -23,6 +23,31 @@ pub fn stat_path_kind(path: str) -> u8 needs { Linux } fails { Error } {
     }
 }
 
+pub fn lstat_path_kind(path: str) -> u8 needs { Linux } fails { Error } {
+    let abi = host_abi()?
+    provide { std.mem.Arena } {
+        let cpath = cstr_or_err(path)?
+        let buf = Vec.filled<u8>(abi.stat_buf_size, 0u8)
+        let r = Linux.lstat(cpath, mut buf) catch {
+            e => {
+                if e.code == std.os.ENOENT || e.code == std.os.ENOTDIR {
+                    return 0
+                }
+                fail errno_error("lstat($path)", e)
+            }
+        }
+        let _ = r
+        let kind = parse_stat_fields(abi, buf).mode & S_IFMT
+        if kind == S_IFDIR {
+            1
+        } else if kind == S_IFLNK {
+            3
+        } else {
+            2
+        }
+    }
+}
+
 priv fn parse_proc_stat(stat_line: str) -> (u8, u64) fails { Error } {
     let len = stat_line.len()
     let found = false
