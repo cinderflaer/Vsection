@@ -312,7 +312,7 @@ test "live e2e full suite against release binary" {
                 "--",
                 "sh",
                 "-c",
-                "set -e; ln -s '$sentinel_dir' /work/escape; mkdir -p /work/exp_dir/sub; printf 'nested-ok' > /work/exp_dir/sub/data.txt; ln -s '$sentinel_dir/keep.txt' /work/exp_dir/bad_link; printf 'cache-lives' > /root/.mycache/persisted.txt",
+                "set -e; rm -f /etc/os-release; ln -s '$sentinel_dir' /work/escape; mkdir -p /work/exp_dir/sub; printf 'nested-ok' > /work/exp_dir/sub/data.txt; ln -s '$sentinel_dir/keep.txt' /work/exp_dir/bad_link; printf 'cache-lives' > /root/.mycache/persisted.txt",
             ],
             work_proj,
             env,
@@ -330,6 +330,8 @@ test "live e2e full suite against release binary" {
         assert_cmd_ok("diff_upper", diff_upper)
         assert diff_upper.stdout.contains("upper\tfile\t")
         assert diff_upper.stdout.contains("etc/venesection-e2e-test")
+        assert diff_upper.stdout.contains("upper\twhiteout\t")
+        assert diff_upper.stdout.contains("etc/os-release")
 
         let diff_all_json = run_bin(bin, ["diff", "sess1", "--all", "--json"], work_proj, env)
         assert_cmd_ok("diff_all_json", diff_all_json)
@@ -338,6 +340,7 @@ test "live e2e full suite against release binary" {
         assert trimmed_json.contains("\"scope\":\"work\"")
         assert trimmed_json.contains("\"scope\":\"upper\"")
         assert trimmed_json.contains("\"kind\":\"symlink\"")
+        assert trimmed_json.contains("\"kind\":\"whiteout\"")
         assert trimmed_json.contains("etc/venesection-e2e-test")
 
         let exp_base = std.path.join(root, "exports")

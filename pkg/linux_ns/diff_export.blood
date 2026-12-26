@@ -24,6 +24,101 @@ pub enum ExportScope {
 
 const ELOOP_ERRNO: i32 = 40
 
+priv struct RawDirEnt {
+    pub name_bytes: Vec<u8>
+}
+
+priv fn is_dot_or_dotdot(name: [u8]) -> bool {
+    if name.len() == 1 && name[0] == 46u8 {
+        return true
+    }
+    if name.len() == 2 && name[0] == 46u8 && name[1] == 46u8 {
+        return true
+    }
+    false
+}
+
+priv fn read_dirfd_raw_entries(dirfd: i32, dir_label: str) -> Vec<RawDirEnt> needs { Linux } fails { Error } {
+    let entries: Vec<RawDirEnt> = []
+    let buf = Vec.filled<u8>(32768, 0u8)
+    let buf_len = buf.len()
+    while true {
+        let n_raw = Linux.getdents64_sys(
+            std.ffi.CLong.from_i64(SYS_GETDENTS64),
+            dirfd,
+            mut buf,
+            std.ffi.CSize.from_u64(buf_len),
+        ) catch {
+            e => {
+                if e.code == std.os.EINTR {
+                    continue
+                }
+                fail errno_error("getdents64($dir_label)", e)
+            }
+        }
+        let n = std.ffi.CLong.to_i64(n_raw)
+        if n <= 0 {
+            break
+        }
+        let total = n.to_u64()
+        let off: u64 = 0
+        while off + DIRENT_NAME_OFF < total {
+            let reclen = read_u16_le(buf, off + DIRENT_RECLEN_OFF).to_u64()
+            if reclen == 0 || off + reclen > total {
+                break
+            }
+            let name_start = off + DIRENT_NAME_OFF
+            let name_end = name_start
+            while name_end < off + reclen && buf[name_end] != 0u8 {
+                name_end += 1
+            }
+            let name_slice = buf[name_start..name_end]
+            if !is_dot_or_dotdot(name_slice) {
+                let raw: Vec<u8> = []
+                for b in name_slice {
+                    raw.push(b)
+                }
+                entries.push(RawDirEnt { name_bytes: raw })
+            }
+            off += reclen
+        }
+    }
+    entries
+}
+
+priv fn hex_nibble(v: u8) -> u8 {
+    if v < 10u8 {
+        48u8 + v
+    } else {
+        87u8 + v
+    }
+}
+
+priv fn format_lossy_utf8(raw: [u8]) -> str {
+    let valid = try std.text.from_utf8_slice(raw)
+    if valid is .Ok(s) {
+        return s
+    }
+    let out = std.bytes.Bytes.new()
+    for b in raw {
+        if b >= 32u8 && b < 127u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(92u8)
+            out.push_byte(120u8)
+            out.push_byte(hex_nibble((b >> 4) & 0x0fu8))
+            out.push_byte(hex_nibble(b & 0x0fu8))
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "<non-utf8>" }
+}
+
+priv fn cstr_bytes_or_err(raw: [u8]) -> std.ffi.CStr needs { std.mem.Arena } fails { Error } {
+    std.ffi.CStr.from_bytes(raw) catch {
+        std.Malformed { .. } => fail Error { code: -1, msg: "invalid NUL byte in filename" }
+    }
+}
+
 priv fn cmp_str_lex(a: str, b: str) -> Ordering {
     let min_len = if a.len() < b.len() { a.len() } else { b.len() }
     for i in 0..min_len {
@@ -75,10 +170,24 @@ priv fn readlink_safe(dirfd: i32, cname: std.ffi.CStr, label: str) -> str needs 
     if got < 0 {
         fail Error { code: -1, msg: "readlinkat returned negative length for $label" }
     }
-    let take = if got.to_u64() > buf_len { buf_len } else { got.to_u64() }
-    std.text.from_utf8_slice(buf[0..take]) catch {
-        std.Malformed { .. } => "<non-utf8>"
+    if got.to_u64() >= buf_len {
+        let big = Vec.filled<u8>(8192, 0u8)
+        let big_len = big.len()
+        let n2 = Linux.readlinkat(dirfd, cname, mut big, std.ffi.CSize.from_u64(big_len)) catch {
+            e => fail errno_error("readlinkat($label)", e)
+        }
+        let got2 = std.ffi.CSsize.to_i64(n2)
+        if got2 < 0 {
+            fail Error { code: -1, msg: "readlinkat returned negative length for $label" }
+        }
+        let take2 = if got2.to_u64() > big_len { big_len } else { got2.to_u64() }
+        let txt = format_lossy_utf8(big[0..take2])
+        if got2.to_u64() >= big_len {
+            txt.push(" (truncated)")
+        }
+        return txt
     }
+    format_lossy_utf8(buf[0..got.to_u64()])
 }
 
 priv fn scan_dirfd_recursive(
@@ -88,16 +197,16 @@ priv fn scan_dirfd_recursive(
     mut out: Vec<DiffEntry>,
 ) needs { Linux } fails { Error } {
     let label = if prefix.is_empty() { scope.clone() } else { "$scope/$prefix" }
-    let entries = read_dirfd_entries(dirfd, label)?
+    let entries = read_dirfd_raw_entries(dirfd, label)?
     for entry in entries {
-        let name = entry.name
+        let display_name = format_lossy_utf8(entry.name_bytes.view_of())
         let rel = if prefix.is_empty() {
-            name.clone()
+            display_name.clone()
         } else {
-            "$prefix/$name"
+            "$prefix/$display_name"
         }
         provide { std.mem.Arena } {
-            let cname = cstr_or_err(name)?
+            let cname = cstr_bytes_or_err(entry.name_bytes.view_of())?
             let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
             let sres = try Linux.fstatat(dirfd, cname, mut st, AT_SYMLINK_NOFOLLOW)
             if sres is .Err(e) {
@@ -288,11 +397,13 @@ priv fn export_reg_at(
         e => fail errno_error("openat(dst, $label)", e)
     }
     let cres = try copy_file_fd_data(sfd, dfd, label)
-    let _ = Linux.fchmod(dfd, perm) catch { std.os.Errno { .. } => 0i32 }
-    close_quiet(dfd)
     if cres is .Err(err) {
+        close_quiet(dfd)
+        let _ = Linux.unlinkat(dst_dirfd, cname, 0) catch { std.os.Errno { .. } => 0i32 }
         fail err
     }
+    let _ = Linux.fchmod(dfd, perm) catch { std.os.Errno { .. } => 0i32 }
+    close_quiet(dfd)
 }
 
 priv fn export_dirfd_recursive(
@@ -301,12 +412,17 @@ priv fn export_dirfd_recursive(
     label: str,
     mut report: ExportReport,
 ) needs { Linux } fails { Error } {
-    let entries = read_dirfd_entries(src_fd, label)?
+    let entries = read_dirfd_raw_entries(src_fd, label)?
     for entry in entries {
-        let name = entry.name
+        // Skip non-UTF-8 guest filenames cleanly instead of aborting the whole export.
+        let name_res = try std.text.from_utf8_slice(entry.name_bytes.view_of())
+        let .Ok(name) = name_res else {
+            report.skipped += 1
+            continue
+        }
         let child_label = "$label/$name"
         provide { std.mem.Arena } {
-            let cname = cstr_or_err(name)?
+            let cname = cstr_bytes_or_err(entry.name_bytes.view_of())?
             let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
             let sres = try Linux.fstatat(src_fd, cname, mut st, AT_SYMLINK_NOFOLLOW)
             if sres is .Err(e) {
@@ -321,18 +437,20 @@ priv fn export_dirfd_recursive(
                 export_reg_at(src_fd, dst_fd, cname, child_label)?
                 report.files_copied += 1
             } else if ftype == S_IFDIR {
-                let _ = Linux.mkdirat(dst_fd, cname, 0o755) catch {
-                    e => fail errno_error("mkdirat($child_label)", e)
-                }
-                report.dirs_created += 1
+                // Open child_src with O_NOFOLLOW BEFORE creating destination directory to prevent TOCTOU.
                 let child_src = Linux.openat(src_fd, cname, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
                     e => {
-                        if e.code == ELOOP_ERRNO {
+                        if e.code == std.os.ENOENT || e.code == ELOOP_ERRNO {
                             report.skipped += 1
                             continue
                         }
                         fail errno_error("openat(src_dir, $child_label)", e)
                     }
+                }
+                let mk_res = try Linux.mkdirat(dst_fd, cname, 0o755)
+                if mk_res is .Err(e) {
+                    close_quiet(child_src)
+                    fail errno_error("mkdirat($child_label)", e)
                 }
                 let child_dst = Linux.openat(dst_fd, cname, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
                     e => {
@@ -340,6 +458,7 @@ priv fn export_dirfd_recursive(
                         fail errno_error("openat(dst_dir, $child_label)", e)
                     }
                 }
+                report.dirs_created += 1
                 let cres = try export_dirfd_recursive(child_src, child_dst, child_label, mut report)
                 close_quiet(child_dst)
                 close_quiet(child_src)
@@ -454,6 +573,28 @@ pub fn export_from_scope(
             fail Error { code: -1, msg: "refusing to export non-regular file '$raw_src_path'" }
         }
 
+        // Open source fd BEFORE checking/wiping destination so a racing/symlinked source never destroys dest.
+        let src_fd = if ftype == S_IFREG {
+            Linux.openat(cur_fd, cleaf, O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+                e => {
+                    if e.code == ELOOP_ERRNO {
+                        fail Error { code: ELOOP_ERRNO, msg: "refusing to export symlink '$raw_src_path'" }
+                    }
+                    fail errno_error("openat(src, $raw_src_path)", e)
+                }
+            }
+        } else {
+            Linux.openat(cur_fd, cleaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+                e => {
+                    if e.code == ELOOP_ERRNO {
+                        fail Error { code: ELOOP_ERRNO, msg: "refusing to export symlink directory '$raw_src_path'" }
+                    }
+                    fail errno_error("openat(src_dir, $raw_src_path)", e)
+                }
+            }
+        }
+        defer close_quiet(src_fd)
+
         let cdest = cstr_or_err(dest_path)?
         let dst_st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
         let dst_check = try Linux.lstat(cdest, mut dst_st)
@@ -472,50 +613,28 @@ pub fn export_from_scope(
         }
 
         if ftype == S_IFREG {
-            let sfd = Linux.openat(cur_fd, cleaf, O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
-                e => {
-                    if e.code == ELOOP_ERRNO {
-                        fail Error { code: ELOOP_ERRNO, msg: "refusing to export symlink '$raw_src_path'" }
-                    }
-                    fail errno_error("openat(src, $raw_src_path)", e)
-                }
-            }
-            defer close_quiet(sfd)
             let dfd = Linux.open(cdest, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, perm) catch {
                 e => fail errno_error("open(dst, $dest_path)", e)
             }
-            let cres = try copy_file_fd_data(sfd, dfd, raw_src_path)
-            let _ = Linux.fchmod(dfd, perm) catch { std.os.Errno { .. } => 0i32 }
-            close_quiet(dfd)
+            let cres = try copy_file_fd_data(src_fd, dfd, raw_src_path)
             if cres is .Err(err) {
+                close_quiet(dfd)
+                let _ = Linux.unlink(cdest) catch { std.os.Errno { .. } => 0i32 }
                 fail err
             }
+            let _ = Linux.fchmod(dfd, perm) catch { std.os.Errno { .. } => 0i32 }
+            close_quiet(dfd)
             report.files_copied = 1
         } else {
-            let sdir_fd = Linux.openat(cur_fd, cleaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
-                e => {
-                    if e.code == ELOOP_ERRNO {
-                        fail Error { code: ELOOP_ERRNO, msg: "refusing to export symlink directory '$raw_src_path'" }
-                    }
-                    fail errno_error("openat(src_dir, $raw_src_path)", e)
-                }
-            }
             let _ = Linux.mkdir(cdest, 0o755) catch {
-                e => {
-                    close_quiet(sdir_fd)
-                    fail errno_error("mkdir($dest_path)", e)
-                }
+                e => fail errno_error("mkdir($dest_path)", e)
             }
             let ddir_fd = Linux.open(cdest, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
-                e => {
-                    close_quiet(sdir_fd)
-                    fail errno_error("open(dst_dir, $dest_path)", e)
-                }
+                e => fail errno_error("open(dst_dir, $dest_path)", e)
             }
             report.dirs_created = 1
-            let cres = try export_dirfd_recursive(sdir_fd, ddir_fd, raw_src_path, mut report)
+            let cres = try export_dirfd_recursive(src_fd, ddir_fd, raw_src_path, mut report)
             close_quiet(ddir_fd)
-            close_quiet(sdir_fd)
             if cres is .Err(err) {
                 fail err
             }
