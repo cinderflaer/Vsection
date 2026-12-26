@@ -561,6 +561,12 @@ test "parse_user_spec valid forms and [system].user env_id invariance" {
     let nb = parse_user_spec("nobody")?
     assert nb.name == "nobody" && nb.uid == 65534 && nb.gid == 65534 && nb.home == "/home/nobody"
 
+    let r_full = parse_user_spec("root:0:0")?
+    assert r_full == default_root_user()
+
+    let nb_full = parse_user_spec("nobody:65534:65534")?
+    assert nb_full == nb
+
     let dev = parse_user_spec("dev")?
     assert dev.name == "dev" && dev.uid == 1000 && dev.gid == 1000 && dev.home == "/home/dev"
 
@@ -622,6 +628,10 @@ test "parse_user_spec rejects invalid inputs and overflow IDs" {
         "1000:",
         "dev:1000",
         "1000:dev",
+        "0:1000",
+        "root:1000:1000",
+        "root:0:1000",
+        "nobody:1000:1000",
         "a:b:c",
         "a:1:2:3",
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",

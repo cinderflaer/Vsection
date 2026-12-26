@@ -73,6 +73,8 @@ pub const SIGKILL: i32 = 9
 pub const SIGTERM: i32 = 15
 pub const F_SETFD: i32 = 2
 pub const FD_CLOEXEC: i32 = 1
+pub const LOCK_EX: i32 = 2
+pub const LOCK_UN: i32 = 8
 pub const POLLIN: i16 = 1
 
 pub const STAT_BUF_SIZE: u64 = 144
@@ -142,6 +144,7 @@ pub shareable extern service Linux {
     fn rmdir(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "rmdir"
     fn dup2(oldfd: i32, newfd: i32) -> i32 fails { std.os.Errno } = "dup2"
     fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32 fails { std.os.Errno } = "fcntl"
+    fn flock(fd: i32, op: i32) -> i32 fails { std.os.Errno } = "flock"
     fn ioctl_fd(fd: i32, req: std.ffi.CULong, arg_fd: i32) -> i32 fails { std.os.Errno } = "ioctl"
     fn copy_file_range(
         fd_in: i32,

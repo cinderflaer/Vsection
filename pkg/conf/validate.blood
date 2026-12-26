@@ -626,6 +626,9 @@ pub fn parse_user_spec(raw: str) -> UserSpec fails { Error } {
         if uid == 0 && gid == 0 {
             return default_root_user()
         }
+        if uid == 0 && gid != 0 {
+            fail v_err("invalid user spec '$raw': uid 0 cannot be paired with non-zero gid $gid")
+        }
         return UserSpec {
             name: "user$uid"
             uid: uid
@@ -641,6 +644,15 @@ pub fn parse_user_spec(raw: str) -> UserSpec fails { Error } {
         }
         let uid = parse_user_id_u32(parts[1], "uid")?
         let gid = parse_user_id_u32(parts[2], "gid")?
+        if uid == 0 && gid != 0 {
+            fail v_err("invalid user spec '$raw': uid 0 cannot be paired with non-zero gid $gid")
+        }
+        if name == "root" && (uid != 0 || gid != 0) {
+            fail v_err("invalid user spec '$raw': reserved username 'root' requires uid:gid 0:0")
+        }
+        if name == "nobody" && (uid != 65534 || gid != 65534) {
+            fail v_err("invalid user spec '$raw': reserved username 'nobody' requires uid:gid 65534:65534")
+        }
         let home = if uid == 0 && name == "root" {
             "/root"
         } else {

@@ -45,21 +45,99 @@ priv fn has_etc_entry(content: str, name: str) -> bool {
     false
 }
 
-priv fn ensure_etc_line_nofollow(path: str, name: str, entry: str) needs { Linux } fails { Error } {
-    let existing = ""
+priv fn open_dir_nofollow(parent_fd: i32, name: str) -> i32 needs { Linux } fails { Error } {
     provide { std.mem.Arena } {
-        let cpath = cstr_or_err(path)?
-        let rfd_res = try Linux.open(cpath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0)
-        if rfd_res is .Ok(rfd) {
-            existing = read_all_fd(rfd, 1048576) catch {
+        let cname = cstr_or_err(name)?
+        Linux.openat(parent_fd, cname, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+            e => fail errno_error("openat($name)", e)
+        }
+    }
+}
+
+priv fn ensure_dir_chain_nofollow(abs_path: str, mode: u32) needs { Linux } fails { Error } {
+    if abs_path.is_empty() || !abs_path.starts_with("/") || abs_path == "/" {
+        return
+    }
+    let dir_fd = Linux.open(c"/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+        e => fail errno_error("open(/)", e)
+    }
+    let segs = abs_path.split("/")
+    for seg in segs {
+        if seg.is_empty() {
+            continue
+        }
+        if seg == "." || seg == ".." {
+            close_quiet(dir_fd)
+            fail Error { code: -1, msg: "invalid path segment '$seg' in '$abs_path'" }
+        }
+        provide { std.mem.Arena } {
+            let cseg = cstr_or_err(seg) catch {
                 err => {
-                    close_quiet(rfd)
+                    close_quiet(dir_fd)
                     fail err
                 }
             }
-            close_quiet(rfd)
+            let mk_res = try Linux.mkdirat(dir_fd, cseg, mode)
+            if mk_res is .Err(e) {
+                if e.code != std.os.EEXIST {
+                    close_quiet(dir_fd)
+                    fail errno_error("mkdirat($seg)", e)
+                }
+                let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+                let _ = Linux.fstatat(dir_fd, cseg, mut st, AT_SYMLINK_NOFOLLOW) catch {
+                    se => {
+                        close_quiet(dir_fd)
+                        fail errno_error("fstatat($seg)", se)
+                    }
+                }
+                if (read_u32_le(st, STAT_MODE_OFF) & S_IFMT) != S_IFDIR {
+                    close_quiet(dir_fd)
+                    fail Error { code: std.os.ELOOP, msg: "refusing non-directory/symlink path component '$seg' in '$abs_path'" }
+                }
+            }
+            let next_fd = Linux.openat(dir_fd, cseg, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+                oe => {
+                    close_quiet(dir_fd)
+                    fail errno_error("openat($seg)", oe)
+                }
+            }
+            close_quiet(dir_fd)
+            dir_fd = next_fd
         }
     }
+    close_quiet(dir_fd)
+}
+
+priv fn ensure_etc_line_nofollow(filename: str, name: str, entry: str) needs { Linux } fails { Error } {
+    let root_fd = Linux.open(c"/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+        e => fail errno_error("open(/)", e)
+    }
+    let etc_fd = open_dir_nofollow(root_fd, "etc") catch {
+        err => {
+            close_quiet(root_fd)
+            fail err
+        }
+    }
+    close_quiet(root_fd)
+    defer close_quiet(etc_fd)
+
+    let fd: i32 = -1
+    provide { std.mem.Arena } {
+        let cfile = cstr_or_err(filename)?
+        fd = Linux.openat(etc_fd, cfile, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_APPEND, 0o644) catch {
+            e => fail errno_error("openat(/etc/$filename)", e)
+        }
+    }
+    defer close_quiet(fd)
+
+    let _ = Linux.flock(fd, LOCK_EX) catch {
+        e => fail errno_error("flock(LOCK_EX /etc/$filename)", e)
+    }
+    defer {
+        let _ = Linux.flock(fd, LOCK_UN) catch { std.os.Errno { .. } => 0i32 }
+    }
+
+    let existing = read_all_fd(fd, 1048576)?
     if has_etc_entry(existing, name) {
         return
     }
@@ -68,14 +146,7 @@ priv fn ensure_etc_line_nofollow(path: str, name: str, entry: str) needs { Linux
     } else {
         entry.clone()
     }
-    provide { std.mem.Arena } {
-        let cpath = cstr_or_err(path)?
-        let wfd = Linux.open(cpath, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_APPEND, 0o644) catch {
-            e => fail errno_error("open($path)", e)
-        }
-        defer close_quiet(wfd)
-        write_all_fd(wfd, std.bytes.of_str(to_write))?
-    }
+    write_all_fd(fd, std.bytes.of_str(to_write))?
 }
 
 priv fn setup_nested_nonroot_user(req: ExecRequest) needs { Linux } fails { Error } {
@@ -87,18 +158,22 @@ priv fn setup_nested_nonroot_user(req: ExecRequest) needs { Linux } fails { Erro
         "/bin/sh"
     }
 
-    ensure_etc_line_nofollow(
-        "/etc/passwd",
-        uname,
-        "$uname:x:${req.user_uid}:${req.user_gid}:$uname:$uhome:$shell\n",
-    )?
-    ensure_etc_line_nofollow(
-        "/etc/group",
-        uname,
-        "$uname:x:${req.user_gid}:\n",
-    )?
+    if uname != "root" && uname != "nobody" && req.user_uid != 0 && req.user_uid != 65534 {
+        ensure_etc_line_nofollow(
+            "passwd",
+            uname,
+            "$uname:x:${req.user_uid}:${req.user_gid}:$uname:$uhome:$shell\n",
+        )?
+    }
+    if uname != "root" && uname != "nobody" && req.user_gid != 0 && req.user_gid != 65534 {
+        ensure_etc_line_nofollow(
+            "group",
+            uname,
+            "$uname:x:${req.user_gid}:\n",
+        )?
+    }
     if !uhome.is_empty() && uhome != "/" {
-        mkdir_p(uhome, 0o755)?
+        ensure_dir_chain_nofollow(uhome, 0o755)?
     }
 
     let _ = Linux.unshare(CLONE_NEWUSER) catch {

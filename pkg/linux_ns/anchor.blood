@@ -255,9 +255,8 @@ priv fn seed_upper_dirs(upper: str, cfg: AnchorConfig) needs { Linux } fails { E
     let is_nonroot = cfg.user_uid != 0 || cfg.user_gid != 0
     let uname = if cfg.user_name.is_empty() { "root" } else { cfg.user_name.clone() }
     let uhome = if cfg.user_home.is_empty() { "/root" } else { cfg.user_home.clone() }
-    let nobody_home = if is_nonroot && uname == "nobody" { uhome.clone() } else { "/nonexistent" }
 
-    let passwd_txt = "root:x:0:0:root:/root:$shell\nnobody:x:65534:65534:Nobody:$nobody_home:/bin/false\n"
+    let passwd_txt = "root:x:0:0:root:/root:$shell\nnobody:x:65534:65534:Nobody:/home/nobody:/bin/false\n"
     if is_nonroot && uname != "root" && uname != "nobody" {
         passwd_txt.push("$uname:x:${cfg.user_uid}:${cfg.user_gid}:$uname:$uhome:$shell\n")
     }

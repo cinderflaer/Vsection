@@ -50,6 +50,7 @@ Package {
             "rmdir"
             "dup2"
             "fcntl"
+            "flock"
             "ioctl"
             "copy_file_range"
         ]
