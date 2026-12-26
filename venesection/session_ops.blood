@@ -122,9 +122,12 @@ priv fn copy_into_work(src_raw: str, work_dir: str, home: str) needs { std.sys.F
 }
 
 priv fn clone_into_work(clone_url: str, work_dir: str) needs { std.sys.Process } fails { CliError } {
+    if clone_url.starts_with("-") {
+        fail usage_err("invalid --clone URL '$clone_url': must not start with '-'")
+    }
     let cmd = std.sys.Command {
         program: "git"
-        args: ["clone", clone_url.clone(), work_dir.clone()]
+        args: ["clone", "--", clone_url.clone(), work_dir.clone()]
         cwd: ""
         env: .None
         stdout: .Capture

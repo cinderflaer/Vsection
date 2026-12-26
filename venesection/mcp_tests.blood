@@ -315,6 +315,14 @@ test "mcp rejects invalid params and flag injection with -32602" {
     assert (try build_spec_from_json("venesection_up", r#"{"network":"bridge"}"#)).is_err()
     assert (try build_spec_from_json("venesection_up", r#"{"pids_max":0}"#)).is_err()
     assert (try build_spec_from_json("venesection_ls", r#"{"extra":1}"#)).is_err()
+    assert (try build_spec_from_json("venesection_up", r#"{"clone":"--upload-pack=touch /tmp/pwn"}"#)).is_err()
+    assert_error_code(
+        mcp_handle_line_with(
+            std.bytes.of_str(r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"venesection_run","arguments":{"command":["true"],"clone":"--upload-pack=touch /tmp/pwn"}}}"#).view_of(),
+        ) { s => stub_run_ok(s) },
+        -32602,
+        "11",
+    )
 }
 
 test "mcp output truncation preserves utf8 boundary" {

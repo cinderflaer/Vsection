@@ -576,7 +576,7 @@ priv fn push_up_or_run_arg(
         return (true, host_cwd)
     }
     if key == "clone" {
-        let v = expect_str_value(val, key, false)?
+        let v = expect_non_flag_path(val, key)?
         argv.push("--clone")
         argv.push(v)
         return (true, host_cwd)
