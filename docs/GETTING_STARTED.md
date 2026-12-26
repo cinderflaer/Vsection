@@ -10,6 +10,64 @@
 
 ## Build & Install
 
+### Nix Flake (`packages.default`)
+
+Build and install directly from the flake (100% offline inside the Nix sandbox; reseals `std-store` for the sandbox compiler and resolves `pkg/toml` from the pinned Blood `v0.0.23` source):
+
+```sh
+nix build github:cinderflaer/venesection#default
+./result/bin/venesection --version
+
+# Or run directly
+nix run github:cinderflaer/venesection -- --version
+```
+
+### NixOS Module (`nixosModules.default`)
+
+```nix
+# flake.nix
+{
+  inputs.venesection.url = "github:cinderflaer/venesection";
+  # ...
+  modules = [
+    venesection.nixosModules.default
+    {
+      programs.venesection = {
+        enable = true;
+        autoPrune = {
+          enable = true; # installs system-wide systemd user timer for `cache prune`
+          interval = "daily";
+        };
+      };
+    }
+  ];
+}
+```
+
+### Home Manager Module (`homeManagerModules.default`)
+
+```nix
+# home.nix (with venesection.homeManagerModules.default imported)
+programs.venesection = {
+  enable = true;
+  defaultConfig = ''
+    [sandbox]
+    net = true
+  '';
+  autoPrune = {
+    enable = true; # default true on Linux; runs `venesection cache prune`
+    interval = "daily";
+    randomizedDelaySec = "15m";
+    persistent = true;
+  };
+  # Optional overrides exported via home.sessionVariables and systemd Environment=
+  # environment.stateDir = "/path/to/state";
+  # environment.cacheDir = "/path/to/cache";
+};
+```
+
+### Build from Source (`nix develop`)
+
 ```sh
 git clone https://github.com/cinderflaer/venesection.git
 cd venesection

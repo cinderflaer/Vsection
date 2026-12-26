@@ -43,6 +43,11 @@ down wipe (2,000 files)      ████████████████░
 ### Build & Install
 
 ```sh
+# Install / build via Nix flake (offline sandbox build, packages.default + apps.default)
+nix build github:cinderflaer/venesection#default
+./result/bin/venesection --version
+
+# Or build from source in nix develop
 git clone https://github.com/cinderflaer/venesection.git
 cd venesection
 nix develop -c sh -c '
@@ -56,6 +61,8 @@ nix develop -c sh -c '
 mkdir -p "$HOME/.local/bin"
 install -m 755 target/venesection "$HOME/.local/bin/venesection"
 ```
+
+NixOS and Home Manager users can import `nixosModules.default` or `homeManagerModules.default` (with optional `programs.venesection.autoPrune` systemd user timer for `venesection cache prune`) — see [`/docs/GETTING_STARTED.md`](/docs/GETTING_STARTED.md).
 
 ### Zero-Config Throwaway Testing ("Check Out This App & Test It")
 
