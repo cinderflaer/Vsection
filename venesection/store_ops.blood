@@ -2,6 +2,8 @@ namespace venesection
 
 pub const ROOTFS_DEFAULT_TTL_SECS: i64 = 2592000
 pub const HYDRA_CACHE_TTL_SECS: u64 = 86400
+pub const MAX_STORE_ITEM_BYTES: u64 = 1073741824
+pub const FHS_LINK_MAX_DEPTH: u32 = 32
 
 pub fn write_stdout(text: str) needs { std.sys.Stdio } fails { CliError } {
     std.sys.Stdio.write_out(std.bytes.of_str(text).view_of()) catch {
@@ -37,16 +39,32 @@ pub fn store_basename(store_path: str) -> str fails { CliError } {
     store_path[11..store_path.len()].clone()
 }
 
-priv fn curl_download_to_file(url: str, dst_path: str, accept_json: bool) -> Option<u32> needs { std.sys.Process } fails { CliError } {
-    // Uses curl -sSL with HTTP status capture; returns .Some(status) when HTTP succeeded in connecting,
-    // or fails CliError on transport errors.
+priv fn curl_download_to_file(
+    url: str,
+    dst_path: str,
+    accept_json: bool,
+    max_bytes: u64,
+) -> Option<u32> needs { std.sys.Process } fails { CliError } {
+    if !url.starts_with("https://") {
+        fail cli_err("refusing non-HTTPS URL: '$url'")
+    }
     let args: Vec<str> = [
         "-sSL",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--max-time",
+        "120",
         "--retry",
         "2",
         "--retry-delay",
         "1",
     ]
+    if max_bytes > 0 {
+        args.push("--max-filesize")
+        args.push("$max_bytes")
+    }
     if accept_json {
         args.push("-H")
         args.push("Accept: application/json")
@@ -98,7 +116,7 @@ priv fn curl_fetch_text(url: str, cache_dir: str, label: str) -> Option<str> nee
     let tmp = std.path.join(cache_dir, ".tmp-$label-$pid")
     defer remove_if_present(tmp)
 
-    let status_opt = curl_download_to_file(url, tmp, label.starts_with("hydra-"))?
+    let status_opt = curl_download_to_file(url, tmp, label.starts_with("hydra-"), 16777216)?
     let status = status_opt ?? 0u32
     if status == 404 {
         return .None
@@ -185,12 +203,21 @@ priv fn fetch_verified_narinfo(
     if cached_opt is .Some(raw) {
         let info_res = try store.parse_narinfo(raw)
         if info_res is .Ok(info) {
-            let sig_ok = store.verify_narinfo_sig(
-                info,
-                store.CACHE_NIXOS_ORG_KEY_NAME,
-                store.CACHE_NIXOS_ORG_PUBKEY_B64,
-            ) catch {
-                store.Error { .. } => false
+            let hash_res = try store.store_path_hash(info.store_path)
+            let hash_ok = match hash_res {
+                .Ok(got_hash) => got_hash == hash
+                .Err(_) => false
+            }
+            let sig_ok = if hash_ok {
+                store.verify_narinfo_sig(
+                    info,
+                    store.CACHE_NIXOS_ORG_KEY_NAME,
+                    store.CACHE_NIXOS_ORG_PUBKEY_B64,
+                ) catch {
+                    store.Error { .. } => false
+                }
+            } else {
+                false
             }
             if sig_ok {
                 return info
@@ -205,6 +232,12 @@ priv fn fetch_verified_narinfo(
     }
     let info = store.parse_narinfo(raw) catch {
         e => fail cli_err("invalid narinfo from '$url': ${e.msg}")
+    }
+    let got_hash = store.store_path_hash(info.store_path) catch {
+        e => fail cli_err("invalid store path in narinfo from '$url': ${e.msg}")
+    }
+    if got_hash != hash {
+        fail cli_err("narinfo store path hash mismatch for '$hash' (got '$got_hash')")
     }
     let sig_ok = store.verify_narinfo_sig(
         info,
@@ -406,7 +439,36 @@ pub fn resolve_system_lock(
     }
 }
 
-priv fn decompress_nar_external(program: str, src_path: str) -> Vec<u8> needs { std.sys.Process } fails { CliError } {
+priv fn validate_locked_store_item(item: conf.LockedStoreItem) fails { CliError } {
+    if !store.is_valid_store_path(item.path) {
+        fail cli_err("invalid store path in system.lock: '${item.path}'")
+    }
+    if !store.is_valid_nar_url(item.url) {
+        fail cli_err("invalid NAR URL in system.lock for '${item.path}': '${item.url}'")
+    }
+    let comp = item.compression
+    if comp != "none" && comp != "zstd" && comp != "xz" && comp != "bzip2" {
+        fail cli_err("unsupported compression '$comp' in system.lock for '${item.path}'")
+    }
+    let _ = store.parse_sha256_hash(item.file_hash) catch {
+        e => fail cli_err("invalid file_hash in system.lock for '${item.path}': ${e.msg}")
+    }
+    let _ = store.parse_sha256_hash(item.nar_hash) catch {
+        e => fail cli_err("invalid nar_hash in system.lock for '${item.path}': ${e.msg}")
+    }
+    if item.file_size > MAX_STORE_ITEM_BYTES {
+        fail cli_err("file_size ${item.file_size} exceeds 1 GiB limit for '${item.path}'")
+    }
+    if item.nar_size > MAX_STORE_ITEM_BYTES {
+        fail cli_err("nar_size ${item.nar_size} exceeds 1 GiB limit for '${item.path}'")
+    }
+}
+
+priv fn decompress_nar_external(
+    program: str,
+    src_path: str,
+    max_out: u64,
+) -> Vec<u8> needs { std.sys.Process } fails { CliError } {
     let cmd = std.sys.Command {
         program: program.clone()
         args: ["-dc", "--", src_path.clone()]
@@ -416,19 +478,57 @@ priv fn decompress_nar_external(program: str, src_path: str) -> Vec<u8> needs { 
         stderr: .Capture
         timeout_ns: 0
     }
-    let out = std.sys.Process.run_status(cmd) catch {
-        e => fail cli_err("failed to execute '$program': ${e.kind}")
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Capture
+        stderr: .Null
+        own_group: false
+        reset_sigpipe: true
+        detached: false
     }
-    match out.status {
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        e => fail cli_err("failed to spawn '$program': ${e.kind}")
+    }
+    let out = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let read_err: Option<CliError> = .None
+    while true {
+        chunk.clear()
+        let n_res = try child.read_stdout_some(mut chunk)
+        match n_res {
+            .Ok(n) => {
+                if n == 0 {
+                    break
+                }
+                if out.len() + n > max_out {
+                    read_err = .Some(cli_err("$program output exceeded expected size ($max_out bytes) for '$src_path'"))
+                    break
+                }
+                out.push_bytes(chunk.view_of())
+            }
+            .Err(e) => {
+                read_err = .Some(cli_err("failed reading '$program' stdout for '$src_path': ${e.kind}"))
+                break
+            }
+        }
+    }
+    if read_err is .Some(err) {
+        child.abort()
+        fail err
+    }
+    let exit = child.wait() catch {
+        e => fail cli_err("failed waiting for '$program': ${e.kind}")
+    }
+    match exit {
         .Code { code } => {
             if code != 0 {
-                fail cli_err("$program failed (exit $code) decompressing '$src_path': ${out.stderr.trim()}")
+                fail cli_err("$program failed (exit $code) decompressing '$src_path'")
             }
         }
         .Signal { number } => fail cli_err("$program killed by signal $number decompressing '$src_path'")
         .Unknown => fail cli_err("$program exited with unknown status decompressing '$src_path'")
     }
-    std.bytes.of_str(out.stdout)
+    std.bytes.Bytes.into_vec(move out)
 }
 
 priv fn decompress_nar_file(
@@ -450,10 +550,10 @@ priv fn decompress_nar_file(
         }
     }
     if item.compression == "xz" {
-        return decompress_nar_external("xz", compressed_path)?
+        return decompress_nar_external("xz", compressed_path, item.nar_size)?
     }
     if item.compression == "bzip2" {
-        return decompress_nar_external("bzip2", compressed_path)?
+        return decompress_nar_external("bzip2", compressed_path, item.nar_size)?
     }
     fail cli_err("unsupported NAR compression '${item.compression}' for '${item.path}'")
 }
@@ -520,6 +620,7 @@ pub fn ensure_store_materialized(
     let pid = std.sys.Process.pid()
 
     for item in closure.items {
+        validate_locked_store_item(item)?
         let base = store_basename(item.path)?
         let dst = state.store_item_path(layout, base)
         let dst_kind = linux_ns.stat_path_kind(dst) catch { linux_ns.Error { .. } => 0u8 }
@@ -558,7 +659,7 @@ pub fn ensure_store_materialized(
         if !copied_from_host {
             let dl_tmp = std.path.join(sdir, ".dl-$base-$pid")
             let dl_url = "https://cache.nixos.org/${item.url}"
-            let status_opt = curl_download_to_file(dl_url, dl_tmp, false) catch {
+            let status_opt = curl_download_to_file(dl_url, dl_tmp, false, item.file_size) catch {
                 e => {
                     remove_if_present(dl_tmp)
                     fail e
@@ -575,6 +676,10 @@ pub fn ensure_store_materialized(
                     remove_if_present(dl_tmp)
                     fail cli_err("failed reading downloaded NAR '$dl_tmp': ${e.kind}")
                 }
+            }
+            if compressed_bytes.len() != item.file_size {
+                remove_if_present(dl_tmp)
+                fail cli_err("downloaded NAR size mismatch for '${item.path}' (got ${compressed_bytes.len()}, expected ${item.file_size})")
             }
             let hash_res = try verify_sha256_matches(compressed_bytes.view_of(), item.file_hash, "compressed NAR ${item.path}")
             if hash_res is .Err(e) {
@@ -624,7 +729,11 @@ priv fn link_tree_into_fhs(
     host_src_dir: str,
     guest_src_dir: str,
     dst_dir: str,
+    depth: u32,
 ) needs { std.sys.Fs, linux_ns.Linux } fails { CliError } {
+    if depth > FHS_LINK_MAX_DEPTH {
+        return
+    }
     let kind = linux_ns.stat_path_kind(host_src_dir) catch { linux_ns.Error { .. } => 0u8 }
     if kind != 1 {
         return
@@ -650,7 +759,10 @@ priv fn link_tree_into_fhs(
                     }
                 }
             } else if dst_kind == 1 {
-                link_tree_into_fhs(src_child_host, src_child_guest, dst_child)?
+                let src_child_kind = linux_ns.stat_path_kind(src_child_host) catch { linux_ns.Error { .. } => 0u8 }
+                if src_child_kind == 1 {
+                    link_tree_into_fhs(src_child_host, src_child_guest, dst_child, depth + 1)?
+                }
             } else if dst_kind == 3 {
                 // Existing symlink collides with a directory: skip first-wins.
                 continue
@@ -670,12 +782,23 @@ priv fn link_tree_into_fhs(
 }
 
 priv fn link_first_existing_lib(
+    layout: state.Layout,
     rootfs_stage: str,
     glibc_guest: str,
     rel_target: str,
     lib_names: [str],
 ) needs { linux_ns.Linux } {
+    let base_res = try store_basename(glibc_guest)
+    let .Ok(glibc_base) = base_res else {
+        return
+    }
+    let host_glibc = state.store_item_path(layout, glibc_base)
     for lib_name in lib_names {
+        let host_lib = std.path.join(std.path.join(host_glibc, "lib"), lib_name)
+        let host_kind = linux_ns.stat_path_kind(host_lib) catch { linux_ns.Error { .. } => 0u8 }
+        if host_kind == 0 {
+            continue
+        }
         let dst = std.path.join(rootfs_stage, rel_target)
         let target = "$glibc_guest/lib/$lib_name"
         let dst_kind = linux_ns.stat_path_kind(dst) catch { linux_ns.Error { .. } => 0u8 }
@@ -724,12 +847,12 @@ priv fn assemble_fhs_rootfs(
     for pkg_path in closure.root_packages {
         let base = store_basename(pkg_path)?
         let host_pkg = state.store_item_path(layout, base)
-        link_tree_into_fhs(std.path.join(host_pkg, "bin"), "$pkg_path/bin", std.path.join(stage_dir, "bin"))?
-        link_tree_into_fhs(std.path.join(host_pkg, "bin"), "$pkg_path/bin", std.path.join(stage_dir, "usr/bin"))?
-        link_tree_into_fhs(std.path.join(host_pkg, "sbin"), "$pkg_path/sbin", std.path.join(stage_dir, "sbin"))?
-        link_tree_into_fhs(std.path.join(host_pkg, "sbin"), "$pkg_path/sbin", std.path.join(stage_dir, "usr/sbin"))?
-        link_tree_into_fhs(std.path.join(host_pkg, "lib"), "$pkg_path/lib", std.path.join(stage_dir, "lib"))?
-        link_tree_into_fhs(std.path.join(host_pkg, "lib"), "$pkg_path/lib", std.path.join(stage_dir, "usr/lib"))?
+        link_tree_into_fhs(std.path.join(host_pkg, "bin"), "$pkg_path/bin", std.path.join(stage_dir, "bin"), 0)?
+        link_tree_into_fhs(std.path.join(host_pkg, "bin"), "$pkg_path/bin", std.path.join(stage_dir, "usr/bin"), 0)?
+        link_tree_into_fhs(std.path.join(host_pkg, "sbin"), "$pkg_path/sbin", std.path.join(stage_dir, "sbin"), 0)?
+        link_tree_into_fhs(std.path.join(host_pkg, "sbin"), "$pkg_path/sbin", std.path.join(stage_dir, "usr/sbin"), 0)?
+        link_tree_into_fhs(std.path.join(host_pkg, "lib"), "$pkg_path/lib", std.path.join(stage_dir, "lib"), 0)?
+        link_tree_into_fhs(std.path.join(host_pkg, "lib"), "$pkg_path/lib", std.path.join(stage_dir, "usr/lib"), 0)?
     }
 
     // Essential FHS links: /bin/sh, /usr/bin/env, dynamic linker, CA certificates.
@@ -754,9 +877,9 @@ priv fn assemble_fhs_rootfs(
         } else {
             "ld-linux-x86-64.so.2"
         }
-        link_first_existing_lib(stage_dir, closure.glibc_path, linker.primary, [ld_name.clone()])
+        link_first_existing_lib(layout, stage_dir, closure.glibc_path, linker.primary, [ld_name.clone()])
         if linker.fallback != linker.primary {
-            link_first_existing_lib(stage_dir, closure.glibc_path, linker.fallback, [ld_name])
+            link_first_existing_lib(layout, stage_dir, closure.glibc_path, linker.fallback, [ld_name])
         }
     }
     if !closure.cacert_path.is_empty() {

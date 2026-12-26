@@ -187,10 +187,49 @@ priv struct WorktreeSetup {
     pub git_common_dir: str
 }
 
+priv fn path_is_same_or_under(path: str, prefix: str) -> bool {
+    if path == prefix {
+        return true
+    }
+    if prefix.is_empty() || prefix == "/" {
+        return false
+    }
+    let norm_prefix = if prefix.ends_with("/") { prefix[0..prefix.len() - 1].clone() } else { prefix.clone() }
+    path.len() > norm_prefix.len() && path.starts_with(norm_prefix) && path.byte(norm_prefix.len()) == '/'
+}
+
+priv fn validate_worktree_git_common_dir(git_common_dir: str, guest_workdir: str) fails { CliError } {
+    if git_common_dir.is_empty() || !git_common_dir.starts_with("/") {
+        fail cli_err("invalid git common dir '$git_common_dir'")
+    }
+    if git_common_dir == "/" || git_common_dir == "/tmp" || git_common_dir == "/run" {
+        fail cli_err("refusing unsafe --worktree git common dir '$git_common_dir'")
+    }
+    let protected: Vec<str> = [
+        "/proc",
+        "/dev",
+        "/sys",
+        "/nix",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/usr",
+        "/etc",
+        guest_workdir.clone(),
+    ]
+    for p in protected {
+        if path_is_same_or_under(git_common_dir, p) {
+            fail cli_err("refusing --worktree git common dir '$git_common_dir' (overlaps protected guest path '$p')")
+        }
+    }
+}
+
 priv fn setup_worktree_into_work(
     repo_raw: str,
     branch_opt: Option<str>,
     work_dir: str,
+    guest_workdir: str,
     home: str,
 ) -> WorktreeSetup needs { std.sys.Fs, std.sys.Process } fails { CliError } {
     if repo_raw.is_empty() || repo_raw.starts_with("-") {
@@ -214,6 +253,7 @@ priv fn setup_worktree_into_work(
     if git_common_dir.is_empty() {
         fail cli_err("'$repo_abs' is not a git repository")
     }
+    validate_worktree_git_common_dir(git_common_dir, guest_workdir)?
     let wt_args: Vec<str> = ["worktree", "add"]
     if branch_opt is .Some(b) {
         wt_args.push("-b")
@@ -505,6 +545,17 @@ pub fn rollback_wipe_dir(path: str) needs { linux_ns.Linux } {
     if res is .Err(_) {
         return
     }
+}
+
+priv fn rollback_work_and_dir(
+    worktree_repo: str,
+    work_dir: str,
+    sdir: str,
+) needs { std.sys.Process, linux_ns.Linux } {
+    if !worktree_repo.is_empty() {
+        detach_worktree_best_effort(worktree_repo, work_dir)
+    }
+    rollback_wipe_dir(sdir)
 }
 
 priv fn rollback_destroy_session(layout: state.Layout, rec: state.SessionRecord) needs { std.sys.Process, linux_ns.Linux } {
@@ -1036,7 +1087,7 @@ pub fn create_session(
         }
     }
     if opts.worktree_path is .Some(wt_repo) {
-        let wt = setup_worktree_into_work(wt_repo, opts.branch, work_dir, home) catch {
+        let wt = setup_worktree_into_work(wt_repo, opts.branch, work_dir, cfg.workdir, home) catch {
             e => {
                 rollback_wipe_dir(sdir)
                 fail e
@@ -1073,13 +1124,13 @@ pub fn create_session(
     if cfg.mode == "nspawn" {
         let prereqs = preflight_nspawn() catch {
             e => {
-                rollback_wipe_dir(sdir)
+                rollback_work_and_dir(worktree_repo, work_dir, sdir)
                 fail e
             }
         }
         let user_spec = conf.parse_user_spec(cfg.user) catch {
             e => {
-                rollback_wipe_dir(sdir)
+                rollback_work_and_dir(worktree_repo, work_dir, sdir)
                 fail cli_err("invalid system.user '${cfg.user}': ${e.msg}")
             }
         }
@@ -1117,7 +1168,7 @@ pub fn create_session(
             helper_pids: []
             helper_start_ticks: []
             vm_qmp_sock: ""
-            worktree_repo: worktree_repo
+            worktree_repo: worktree_repo.clone()
         }
         let guest_env = build_guest_env(rec, user_spec)
         let nspawn_spec = linux_ns.NspawnSpec {
@@ -1138,14 +1189,14 @@ pub fn create_session(
         }
         linux_ns.validate_nspawn_paths(nspawn_spec) catch {
             e => {
-                rollback_wipe_dir(sdir)
+                rollback_work_and_dir(worktree_repo, work_dir, sdir)
                 fail cli_err(e.msg)
             }
         }
         let argv = linux_ns.build_nspawn_argv(nspawn_spec)
         let handle = linux_ns.spawn_daemon_command(prereqs.bin, argv, host_env_passthrough(), .None) catch {
             e => {
-                rollback_wipe_dir(sdir)
+                rollback_work_and_dir(worktree_repo, work_dir, sdir)
                 fail cli_err("failed to start systemd-nspawn session: ${e.msg}")
             }
         }
@@ -1163,13 +1214,13 @@ pub fn create_session(
     if cfg.mode == "vm" {
         let prereqs = preflight_vm(cfg.vm) catch {
             e => {
-                rollback_wipe_dir(sdir)
+                rollback_work_and_dir(worktree_repo, work_dir, sdir)
                 fail e
             }
         }
         let user_spec = conf.parse_user_spec(cfg.user) catch {
             e => {
-                rollback_wipe_dir(sdir)
+                rollback_work_and_dir(worktree_repo, work_dir, sdir)
                 fail cli_err("invalid system.user '${cfg.user}': ${e.msg}")
             }
         }
@@ -1216,7 +1267,7 @@ pub fn create_session(
             let vh = linux_ns.spawn_daemon_command(prereqs.virtiofsd_bin, vargv, host_env, .None) catch {
                 e => {
                     stop_helpers_best_effort(helper_pids, helper_ticks)
-                    rollback_wipe_dir(sdir)
+                    rollback_work_and_dir(worktree_repo, work_dir, sdir)
                     fail cli_err("failed to start virtiofsd for share '${s.tag}': ${e.msg}")
                 }
             }
@@ -1224,7 +1275,7 @@ pub fn create_session(
             helper_ticks.push(vh.start_ticks)
             if !linux_ns.wait_for_file_exists(s.sock_path, 5000) {
                 stop_helpers_best_effort(helper_pids, helper_ticks)
-                rollback_wipe_dir(sdir)
+                rollback_work_and_dir(worktree_repo, work_dir, sdir)
                 fail cli_err("virtiofsd for share '${s.tag}' did not create socket '${s.sock_path}'")
             }
         }
@@ -1234,7 +1285,7 @@ pub fn create_session(
         linux_ns.validate_qemu_cmdline_params(cfg.hostname, cfg.workdir) catch {
             e => {
                 stop_helpers_best_effort(helper_pids, helper_ticks)
-                rollback_wipe_dir(sdir)
+                rollback_work_and_dir(worktree_repo, work_dir, sdir)
                 fail cli_err(e.msg)
             }
         }
@@ -1255,7 +1306,7 @@ pub fn create_session(
         let qhandle = linux_ns.spawn_daemon_command(prereqs.qemu_bin, qargv, host_env, .Some(console_log)) catch {
             e => {
                 stop_helpers_best_effort(helper_pids, helper_ticks)
-                rollback_wipe_dir(sdir)
+                rollback_work_and_dir(worktree_repo, work_dir, sdir)
                 fail cli_err("failed to start QEMU microVM: ${e.msg}")
             }
         }
@@ -1315,7 +1366,7 @@ pub fn create_session(
         let psock = state.session_proxy_sock_path(layout, session_id)
         let ph = linux_ns.spawn_allowlist_proxy(psock, cfg.network_allow) catch {
             e => {
-                rollback_wipe_dir(sdir)
+                rollback_work_and_dir(worktree_repo, work_dir, sdir)
                 fail cli_err("failed to start allowlist proxy: ${e.msg}")
             }
         }
@@ -1334,7 +1385,7 @@ pub fn create_session(
                     linux_ns.stop_proxy(ppid, pticks)
                 }
             }
-            rollback_wipe_dir(sdir)
+            rollback_work_and_dir(worktree_repo, work_dir, sdir)
             fail cli_err("invalid system.user '${cfg.user}': ${e.msg}")
         }
     }
@@ -1380,7 +1431,7 @@ pub fn create_session(
                     linux_ns.stop_proxy(ppid, pticks)
                 }
             }
-            rollback_wipe_dir(sdir)
+            rollback_work_and_dir(worktree_repo, work_dir, sdir)
             fail e
         }
     }
@@ -1397,7 +1448,7 @@ pub fn create_session(
             if !cgroup_path.is_empty() {
                 linux_ns.remove_cgroup_best_effort(cgroup_path)
             }
-            rollback_wipe_dir(sdir)
+            rollback_work_and_dir(worktree_repo, work_dir, sdir)
             fail e
         }
     }
@@ -1940,7 +1991,7 @@ pub fn cmd_run(
             copy_into_work(cp_src, work_dir, home)?
         }
         if opts.up.worktree_path is .Some(wt_repo) {
-            let wt = setup_worktree_into_work(wt_repo, opts.up.branch, work_dir, home)?
+            let wt = setup_worktree_into_work(wt_repo, opts.up.branch, work_dir, cfg.workdir, home)?
             worktree_repo = wt.repo_abs
             bind_mounts.push(linux_ns.BindMount {
                 host_path: wt.git_common_dir.clone()
