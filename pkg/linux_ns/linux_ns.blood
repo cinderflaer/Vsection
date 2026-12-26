@@ -19,6 +19,7 @@ pub struct AnchorConfig {
     pub workdir_host: str
     pub workdir_guest: str
     pub hostname: str
+    pub shell: str
     pub network: bool
     pub gui: bool
     pub wayland_host_sock: Option<str>

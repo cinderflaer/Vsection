@@ -133,12 +133,30 @@ test "live rootless namespace anchor, overlayfs, pivot_root, setns, and shutdown
             })
         }
 
+        // B1 regression: mount a file from /dev/shm (nosuid,nodev tmpfs) read-only and verify EROFS.
+        let shm_probe = "/dev/shm/venesection-ro-probe-${Linux.getpid()}.txt"
+        let has_shm = stat_path_kind("/dev/shm")? == 1
+        if has_shm {
+            write_test_file(shm_probe, "host-ro-original")?
+            mounts.push(BindMount {
+                host_path: shm_probe.clone()
+                guest_path: "/mnt/shm_ro.txt"
+                read_only: true
+            })
+        }
+        defer {
+            if has_shm {
+                let _ = try wipe_dir_safe(shm_probe)
+            }
+        }
+
         let cfg = AnchorConfig {
             session_dir: session_dir.clone()
             rootfs_path: rootfs
             workdir_host: work_dir.clone()
             workdir_guest: "/work"
             hostname: "venesection-smoke"
+            shell: "/bin/sh"
             network: true
             gui: false
             wayland_host_sock: .None
@@ -209,6 +227,37 @@ test "live rootless namespace anchor, overlayfs, pivot_root, setns, and shutdown
             assert guest_wrote == "from-guest"
             // Guest overlay write landed in session upper/, not lowerdir rootfs
             assert stat_path_kind(std.path.join(session_dir, "upper/etc/overlay_test.txt"))? == 2
+
+            // M1 regression: per-session /etc/{hosts,passwd,profile} reflect hostname and shell
+            let etc_check = join_and_exec(ExecRequest {
+                anchor_pid: handle.pid
+                anchor_start_ticks: handle.start_ticks
+                network: true
+                workdir: "/work"
+                program: "/bin/sh"
+                args: [
+                    "-c",
+                    "grep -q venesection-smoke /etc/hosts && grep -q '^root:.*:/bin/sh$' /etc/passwd && grep -q 'root@venesection-smoke:' /etc/profile",
+                ]
+                env: ["PATH=/bin", "HOME=/root", "USER=root"]
+            })?
+            assert etc_check == 0
+
+            // B1 regression: writing to RO /dev/shm bind mount MUST fail (EROFS) and leave host untouched
+            if has_shm {
+                let ro_write_code = join_and_exec(ExecRequest {
+                    anchor_pid: handle.pid
+                    anchor_start_ticks: handle.start_ticks
+                    network: true
+                    workdir: "/work"
+                    program: "/bin/sh"
+                    args: ["-c", "echo PWNED > /mnt/shm_ro.txt 2>/dev/null"]
+                    env: ["PATH=/bin", "HOME=/root", "USER=root"]
+                })?
+                assert ro_write_code != 0
+                let shm_after = read_file_fd_text(shm_probe)?
+                assert shm_after == "host-ro-original"
+            }
         }
 
         // Graceful shutdown via anchor.sock
@@ -218,5 +267,33 @@ test "live rootless namespace anchor, overlayfs, pivot_root, setns, and shutdown
         // Wipe session cleanly
         wipe_dir_safe(session_dir)?
         assert stat_path_kind(session_dir)? == 0
+    }
+}
+
+test "run_anchor_main writes ERR to ready_fd on early failure" {
+    provide { Linux } {
+        let fds = Vec.filled<i32>(2, -1)
+        let _ = Linux.pipe(mut fds) catch { e => fail errno_error("pipe", e) }
+        defer close_quiet(fds[0])
+
+        let long_dir = "/tmp/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let cfg = AnchorConfig {
+            session_dir: long_dir.clone()
+            rootfs_path: "/tmp"
+            workdir_host: "/tmp"
+            workdir_guest: "/work"
+            hostname: "test"
+            shell: "/bin/sh"
+            network: true
+            gui: false
+            wayland_host_sock: .None
+            caches: []
+            mounts: []
+        }
+        let res = try run_anchor_main(long_dir, cfg, fds[1])
+        assert res.is_err()
+        let line = read_all_fd(fds[0], 1024)?
+        assert line.starts_with("ERR:")
+        assert line.contains("too long")
     }
 }

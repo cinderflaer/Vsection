@@ -1,5 +1,72 @@
 namespace linux_ns
 
+priv fn unescape_mountinfo_path(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let len = raw.len()
+    let i: u64 = 0
+    while i < len {
+        let b = raw.byte(i)
+        if b == 92u8 && i + 3 < len {
+            let d1 = raw.byte(i + 1)
+            let d2 = raw.byte(i + 2)
+            let d3 = raw.byte(i + 3)
+            if d1 >= 48u8 && d1 <= 55u8 && d2 >= 48u8 && d2 <= 55u8 && d3 >= 48u8 && d3 <= 55u8 {
+                let val = ((d1 - 48u8).to_u32() << 6) | ((d2 - 48u8).to_u32() << 3) | (d3 - 48u8).to_u32()
+                out.push_byte(val.to_u8())
+                i += 4
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() catch { std.Malformed { .. } => raw.clone() }
+}
+
+priv fn parse_mount_opts_flags(opts: str) -> u64 {
+    let flags: u64 = 0
+    for opt in opts.split(",") {
+        if opt == "nosuid" {
+            flags = flags | MS_NOSUID
+        } else if opt == "nodev" {
+            flags = flags | MS_NODEV
+        } else if opt == "noexec" {
+            flags = flags | MS_NOEXEC
+        } else if opt == "noatime" {
+            flags = flags | MS_NOATIME
+        } else if opt == "nodiratime" {
+            flags = flags | MS_NODIRATIME
+        } else if opt == "relatime" {
+            flags = flags | MS_RELATIME
+        } else if opt == "strictatime" {
+            flags = flags | MS_STRICTATIME
+        }
+    }
+    flags
+}
+
+priv fn query_mount_flags(dst: str) -> u64 needs { Linux } fails { Error } {
+    let target = std.path.normalize(dst)
+    let text = read_file_fd_text_max("/proc/self/mountinfo", 1048576)?
+    let found = false
+    let flags: u64 = 0
+    for line in text.lines() {
+        let parts = line.split(" ")
+        if parts.len() < 6 {
+            continue
+        }
+        let mp = unescape_mountinfo_path(parts[4])
+        if mp == target {
+            flags = parse_mount_opts_flags(parts[5])
+            found = true
+        }
+    }
+    if !found {
+        fail Error { code: std.os.ENOENT, msg: "mountpoint not found in /proc/self/mountinfo: $target" }
+    }
+    flags
+}
+
 priv fn bind_mount_impl(src: str, dst: str, recursive: bool, read_only: bool) needs { Linux } fails { Error } {
     provide { std.mem.Arena } {
         let csrc = cstr_or_err(src)?
@@ -9,26 +76,10 @@ priv fn bind_mount_impl(src: str, dst: str, recursive: bool, read_only: bool) ne
             e => fail errno_error("bind_mount($src -> $dst)", e)
         }
         if read_only {
-            let ro_flags = base_flags | MS_REMOUNT | MS_RDONLY
-            let res = try Linux.mount(.None, cdst, .None, std.ffi.CULong.from_u64(ro_flags), .None)
-            if res.is_err() {
-                // In unprivileged user namespaces, kernel requires preserving locked flags (nodev/nosuid/relatime/noatime).
-                let fallback1 = try Linux.mount(
-                    .None,
-                    cdst,
-                    .None,
-                    std.ffi.CULong.from_u64(ro_flags | MS_NOSUID | MS_NODEV | MS_RELATIME),
-                    .None,
-                )
-                if fallback1.is_err() {
-                    let _ = Linux.mount(
-                        .None,
-                        cdst,
-                        .None,
-                        std.ffi.CULong.from_u64(ro_flags | MS_NOSUID | MS_NODEV | MS_NOATIME),
-                        .None,
-                    ) catch { std.os.Errno { .. } => 0i32 }
-                }
+            let existing_flags = query_mount_flags(dst)?
+            let ro_flags = base_flags | MS_REMOUNT | MS_RDONLY | existing_flags
+            let _ = Linux.mount(.None, cdst, .None, std.ffi.CULong.from_u64(ro_flags), .None) catch {
+                e => fail errno_error("remount_ro($dst)", e)
             }
         }
     }
@@ -143,6 +194,26 @@ priv fn seed_upper_dirs(upper: str, cfg: AnchorConfig) needs { Linux } fails { E
     for rel in base_dirs {
         mkdir_p(std.path.join(upper, rel), 0o755)?
     }
+
+    // Write per-session /etc/{hosts,passwd,profile} into upper/etc/ so shared rootfs stays generic.
+    let host = if cfg.hostname.is_empty() { "venesection" } else { cfg.hostname.clone() }
+    let shell = if cfg.shell.is_empty() { "/bin/bash" } else { cfg.shell.clone() }
+    write_file_create(
+        std.path.join(upper, "etc/hosts"),
+        "127.0.0.1 localhost $host\n::1 localhost $host\n",
+        0o644,
+    )?
+    write_file_create(
+        std.path.join(upper, "etc/passwd"),
+        "root:x:0:0:root:/root:$shell\nnobody:x:65534:65534:Nobody:/nonexistent:/bin/false\n",
+        0o644,
+    )?
+    write_file_create(
+        std.path.join(upper, "etc/profile"),
+        "export PATH=\"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"\nexport HOME=\"/root\"\nexport USER=\"root\"\nexport SSL_CERT_FILE=\"/etc/ssl/certs/ca-certificates.crt\"\nexport PS1=\"root@$host:\\w# \"\n",
+        0o644,
+    )?
+
     mkdir_p(join_guest(upper, cfg.workdir_guest), 0o755)?
     for c in cfg.caches {
         mkdir_p(join_guest(upper, c.guest_path), 0o755)?
@@ -337,7 +408,7 @@ priv fn anchor_control_loop(sock_fd: i32) needs { Linux } {
     }
 }
 
-pub fn run_anchor_main(session_dir: str, config: AnchorConfig, ready_fd: i32) -> u8 needs { Linux } fails { Error } {
+priv fn run_anchor_main_inner(session_dir: str, config: AnchorConfig, ready_fd: i32) -> u8 needs { Linux } fails { Error } {
     let host_uid = Linux.getuid()
     let host_gid = Linux.getgid()
 
@@ -459,11 +530,20 @@ pub fn run_anchor_main(session_dir: str, config: AnchorConfig, ready_fd: i32) ->
     } else {
         "anchor PID-1 setup failed: $reply"
     }
-    if ready_fd >= 0 {
-        let _ = try_write_all_fd(ready_fd, std.bytes.of_str("ERR:$err_detail\n"))
-        close_quiet(ready_fd)
-    }
     fail Error { code: -1, msg: err_detail }
+}
+
+pub fn run_anchor_main(session_dir: str, config: AnchorConfig, ready_fd: i32) -> u8 needs { Linux } fails { Error } {
+    run_anchor_main_inner(session_dir, config, ready_fd) catch {
+        err => {
+            if ready_fd >= 0 {
+                let msg = err.msg
+                let _ = try_write_all_fd(ready_fd, std.bytes.of_str("ERR:$msg\n"))
+                close_quiet(ready_fd)
+            }
+            fail err
+        }
+    }
 }
 
 priv fn parse_anchor_ready_line(line: str) -> AnchorHandle fails { Error } {

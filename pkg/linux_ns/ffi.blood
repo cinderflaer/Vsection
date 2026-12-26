@@ -16,7 +16,9 @@ pub const MS_BIND: u64 = 0x1000
 pub const MS_REC: u64 = 0x4000
 pub const MS_PRIVATE: u64 = 0x40000
 pub const MS_NOATIME: u64 = 0x400
+pub const MS_NODIRATIME: u64 = 0x800
 pub const MS_RELATIME: u64 = 0x200000
+pub const MS_STRICTATIME: u64 = 0x1000000
 
 pub const MNT_DETACH: i32 = 2
 pub const SYS_PIVOT_ROOT: i64 = 155
@@ -207,14 +209,30 @@ priv fn read_all_fd(fd: i32, max_bytes: u64) -> str needs { Linux } fails { Erro
     }
 }
 
-priv fn read_file_fd_text(path: str) -> str needs { Linux } fails { Error } {
+priv fn read_file_fd_text_max(path: str, max_bytes: u64) -> str needs { Linux } fails { Error } {
     provide { std.mem.Arena } {
         let cpath = cstr_or_err(path)?
         let fd = Linux.open(cpath, O_RDONLY | O_CLOEXEC, 0) catch {
             e => fail errno_error("open($path)", e)
         }
         defer close_quiet(fd)
-        read_all_fd(fd, 65536)?
+        read_all_fd(fd, max_bytes)?
+    }
+}
+
+priv fn read_file_fd_text(path: str) -> str needs { Linux } fails { Error } {
+    read_file_fd_text_max(path, 65536)?
+}
+
+priv fn write_file_create(path: str, content: str, mode: u32) needs { Linux } fails { Error } {
+    provide { std.mem.Arena } {
+        let cpath = cstr_or_err(path)?
+        let fd = Linux.open(cpath, O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, mode) catch {
+            e => fail errno_error("open($path)", e)
+        }
+        defer close_quiet(fd)
+        let bytes = std.bytes.of_str(content)
+        write_all_fd(fd, bytes)?
     }
 }
 
