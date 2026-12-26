@@ -650,11 +650,16 @@ priv fn push_len_str(mut b: std.bytes.Bytes, s: str) {
     b.push_byte(0)
 }
 
+@derive(Copy)
+pub struct ScratchOptions {
+    pub network: bool
+    pub gui: bool
+}
+
 pub fn scratch_config(
     channel: str,
     extra_apps: Vec<str>,
-    network: bool,
-    gui: bool,
+    options: ScratchOptions,
 ) -> SystemConf fails { Error } {
     let eff_channel = if channel.is_empty() { "26.05" } else { channel.clone() }
     validate_channel(eff_channel)?
@@ -674,10 +679,10 @@ pub fn scratch_config(
         workdir: "/work",
         user: "root",
         mode: "ns",
-        network,
-        network_mode: if network { "host" } else { "none" },
+        network: options.network,
+        network_mode: if options.network { "host" } else { "none" },
         network_allow: [],
-        gui,
+        gui: options.gui,
         base: "linux-fhs",
         env: [],
         on_create: [],

@@ -1,0 +1,133 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-linux
+            arch: x86_64
+            runner: ubuntu-24.04
+            blood_archive: blood-0.0.23-linux-x86_64.tar.gz
+            blood_sha256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+          - target: aarch64-linux
+            arch: aarch64
+            runner: ubuntu-24.04-arm
+            blood_archive: blood-0.0.23-linux-arm64.tar.gz
+            blood_sha256: d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld git curl ca-certificates
+
+      - name: Install Blood 0.0.23 (SHA-256 verified)
+        env:
+          BLOOD_ARCHIVE: ${{ matrix.blood_archive }}
+          BLOOD_SHA256: ${{ matrix.blood_sha256 }}
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          url="https://github.com/anomalyco/blood/releases/download/v0.0.23/${BLOOD_ARCHIVE}"
+          curl -fsSL "$url" -o "$tmp/$BLOOD_ARCHIVE"
+          echo "${BLOOD_SHA256}  ${tmp}/${BLOOD_ARCHIVE}" | sha256sum -c -
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "$tmp/$BLOOD_ARCHIVE" -C "$HOME/.local/blood"
+          test -x "$HOME/.local/blood/blood"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+
+      - name: Fetch, check, lint, and unit-test
+        env:
+          BLOOD_CC: clang
+        run: |
+          set -euo pipefail
+          blood --version
+          blood pkg fetch
+          blood check
+          blood lint
+          blood test pkg/conf pkg/store pkg/state --show-output
+
+      - name: Build release binary
+        env:
+          BLOOD_CC: clang
+        run: |
+          set -euo pipefail
+          mkdir -p target
+          blood build venesection.main --release --opt 3 -o target/venesection
+          ./target/venesection --version
+
+      - name: Package release tarball and checksum
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME:-dev}"
+          if [[ "$tag" != v* ]]; then
+            tag="v0.0.1"
+          fi
+          archive="venesection-${tag}-linux-${ARCH}.tar.gz"
+          mkdir -p dist/pkg
+          install -m 755 target/venesection dist/pkg/venesection
+          install -m 644 LICENSE dist/pkg/LICENSE
+          install -m 644 README.md dist/pkg/README.md
+          install -m 644 CHANGELOG.md dist/pkg/CHANGELOG.md
+          tar -C dist/pkg -czf "dist/${archive}" venesection LICENSE README.md CHANGELOG.md
+          (
+            cd dist
+            sha256sum "$archive" > "${archive}.sha256"
+            cat "${archive}.sha256"
+          )
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: venesection-${{ matrix.arch }}
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Merge SHA256SUMS.txt and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd dist
+          cat *.tar.gz.sha256 | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release create "${GITHUB_REF_NAME}" \
+            *.tar.gz \
+            SHA256SUMS.txt \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes

@@ -9,7 +9,7 @@
 
 Venesection is a reproducible, rootless, disposable Linux FHS workspace runner written in **100% Pure Blood (`v0.0.23`)** with **zero Nix requirement**. Instead of letting coding agents or ad-hoc experiments pile up caches, stray packages, and scratch folders on your host machine, Venesection resolves a simple app list in `system.conf`, fetches Ed25519-verified binary packages directly from `cache.nixos.org` via its own pure-Blood `pkg/store` client, exposes `<session>/work/` directly to host agents and MCP servers with zero UID friction, gives you `uid 0` (`root`) inside, and wipes 100% of the session on teardown while preserving configured persistent caches on their TTLs. The repository holds only `.blood` source files (`5` packages, `35` source/test `.blood` files, `41` total `.blood` files, `0` `.c`/`.h` files, `0` `std.Unsafe`).
 
-> **Status:** Active `v0.1.1` release build (`90/90` unit & live rootless E2E tests, self-hosting inside its own zero-Nix [`/system.conf`](/system.conf), GitHub Actions CI matrix in [`/.github/workflows/ci.yml`](/.github/workflows/ci.yml)).
+> **Status:** Initial `v0.0.1` release (`91/91` unit & live rootless E2E tests, self-hosting inside its own zero-Nix [`/system.conf`](/system.conf), GitHub Actions CI matrix in [`/.github/workflows/ci.yml`](/.github/workflows/ci.yml) and release pipeline in [`/.github/workflows/release.yml`](/.github/workflows/release.yml)).
 
 ## Quick Start
 
@@ -88,8 +88,10 @@ venesection cache ls
 
 ### Build & Install
 
+Prebuilt SHA-256-verified tarballs for `x86_64-linux` and `aarch64-linux` are published on [GitHub Releases](https://github.com/cinderflaer/venesection/releases) for `v0.0.1` (see [`/docs/GETTING_STARTED.md`](/docs/GETTING_STARTED.md#install-prebuilt-release-binary-v001) for the copy-paste install snippet).
+
 ```sh
-# Build from source on any Linux distro (requires Blood 0.0.23, clang, lld, curl)
+# Or build from source on any Linux distro (requires Blood 0.0.23, clang, lld, curl)
 git clone https://github.com/cinderflaer/venesection.git
 cd venesection
 blood check &&
@@ -127,21 +129,20 @@ Optional NixOS and Home Manager packaging (`packages.default`, `nixosModules.def
   cp -r agy-plugin "$HOME/.gemini/config/plugins/venesection"
   ```
 
-## Verified Benchmarks (`v0.1.1`)
+## Verified Benchmarks (`v0.0.1`)
 
 Full breakdown and reproducible harness: [`/docs/BENCHMARKS.md`](/docs/BENCHMARKS.md).
 
-Host: Linux `7.3.10` x86-64 (AMD Ryzen 5 7600, 12 logical CPUs, Btrfs). Binary: `venesection 0.1.0` (`1.7 MB` / `1,767,184 B`, `--release --opt 3`, **`14.30 MB`** peak child RSS), 10-iteration medians comparing `v0.1.0` (`a5744df`) against `v0.1.1` optimizations (`pidfd_open` teardown, in-memory `spawn_anchor_direct`, Btrfs `FICLONE` CoW `--copy`, `*at` + `d_type` wipe, zero-alloc `mountinfo`, O(1) named-session lookup):
+Host: Linux `7.3.10` `x86_64` (AMD Ryzen 5 7600 6-Core Processor, Btrfs). Binary: `venesection 0.0.1` (`3,178,608 B` / `3.03 MiB`, `--release --opt 3`, **`15.72 MB`** peak child RSS), 10-iteration medians after 1 warmup iteration using isolated `VENESECTION_STATE_DIR` and `VENESECTION_CACHE_DIR` with [`/system.conf`](/system.conf) + [`/system.lock`](/system.lock) (`9` apps, `126` store items):
 
-| Operation | `v0.1.1` (Optimized) | `v0.1.0` (Baseline) | Result |
-| :--- | :--- | :--- | :--- |
-| **Warm `build`** (cached rootfs hit) | **`0.98 ms`** (`min 0.85 ms`) | `1.08 ms` | **`1.10x faster`** (sub-ms) |
-| **Warm `up`** (userns + overlayfs + pivot_root) | **`4.28 ms`** (`min 4.09 ms`) | `8.25 ms` | **`1.93x faster`** |
-| **Warm `exec`** (`setns` + `fork` + `/bin/true`) | **`2.10 ms`** (`min 1.97 ms`) | `2.18 ms` | **`1.04x faster`** (O(1) lookup) |
-| **Warm `down`** (`pidfd_open` stop + full wipe) | **`5.39 ms`** (`min 4.57 ms`) | `27.59 ms` | **`5.12x faster`** |
-| **Warm `run`** (full spawn + exec + wipe) | **`9.81 ms`** (`min 9.19 ms`) | `~38.0 ms` | **`3.87x faster`** (sub-10 ms) |
-| **`up --copy`** (`2,000` files, Btrfs `FICLONE`) | **`66.91 ms`** (`min 64.48 ms`) | `145.03 ms` | **`2.17x faster`** (0 extra blocks) |
-| **`down` wipe** (`2,000` files, `d_type` + `unlinkat`) | **`50.64 ms`** (`min 49.74 ms`) | `77.61 ms` | **`1.53x faster`** |
+| Operation | Median | Min | Max |
+| :--- | ---: | ---: | ---: |
+| **Cold `build --frozen`** (first rootfs assembly) | **`780.31 ms`** | — | — |
+| **Warm `build --frozen`** (cached rootfs hit) | **`1.42 ms`** | `1.22 ms` | `1.65 ms` |
+| **Warm `up --frozen`** (userns + overlayfs + pivot_root) | **`14.13 ms`** | `13.39 ms` | `14.94 ms` |
+| **Warm `exec`** (`setns` + `fork` + `/bin/true`) | **`2.27 ms`** | `2.02 ms` | `2.50 ms` |
+| **Warm `down`** (`pidfd_open` stop + full wipe) | **`5.54 ms`** | `5.13 ms` | `6.05 ms` |
+| **Warm `run --frozen`** (full spawn + exec + wipe) | **`20.44 ms`** | `19.47 ms` | `23.15 ms` |
 
 ## Architecture
 
@@ -177,7 +178,8 @@ Verified end-to-end across Linux distributions (`Ubuntu 24.04.5 LTS`, `Debian 13
 - [`/docs/ARCHITECTURE.md`](/docs/ARCHITECTURE.md) - Pure-Blood workspace layout, `pkg/store` client, namespace anchor lifecycle, `--worktree` trust boundary, and security invariants
 - [`/docs/CLI_REFERENCE.md`](/docs/CLI_REFERENCE.md) - Complete CLI subcommands (`add`, `remove`, `search`, `update`, `lock`, `build --frozen`, `--worktree`, `mcp`), aliases, flags, and environment variables
 - [`/docs/SYSTEM_CONF.md`](/docs/SYSTEM_CONF.md) - Flat app-list `system.conf` schema, friendly aliases & `@version` tags, auto-managed `system.lock`, `allow_hosts`, `[limits]`, `[vm]`, `[[cache]]`, and `[[mount]]`
-- [`/docs/BENCHMARKS.md`](/docs/BENCHMARKS.md) - Verified `v0.1.1` vs `v0.1.0` benchmarks, memory/binary footprint, and optimization methodology
+- [`/docs/BENCHMARKS.md`](/docs/BENCHMARKS.md) - Verified `v0.0.1` benchmarks, memory/binary footprint, and reproducible methodology
+- [`/CHANGELOG.md`](/CHANGELOG.md) - Release notes for `v0.0.1`
 - [`/ROADMAP.md`](/ROADMAP.md) - List of what is still missing
 - [`/AGENTS.md`](/AGENTS.md) - Repository map and verification gates for coding agents
 - [`/LICENSE`](/LICENSE) - MIT License

@@ -29,7 +29,7 @@
 | `venesection cache rm <SCOPE/NAME>` | — | Delete one non-active cache (`shared/<name>` or `project/<proj>/<name>`) |
 | `venesection cache clear --yes` | — | Delete all non-active persistent caches |
 | `venesection mcp [--stdio]` | — | Run native Pure-Blood MCP server (JSON-RPC 2.0 NDJSON over stdio; **16 tools**: `venesection_up`, `venesection_exec`, `venesection_run`, `venesection_down`, `venesection_ls`, `venesection_path`, `venesection_diff`, `venesection_export`, `venesection_snapshot`, `venesection_reset`, `venesection_cache_ls`, `venesection_cache_prune`, `venesection_add`, `venesection_remove`, `venesection_search`, `venesection_update`) |
-| `venesection --version` | `-V`, `version` | Print version (`venesection 0.1.0`) |
+| `venesection --version` | `-V`, `version` | Print version (`venesection 0.0.1`) |
 | `venesection --help` | `-h`, `help` | Print top-level usage |
 
 ## `up` and `run` Options

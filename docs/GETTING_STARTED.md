@@ -8,6 +8,27 @@
 
 > **Ubuntu 24.04+ AppArmor note:** Ubuntu restricts unprivileged user namespaces by default (`kernel.apparmor_restrict_unprivileged_userns=1`). Venesection detects this and reports an actionable message; either add an AppArmor profile permitting `userns` for `venesection` or run `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`.
 
+## Install Prebuilt Release Binary (`v0.0.1`)
+
+Download a SHA-256-verified tarball for `x86_64-linux` or `aarch64-linux` from [GitHub Releases](https://github.com/cinderflaer/venesection/releases):
+
+```sh
+ver=v0.0.1
+arch=$(uname -m)   # x86_64 or aarch64
+archive="venesection-${ver}-linux-${arch}.tar.gz"
+base="https://github.com/cinderflaer/venesection/releases/download/${ver}"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+(cd "$tmp" && grep "  ${archive}\$" SHA256SUMS.txt | sha256sum -c -)
+tar -xzf "${tmp}/${archive}" -C "$tmp"
+mkdir -p "$HOME/.local/bin"
+install -m 755 "${tmp}/venesection" "$HOME/.local/bin/venesection"
+venesection --version
+```
+
 ## Build from Source
 
 ```sh

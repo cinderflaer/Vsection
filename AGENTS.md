@@ -15,7 +15,6 @@ Venesection is a **100% Pure Blood `v0.0.23`** repository (`5` packages, `35` so
 | Self-hosting workspace config & lockfile | [`/system.conf`](/system.conf), [`/system.lock`](/system.lock) |
 | Optional Nix Blood `v0.0.23` devShell / packaging flake | [`/flake.nix`](/flake.nix) |
 | Antigravity plugin bundle | [`/agy-plugin/`](/agy-plugin/plugin.json) |
-| Design spec & implementation plan | [`/docs/superpowers/`](/docs/superpowers/specs/2026-12-26-venesection-design.md) |
 
 ## Environment & Build
 

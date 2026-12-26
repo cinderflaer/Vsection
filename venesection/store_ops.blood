@@ -326,16 +326,26 @@ pub fn resolve_system_lock(
                 root_packages.push(p.clone())
             }
         }
-        if spec.attr == "bashInteractive" && !chosen.is_empty() {
-            bash_path = chosen[0].clone()
-        } else if spec.attr == "coreutils" && !chosen.is_empty() {
-            coreutils_path = chosen[0].clone()
-        } else if spec.attr == "glibc" && !chosen.is_empty() {
-            glibc_path = chosen[0].clone()
-        } else if spec.attr == "cacert" && !chosen.is_empty() {
-            cacert_path = chosen[0].clone()
-        } else if spec.attr == "tzdata" && !chosen.is_empty() {
-            tzdata_path = chosen[0].clone()
+        if spec.attr == "bashInteractive" {
+            if store.select_primary_output(outputs, false) is .Some(p) {
+                bash_path = p
+            }
+        } else if spec.attr == "coreutils" {
+            if store.select_primary_output(outputs, false) is .Some(p) {
+                coreutils_path = p
+            }
+        } else if spec.attr == "glibc" {
+            if store.select_primary_output(outputs, true) is .Some(p) {
+                glibc_path = p
+            }
+        } else if spec.attr == "cacert" {
+            if store.select_primary_output(outputs, true) is .Some(p) {
+                cacert_path = p
+            }
+        } else if spec.attr == "tzdata" {
+            if store.select_primary_output(outputs, true) is .Some(p) {
+                tzdata_path = p
+            }
         }
     }
 
@@ -600,7 +610,10 @@ priv fn unpack_nar_into(
 priv fn cleanup_tmp_item(path: str) needs { linux_ns.Linux } {
     let kind = linux_ns.stat_path_kind(path) catch { linux_ns.Error { .. } => 0u8 }
     if kind == 1 {
-        let _ = try linux_ns.wipe_dir_safe(path)
+        let res = try linux_ns.wipe_dir_safe(path)
+        if res is .Err(_) {
+            return
+        }
     } else if kind != 0 {
         // File or symlink: wipe_dir_safe handles dirs, remove via unlink isn't exposed directly;
         // use std.sys.Fs inside caller where needed.
@@ -634,7 +647,7 @@ pub fn ensure_store_materialized(
         let tmp_dst = std.path.join(sdir, ".tmp-$base-$pid")
         let tmp_kind = linux_ns.stat_path_kind(tmp_dst) catch { linux_ns.Error { .. } => 0u8 }
         if tmp_kind == 1 {
-            let _ = try linux_ns.wipe_dir_safe(tmp_dst)
+            cleanup_tmp_item(tmp_dst)
         } else if tmp_kind != 0 {
             remove_if_present(tmp_dst)
         }
@@ -781,32 +794,56 @@ priv fn link_tree_into_fhs(
     }
 }
 
-priv fn link_first_existing_lib(
+priv fn try_link_lib_from_pkg(
     layout: state.Layout,
     rootfs_stage: str,
-    glibc_guest: str,
+    pkg_guest: str,
     rel_target: str,
     lib_names: [str],
-) needs { linux_ns.Linux } {
-    let base_res = try store_basename(glibc_guest)
-    let .Ok(glibc_base) = base_res else {
-        return
-    }
-    let host_glibc = state.store_item_path(layout, glibc_base)
+) -> bool needs { linux_ns.Linux } fails { CliError } {
+    let pkg_base = store_basename(pkg_guest)?
+    let host_pkg = state.store_item_path(layout, pkg_base)
     for lib_name in lib_names {
-        let host_lib = std.path.join(std.path.join(host_glibc, "lib"), lib_name)
+        let host_lib = std.path.join(std.path.join(host_pkg, "lib"), lib_name)
         let host_kind = linux_ns.stat_path_kind(host_lib) catch { linux_ns.Error { .. } => 0u8 }
         if host_kind == 0 {
             continue
         }
         let dst = std.path.join(rootfs_stage, rel_target)
-        let target = "$glibc_guest/lib/$lib_name"
+        let target = "$pkg_guest/lib/$lib_name"
         let dst_kind = linux_ns.stat_path_kind(dst) catch { linux_ns.Error { .. } => 0u8 }
         if dst_kind == 0 {
-            let _ = try linux_ns.symlink_path(target, dst)
+            linux_ns.symlink_path(target, dst) catch {
+                e => fail cli_err("failed symlinking dynamic linker '$dst' -> '$target': ${e.msg}")
+            }
         }
-        return
+        return true
     }
+    false
+}
+
+priv fn link_first_existing_lib(
+    layout: state.Layout,
+    rootfs_stage: str,
+    glibc_guest: str,
+    root_packages: Vec<str>,
+    rel_target: str,
+    lib_names: [str],
+) needs { linux_ns.Linux } fails { CliError } {
+    if !glibc_guest.is_empty() {
+        if try_link_lib_from_pkg(layout, rootfs_stage, glibc_guest, rel_target, lib_names)? {
+            return
+        }
+    }
+    for pkg_path in root_packages {
+        if pkg_path == glibc_guest {
+            continue
+        }
+        if try_link_lib_from_pkg(layout, rootfs_stage, pkg_path, rel_target, lib_names)? {
+            return
+        }
+    }
+    fail cli_err("failed to locate dynamic linker for '$rel_target' in glibc or root packages")
 }
 
 priv fn assemble_fhs_rootfs(
@@ -859,16 +896,22 @@ priv fn assemble_fhs_rootfs(
     if !closure.bash_path.is_empty() {
         let sh_dst = std.path.join(stage_dir, "bin/sh")
         if (linux_ns.stat_path_kind(sh_dst) catch { linux_ns.Error { .. } => 0u8 }) == 0 {
-            let _ = try linux_ns.symlink_path("${closure.bash_path}/bin/bash", sh_dst)
+            let sh_src = "${closure.bash_path}/bin/bash"
+            linux_ns.symlink_path(sh_src, sh_dst) catch {
+                e => fail cli_err("failed symlinking '/bin/sh' -> '$sh_src': ${e.msg}")
+            }
         }
     }
     if !closure.coreutils_path.is_empty() {
         let env_dst = std.path.join(stage_dir, "usr/bin/env")
         if (linux_ns.stat_path_kind(env_dst) catch { linux_ns.Error { .. } => 0u8 }) == 0 {
-            let _ = try linux_ns.symlink_path("${closure.coreutils_path}/bin/env", env_dst)
+            let env_src = "${closure.coreutils_path}/bin/env"
+            linux_ns.symlink_path(env_src, env_dst) catch {
+                e => fail cli_err("failed symlinking '/usr/bin/env' -> '$env_src': ${e.msg}")
+            }
         }
     }
-    if !closure.glibc_path.is_empty() {
+    if !closure.glibc_path.is_empty() || !closure.root_packages.is_empty() {
         let linker = store.dynamic_linker_paths(host_system) catch {
             e => fail cli_err(e.msg)
         }
@@ -877,9 +920,9 @@ priv fn assemble_fhs_rootfs(
         } else {
             "ld-linux-x86-64.so.2"
         }
-        link_first_existing_lib(layout, stage_dir, closure.glibc_path, linker.primary, [ld_name.clone()])
+        link_first_existing_lib(layout, stage_dir, closure.glibc_path, closure.root_packages, linker.primary, [ld_name.clone()])?
         if linker.fallback != linker.primary {
-            link_first_existing_lib(layout, stage_dir, closure.glibc_path, linker.fallback, [ld_name])
+            link_first_existing_lib(layout, stage_dir, closure.glibc_path, closure.root_packages, linker.fallback, [ld_name])?
         }
     }
     if !closure.cacert_path.is_empty() {
@@ -887,10 +930,14 @@ priv fn assemble_fhs_rootfs(
         let ca_dst1 = std.path.join(stage_dir, "etc/ssl/certs/ca-bundle.crt")
         let ca_dst2 = std.path.join(stage_dir, "etc/ssl/certs/ca-certificates.crt")
         if (linux_ns.stat_path_kind(ca_dst1) catch { linux_ns.Error { .. } => 0u8 }) == 0 {
-            let _ = try linux_ns.symlink_path(ca_src, ca_dst1)
+            linux_ns.symlink_path(ca_src, ca_dst1) catch {
+                e => fail cli_err("failed symlinking '/etc/ssl/certs/ca-bundle.crt' -> '$ca_src': ${e.msg}")
+            }
         }
         if (linux_ns.stat_path_kind(ca_dst2) catch { linux_ns.Error { .. } => 0u8 }) == 0 {
-            let _ = try linux_ns.symlink_path(ca_src, ca_dst2)
+            linux_ns.symlink_path(ca_src, ca_dst2) catch {
+                e => fail cli_err("failed symlinking '/etc/ssl/certs/ca-certificates.crt' -> '$ca_src': ${e.msg}")
+            }
         }
     }
 
@@ -1025,7 +1072,7 @@ pub fn ensure_rootfs_built(
     let pid = std.sys.Process.pid()
     let stage = std.path.join(rootfs_root, ".tmp-$env_id-$pid")
     if (linux_ns.stat_path_kind(stage) catch { linux_ns.Error { .. } => 0u8 }) == 1 {
-        let _ = try linux_ns.wipe_dir_safe(stage)
+        cleanup_tmp_item(stage)
     }
     assemble_fhs_rootfs(layout, closure, host_system, stage) catch {
         e => {

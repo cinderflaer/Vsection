@@ -43,9 +43,9 @@
     ],
     "bash_path": "/nix/store/9g53s4a9kv7k5xbfjhyaxjymgw62di6r-bash-interactive-5.3p9",
     "coreutils_path": "/nix/store/p7ip75rls2g87d1yy4568djpa244c7ww-coreutils-9.11",
-    "glibc_path": "/nix/store/63q6d44vsh55d3scq8fg5lrbyxwc5x13-glibc-2.42-103-bin",
+    "glibc_path": "/nix/store/pagq7gjgxqbi09g0091x2cxwq2kwxyx8-glibc-2.42-103",
     "cacert_path": "/nix/store/p8b33l9rs2y8cyak38q5vvfnc8nfi3gv-nss-cacert-3.131.1",
-    "tzdata_path": "/nix/store/43gd1mj1c2gm0zaapi9fj7g1n4h5z8c0-tzdata-2026f-bin",
+    "tzdata_path": "/nix/store/jyxqrqac17bajsr0irn9cbkq0grg733l-tzdata-2026f",
     "items": [
       {
         "path": "/nix/store/08dv67w585sm3qpmnl8nr78j6xfi03fz-jq-1.8.2",

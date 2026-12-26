@@ -216,13 +216,13 @@ test "parse rejects invalid app specs" {
 }
 
 test "scratch_config and render_app_conf_toml round-trip" {
-    let sc = scratch_config("26.05", ["ripgrep", "jq"], true, false)?
+    let sc = scratch_config("26.05", ["ripgrep", "jq"], ScratchOptions { network: true, gui: false })?
     assert sc.name == "scratch"
     assert sc.channel == "26.05"
     assert sc.apps == ["git", "curl", "jq", "ripgrep"]
     assert sc.network
-    assert (try scratch_config("bad-channel", [], true, false)).is_err()
-    assert (try scratch_config("26.05", ["bad;cmd"], true, false)).is_err()
+    assert (try scratch_config("bad-channel", [], ScratchOptions { network: true, gui: false })).is_err()
+    assert (try scratch_config("26.05", ["bad;cmd"], ScratchOptions { network: true, gui: false })).is_err()
 
     let rendered = render_app_conf_toml("myproj", "26.05", ["git", "jq", "ripgrep"])
     let cfg = parse(rendered)?

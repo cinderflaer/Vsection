@@ -1505,7 +1505,7 @@ pub fn spawn_test_http_server(body: str) -> (AnchorHandle, u16) needs { Linux } 
             let conn_res = try Linux.accept(listen_fd, .None, .None)
             if conn_res is .Ok(conn) {
                 if conn >= 0 {
-                    let _ = try Linux.read(conn, mut req_buf, std.ffi.CSize.from_u64(req_len))
+                    let _ = Linux.read(conn, mut req_buf, std.ffi.CSize.from_u64(req_len)) catch { std.os.Errno { .. } => std.ffi.CSsize.from_i64(0) }
                     let _ = try_write_all_fd(conn, resp_bytes)
                     close_quiet(conn)
                 }

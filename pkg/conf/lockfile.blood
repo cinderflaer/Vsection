@@ -131,9 +131,14 @@ pub fn lock_matches_config(
 
 pub fn compute_env_id_from_closure(closure: LockedArchClosure, system: str) -> str {
     let buf = std.bytes.Bytes.new()
-    buf.push_str("venesection-closure-v2")
+    buf.push_str("venesection-closure-v3")
     buf.push_byte(0)
     push_len_str(mut buf, system)
+    push_len_str(mut buf, closure.bash_path)
+    push_len_str(mut buf, closure.coreutils_path)
+    push_len_str(mut buf, closure.glibc_path)
+    push_len_str(mut buf, closure.cacert_path)
+    push_len_str(mut buf, closure.tzdata_path)
 
     let roots = dedup_sort_strs(closure.root_packages)
     buf.push_u64_le(roots.len())

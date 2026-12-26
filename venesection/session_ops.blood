@@ -284,7 +284,10 @@ priv fn detach_worktree_best_effort(repo_path: str, work_dir: str) needs { std.s
         stderr: .Capture
         timeout_ns: 0
     }
-    let _ = try std.sys.Process.run_status(rm_cmd)
+    let rm_res = try std.sys.Process.run_status(rm_cmd)
+    if rm_res is .Err(_) {
+        // Best-effort cleanup when worktree is already detached or removed.
+    }
     let prune_cmd = std.sys.Command {
         program: "git"
         args: ["-C", repo_path.clone(), "worktree", "prune"]
@@ -294,7 +297,10 @@ priv fn detach_worktree_best_effort(repo_path: str, work_dir: str) needs { std.s
         stderr: .Capture
         timeout_ns: 0
     }
-    let _ = try std.sys.Process.run_status(prune_cmd)
+    let prune_res = try std.sys.Process.run_status(prune_cmd)
+    if prune_res is .Err(_) {
+        // Best-effort prune.
+    }
 }
 
 pub struct ResolvedConfig {
@@ -318,7 +324,7 @@ pub fn resolve_config_for_session(
     layout: state.Layout,
     opts: UpOptions,
     now: u64,
-) -> ResolvedConfig needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
+) -> ResolvedConfig needs { std.sys.Env, std.sys.Fs } fails { CliError } {
     let resolved = if opts.conf_path is .Some(p) {
         load_conf_file(p)?
     } else if (std.sys.Fs.exists("system.conf") catch { std.sys.IoError { .. } => false }) {
@@ -354,7 +360,7 @@ pub fn resolve_config_for_session(
         if loaded_default is .Some(r) {
             r
         } else {
-            let sc = conf.scratch_config("26.05", [], true, false) catch {
+            let sc = conf.scratch_config("26.05", [], conf.ScratchOptions { network: true, gui: false }) catch {
                 e => fail cli_err("failed creating scratch config: ${e.msg}")
             }
             ResolvedConfig { cfg: sc, conf_path: "" }
@@ -2467,16 +2473,28 @@ pub fn cmd_reset(
 
     if swap_res is .Err(err) {
         if installed_upper {
-            let _ = try linux_ns.rename_path(upper_dir, restore_upper)
+            let r = try linux_ns.rename_path(upper_dir, restore_upper)
+            if r is .Err(_) {
+                // Best-effort rollback: keep original error.
+            }
         }
         if moved_upper {
-            let _ = try linux_ns.rename_path(old_upper, upper_dir)
+            let r = try linux_ns.rename_path(old_upper, upper_dir)
+            if r is .Err(_) {
+                // Best-effort rollback: keep original error.
+            }
         }
         if installed_work {
-            let _ = try linux_ns.rename_path(work_dir, restore_work)
+            let r = try linux_ns.rename_path(work_dir, restore_work)
+            if r is .Err(_) {
+                // Best-effort rollback: keep original error.
+            }
         }
         if moved_work {
-            let _ = try linux_ns.rename_path(old_work, work_dir)
+            let r = try linux_ns.rename_path(old_work, work_dir)
+            if r is .Err(_) {
+                // Best-effort rollback: keep original error.
+            }
         }
         rollback_wipe_dir(restore_work)
         rollback_wipe_dir(restore_upper)

@@ -143,6 +143,19 @@ pub fn select_app_output_paths(outputs: HydraOutputs, prefer_lib_only: bool) -> 
     chosen
 }
 
+pub fn select_primary_output(outputs: HydraOutputs, prefer_out: bool) -> Option<str> {
+    if prefer_out {
+        if outputs.out_path is .Some(op) { return .Some(op.clone()) }
+        if outputs.lib_path is .Some(lp) { return .Some(lp.clone()) }
+        if outputs.bin_path is .Some(bp) { return .Some(bp.clone()) }
+        return .None
+    }
+    if outputs.bin_path is .Some(bp) { return .Some(bp.clone()) }
+    if outputs.out_path is .Some(op) { return .Some(op.clone()) }
+    if outputs.lib_path is .Some(lp) { return .Some(lp.clone()) }
+    .None
+}
+
 pub fn base_fhs_specs() -> Vec<BasePkgSpec> {
     [
         BasePkgSpec { attr: "bashInteractive", prefer_lib_only: false }

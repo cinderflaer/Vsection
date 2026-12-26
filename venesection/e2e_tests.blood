@@ -313,6 +313,23 @@ test "live e2e full suite against release binary" {
         let host_etc_touched = std.sys.Fs.exists("/etc/venesection-e2e-test") catch { std.sys.IoError { .. } => false }
         assert !host_etc_touched
 
+        // Dynamic linker & CA bundle must exist and be usable inside the zero-Nix FHS rootfs
+        let fhs_probe = run_bin(
+            bin,
+            [
+                "exec",
+                "sess1",
+                "--",
+                "sh",
+                "-c",
+                "set -e; case \"$(uname -m)\" in x86_64) test -x /lib64/ld-linux-x86-64.so.2 ;; aarch64) test -x /lib/ld-linux-aarch64.so.1 ;; esac; test -s /etc/ssl/certs/ca-bundle.crt; echo FHS_OK",
+            ],
+            work_proj,
+            env,
+        )
+        assert_cmd_ok("fhs_linker_and_cacert", fhs_probe)
+        assert fhs_probe.stdout.contains("FHS_OK")
+
         // =========================================================================
         // 3. Background process persists across exec #1 -> exec #2, reaped on down
         // =========================================================================
