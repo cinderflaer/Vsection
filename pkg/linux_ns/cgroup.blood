@@ -337,12 +337,13 @@ pub struct SystemdAnchorRequest {
 
 pub fn spawn_anchor_systemd(req: SystemdAnchorRequest) -> AnchorHandle needs { Linux } fails { Error } {
     let systemd_run = find_systemd_run(req.env)?
-    let unit = sanitize_systemd_unit(req.session_id)
+    let unit = "${sanitize_systemd_unit(req.session_id)}-${Linux.getpid()}"
 
     let cmd_args: Vec<str> = [
         systemd_run.clone(),
         "--user",
         "--scope",
+        "--collect",
         "-q",
         "--unit=$unit",
         "-p",
