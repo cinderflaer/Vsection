@@ -349,7 +349,7 @@ priv struct WorkerProc {
 
 priv fn write_worker_err(fd: i32, err: Error) needs { Linux } {
     let payload = "${err.code}:${err.msg}"
-    let _ = try_write_all_fd(fd, std.bytes.of_str(payload))
+    let _ = try_write_all_fd(fd, std.text.into_bytes(move payload).view_of())
 }
 
 priv fn parse_worker_err(raw: str) -> Error {
@@ -523,7 +523,7 @@ priv fn wipe_dirfd_root(abi: ArchAbi, root_fd: i32, root_label: str) needs { Lin
                                     items.push(WipeItem {
                                         parent_fd: child_fd
                                         parent_label: child_label.clone()
-                                        name: se.name
+                                        name: se.name.clone()
                                         dtype: se.dtype
                                     })
                                 }
@@ -577,7 +577,7 @@ priv fn wipe_dirfd_root(abi: ArchAbi, root_fd: i32, root_label: str) needs { Lin
         items.push(WipeItem {
             parent_fd: root_fd
             parent_label: root_label.clone()
-            name: entry.name
+            name: entry.name.clone()
             dtype: entry.dtype
         })
     }

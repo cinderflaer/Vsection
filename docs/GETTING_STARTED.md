@@ -4,7 +4,7 @@
 
 - **OS & Architecture:** Linux `x86_64-linux` or `aarch64-linux` with unprivileged user namespaces (`CLONE_NEWUSER`) and userns `overlayfs` support. Works on any Linux distribution — **Ubuntu, Debian, Fedora, Arch Linux, or NixOS** — with **zero Nix installation required**.
 - **Runtime tools:** `curl` (used by `pkg/store` to fetch Hydra channel metadata and `cache.nixos.org` narinfos/NARs). `xz` is optional and only needed if a legacy `.nar.xz` archive is encountered; `.nar.zst` archives are decompressed in-process via Pure Blood `std.compress.zstd`.
-- **Build-from-source tools:** Blood `v0.0.23`, `clang` (18+), and `lld`.
+- **Build-from-source tools:** Blood `v0.0.24`, `clang` (18+), and `lld`.
 
 > **Ubuntu 24.04+ AppArmor note:** Ubuntu restricts unprivileged user namespaces by default (`kernel.apparmor_restrict_unprivileged_userns=1`). Venesection detects this and reports an actionable message; either add an AppArmor profile permitting `userns` for `venesection` or run `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`.
 
@@ -114,7 +114,7 @@ Venesection bind-mounts `<repo>/.git` so `git status`, `git diff`, and `git comm
 
 ## Workflow 4: Developing Venesection Inside Venesection
 
-The repository ships its own zero-Nix [`/system.conf`](/system.conf) and [`/system.lock`](/system.lock) with `clang@21`, `lld@21`, `git`, `ripgrep`, `fd`, `jq`, and SHA-256-verified Blood `0.0.23` cached in a 30-day shared `blood` cache:
+The repository ships its own zero-Nix [`/system.conf`](/system.conf) and [`/system.lock`](/system.lock) with `clang@21`, `lld@21`, `git`, `ripgrep`, `fd`, `jq`, and SHA-256-verified Blood `0.0.24` cached in a 30-day shared `blood` cache:
 
 ```sh
 cd venesection

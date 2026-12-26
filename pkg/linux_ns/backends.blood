@@ -323,7 +323,7 @@ priv fn execve_with_vecs(program: str, cmd_args: Vec<str>, env_vars: Vec<str>) n
         defer keep(argv)
         defer keep(envp)
         let _ = Linux.execve(cexe, argv, envp) catch { std.os.Errno { .. } => 0i32 }
-        let _ = try_write_all_fd(2, std.bytes.of_str("venesection: execve failed: $program\n"))
+        let _ = try_write_all_fd(2, std.text.into_bytes("venesection: execve failed: $program\n").view_of())
         Linux.exit_raw(127)
     }
 }
@@ -432,7 +432,7 @@ pub fn send_qmp_quit(sock_path: str) needs { Linux } {
         return
     }
     let payload = "{\"execute\":\"qmp_capabilities\"}\n{\"execute\":\"quit\"}\n"
-    let _ = try_write_all_fd(fd, std.bytes.of_str(payload))
+    let _ = try_write_all_fd(fd, std.text.into_bytes(move payload).view_of())
     let pfd = Vec.filled<u8>(8, 0u8)
     put_i32_le(mut pfd, 0, fd)
     put_i16_le(mut pfd, 4, POLLIN)

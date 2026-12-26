@@ -1268,7 +1268,7 @@ pub fn spawn_allowlist_proxy(sock_path: str, allow: Vec<str>) -> AnchorHandle ne
         provide { std.mem.Arena } {
             let csock = cstr_or_err(sock_path) catch {
                 err => {
-                    let _ = try_write_all_fd(fds[1], std.bytes.of_str("ERR:${err.msg}\n"))
+                    let _ = try_write_all_fd(fds[1], std.text.into_bytes("ERR:${err.msg}\n").view_of())
                     close_quiet(fds[1])
                     Linux.exit_raw(1)
                     c""
@@ -1280,7 +1280,7 @@ pub fn spawn_allowlist_proxy(sock_path: str, allow: Vec<str>) -> AnchorHandle ne
         let sock_fd = Linux.socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0) catch {
             e => {
                 let err = errno_error("socket(proxy AF_UNIX)", e)
-                let _ = try_write_all_fd(fds[1], std.bytes.of_str("ERR:${err.msg}\n"))
+                let _ = try_write_all_fd(fds[1], std.text.into_bytes("ERR:${err.msg}\n").view_of())
                 close_quiet(fds[1])
                 Linux.exit_raw(1)
                 -1i32
@@ -1289,7 +1289,7 @@ pub fn spawn_allowlist_proxy(sock_path: str, allow: Vec<str>) -> AnchorHandle ne
         let bind_res = try bind_unix_socket(sock_fd, sock_path)
         if bind_res is .Err(err) {
             close_quiet(sock_fd)
-            let _ = try_write_all_fd(fds[1], std.bytes.of_str("ERR:${err.msg}\n"))
+            let _ = try_write_all_fd(fds[1], std.text.into_bytes("ERR:${err.msg}\n").view_of())
             close_quiet(fds[1])
             Linux.exit_raw(1)
         }
@@ -1297,7 +1297,7 @@ pub fn spawn_allowlist_proxy(sock_path: str, allow: Vec<str>) -> AnchorHandle ne
             let csock = cstr_or_err(sock_path) catch {
                 err => {
                     close_quiet(sock_fd)
-                    let _ = try_write_all_fd(fds[1], std.bytes.of_str("ERR:${err.msg}\n"))
+                    let _ = try_write_all_fd(fds[1], std.text.into_bytes("ERR:${err.msg}\n").view_of())
                     close_quiet(fds[1])
                     Linux.exit_raw(1)
                     c""
@@ -1307,7 +1307,7 @@ pub fn spawn_allowlist_proxy(sock_path: str, allow: Vec<str>) -> AnchorHandle ne
             if cm_res is .Err(e) {
                 close_quiet(sock_fd)
                 let err = errno_error("chmod(proxy.sock, 0600)", e)
-                let _ = try_write_all_fd(fds[1], std.bytes.of_str("ERR:${err.msg}\n"))
+                let _ = try_write_all_fd(fds[1], std.text.into_bytes("ERR:${err.msg}\n").view_of())
                 close_quiet(fds[1])
                 Linux.exit_raw(1)
             }
@@ -1316,7 +1316,7 @@ pub fn spawn_allowlist_proxy(sock_path: str, allow: Vec<str>) -> AnchorHandle ne
         if listen_res is .Err(e) {
             close_quiet(sock_fd)
             let err = errno_error("listen(proxy)", e)
-            let _ = try_write_all_fd(fds[1], std.bytes.of_str("ERR:${err.msg}\n"))
+            let _ = try_write_all_fd(fds[1], std.text.into_bytes("ERR:${err.msg}\n").view_of())
             close_quiet(fds[1])
             Linux.exit_raw(1)
         }
@@ -1325,13 +1325,13 @@ pub fn spawn_allowlist_proxy(sock_path: str, allow: Vec<str>) -> AnchorHandle ne
         let ticks = read_proc_start_ticks(my_pid) catch {
             err => {
                 close_quiet(sock_fd)
-                let _ = try_write_all_fd(fds[1], std.bytes.of_str("ERR:${err.msg}\n"))
+                let _ = try_write_all_fd(fds[1], std.text.into_bytes("ERR:${err.msg}\n").view_of())
                 close_quiet(fds[1])
                 Linux.exit_raw(1)
                 0u64
             }
         }
-        let _ = try_write_all_fd(fds[1], std.bytes.of_str("OK:$my_pid:$ticks\n"))
+        let _ = try_write_all_fd(fds[1], std.text.into_bytes("OK:$my_pid:$ticks\n").view_of())
         close_quiet(fds[1])
 
         proxy_accept_loop(sock_fd, allow)
@@ -1493,12 +1493,12 @@ pub fn spawn_test_http_server(body: str) -> (AnchorHandle, u16) needs { Linux } 
         }
         let my_pid = Linux.getpid().to_u64()
         let ticks = read_proc_start_ticks(my_pid) catch { Error { .. } => 0u64 }
-        let _ = try_write_all_fd(fds[1], std.bytes.of_str("OK:$my_pid:$ticks:$port\n"))
+        let _ = try_write_all_fd(fds[1], std.text.into_bytes("OK:$my_pid:$ticks:$port\n").view_of())
         close_quiet(fds[1])
 
         let blen = body.len()
         let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: $blen\r\nConnection: close\r\n\r\n$body"
-        let resp_bytes = std.bytes.of_str(resp)
+        let resp_bytes = std.text.into_bytes(move resp)
         let req_buf = Vec.filled<u8>(4096, 0u8)
         let req_len = req_buf.len()
         while true {
@@ -1506,7 +1506,7 @@ pub fn spawn_test_http_server(body: str) -> (AnchorHandle, u16) needs { Linux } 
             if conn_res is .Ok(conn) {
                 if conn >= 0 {
                     let _ = Linux.read(conn, mut req_buf, std.ffi.CSize.from_u64(req_len)) catch { std.os.Errno { .. } => std.ffi.CSsize.from_i64(0) }
-                    let _ = try_write_all_fd(conn, resp_bytes)
+                    let _ = try_write_all_fd(conn, resp_bytes.view_of())
                     close_quiet(conn)
                 }
             }

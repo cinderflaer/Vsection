@@ -2,12 +2,12 @@
 
 # Venesection
 
-[![Pure Blood v0.0.23](https://img.shields.io/badge/Pure%20Blood-v0.0.23-b85c38)](/flake.nix)
+[![Pure Blood v0.0.24](https://img.shields.io/badge/Pure%20Blood-v0.0.24-b85c38)](/flake.nix)
 [![License: MIT](https://img.shields.io/badge/License-MIT-3a7ca5)](/LICENSE)
 [![Sandbox: Rootless Userns + OverlayFS](https://img.shields.io/badge/Sandbox-Rootless%20Userns%20%2B%20OverlayFS-2f855a)](#architecture)
 [![Platform: Linux x86_64 | aarch64](https://img.shields.io/badge/Platform-Linux%20x86__64%20%7C%20aarch64-4a5568)](#requirements--verified-distributions)
 
-Venesection is a reproducible, rootless, disposable Linux FHS workspace runner written in **100% Pure Blood (`v0.0.23`)** with **zero Nix requirement**. Instead of letting coding agents or ad-hoc experiments pile up caches, stray packages, and scratch folders on your host machine, Venesection resolves a simple app list in `system.conf`, fetches Ed25519-verified binary packages directly from `cache.nixos.org` via its own pure-Blood `pkg/store` client, exposes `<session>/work/` directly to host agents and MCP servers with zero UID friction, gives you `uid 0` (`root`) inside, and wipes 100% of the session on teardown while preserving configured persistent caches on their TTLs. The repository holds only `.blood` source files (`5` packages, `35` source/test `.blood` files, `41` total `.blood` files, `0` `.c`/`.h` files, `0` `std.Unsafe`).
+Venesection is a reproducible, rootless, disposable Linux FHS workspace runner written in **100% Pure Blood (`v0.0.24`)** with **zero Nix requirement**. Instead of letting coding agents or ad-hoc experiments pile up caches, stray packages, and scratch folders on your host machine, Venesection resolves a simple app list in `system.conf`, fetches Ed25519-verified binary packages directly from `cache.nixos.org` via its own pure-Blood `pkg/store` client, exposes `<session>/work/` directly to host agents and MCP servers with zero UID friction, gives you `uid 0` (`root`) inside, and wipes 100% of the session on teardown while preserving configured persistent caches on their TTLs. The repository holds only `.blood` source files (`5` packages, `35` source/test `.blood` files, `41` total `.blood` files, `0` `.c`/`.h` files, `0` `std.Unsafe`).
 
 > **Status:** Initial `v0.0.1` release (`93/93` unit & live rootless E2E tests, self-hosting inside its own zero-Nix [`/system.conf`](/system.conf), GitHub Actions CI matrix in [`/.github/workflows/ci.yml`](/.github/workflows/ci.yml) and release pipeline in [`/.github/workflows/release.yml`](/.github/workflows/release.yml)).
 
@@ -91,7 +91,7 @@ venesection cache ls
 Prebuilt SHA-256-verified tarballs for `x86_64-linux` and `aarch64-linux` are published on [GitHub Releases](https://github.com/cinderflaer/venesection/releases) for `v0.0.1` (see [`/docs/GETTING_STARTED.md`](/docs/GETTING_STARTED.md#install-prebuilt-release-binary-v001) for the copy-paste install snippet).
 
 ```sh
-# Or build from source on any Linux distro (requires Blood 0.0.23, clang, lld, curl)
+# Or build from source on any Linux distro (requires Blood 0.0.24, clang, lld, curl)
 git clone https://github.com/cinderflaer/venesection.git
 cd venesection
 blood check &&
@@ -108,7 +108,7 @@ Optional NixOS and Home Manager packaging (`packages.default`, `nixosModules.def
 
 ### Self-Hosting, MCP Server & Antigravity Plugin
 
-- **Self-hosting ([`/system.conf`](/system.conf), [`/system.lock`](/system.lock)):** Develop, test, and build Venesection itself inside a Venesection sandbox (SHA-256-verified Blood `0.0.23` persisted in a 30-day shared `blood` cache + `clang@21` + `lld@21`):
+- **Self-hosting ([`/system.conf`](/system.conf), [`/system.lock`](/system.lock)):** Develop, test, and build Venesection itself inside a Venesection sandbox (SHA-256-verified Blood `0.0.24` persisted in a 30-day shared `blood` cache + `clang@21` + `lld@21`):
   ```sh
   venesection up --name venesection-dev --copy .
   venesection exec venesection-dev --cwd /work/venesection -- blood test pkg/conf pkg/store pkg/state
@@ -133,7 +133,7 @@ Optional NixOS and Home Manager packaging (`packages.default`, `nixosModules.def
 
 Full breakdown and reproducible harness: [`/docs/BENCHMARKS.md`](/docs/BENCHMARKS.md).
 
-Host: Linux `7.3.10` `x86_64` (AMD Ryzen 5 7600 6-Core Processor, Btrfs). Binary: `venesection 0.0.1` (`3,178,608 B` / `3.03 MiB`, `--release --opt 3`, **`15.72 MB`** peak child RSS), 10-iteration medians after 1 warmup iteration using isolated `VENESECTION_STATE_DIR` and `VENESECTION_CACHE_DIR` with [`/system.conf`](/system.conf) + [`/system.lock`](/system.lock) (`9` apps, `126` store items):
+Host: Linux `7.3.10` `x86_64` (AMD Ryzen 5 7600 6-Core Processor, Btrfs). Binary: `venesection 0.0.1` (`3,142,584 B` / `3.00 MiB`, `--release --opt 3`, **`15.72 MB`** peak child RSS), 10-iteration medians after 1 warmup iteration using isolated `VENESECTION_STATE_DIR` and `VENESECTION_CACHE_DIR` with [`/system.conf`](/system.conf) + [`/system.lock`](/system.lock) (`9` apps, `126` store items):
 
 | Operation | Median | Min | Max |
 | :--- | ---: | ---: | ---: |
@@ -168,7 +168,7 @@ flowchart LR
 - `curl` (for fetching narinfos/NARs from `cache.nixos.org` and Hydra channel metadata)
 - Optional `xz` (only for legacy `.nar.xz` archives; `.nar.zst` is decompressed in-process via Pure Blood `std.compress.zstd`)
 - **Zero Nix installation required** on any Linux distro
-- Blood `0.0.23` (only to build Venesection from source; provided automatically by [`/system.conf`](/system.conf))
+- Blood `0.0.24` (only to build Venesection from source; provided automatically by [`/system.conf`](/system.conf))
 
 Verified end-to-end across Linux distributions (`Ubuntu 24.04.5 LTS`, `Debian 13 Trixie`, `Fedora 43 Cloud` SELinux Enforcing, `Arch Linux`, `NixOS 26.05`).
 

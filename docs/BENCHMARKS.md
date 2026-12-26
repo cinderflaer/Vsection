@@ -5,9 +5,9 @@ All numbers below are measured directly on hardware — never estimated or extra
 ## Test Environment (`v0.0.1`)
 
 - **Host:** Linux `7.3.10` `x86_64` (AMD Ryzen 5 7600 6-Core Processor), Btrfs.
-- **Binary:** Pure Blood `v0.0.23`, compiled with `blood build venesection.main --release --opt 3 -o target/venesection`:
+- **Binary:** Pure Blood `v0.0.24`, compiled with `blood build venesection.main --release --opt 3 -o target/venesection`:
   - **Version:** `venesection 0.0.1`
-  - **Binary size:** `3.03 MiB` (`3,178,608 bytes`)
+  - **Binary size:** `3.00 MiB` (`3,142,584 bytes`)
   - **Peak child RSS:** `15.72 MB` (`16,100 KB`, measured via `resource.getrusage(RUSAGE_CHILDREN).ru_maxrss` across `build --frozen` + `run --frozen`)
   - **Test suite:** `93/93` passing (`VENESECTION_BIN="$PWD/target/venesection" blood test --timeout 300 --show-output`), `0` lint findings (`blood lint`), `0` `.c`/`.h`/`.py`/`.js` files, `0` `std.Unsafe`.
 

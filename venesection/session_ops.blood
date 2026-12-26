@@ -450,7 +450,7 @@ priv fn resolve_local_project_name() -> Option<str> needs { std.sys.Fs } {
 
 priv fn generate_session_id(base_name: str, now_ns: i64, pid: u32) -> str {
     let seed = "$base_name:$now_ns:$pid"
-    let digest = std.hash.blake3(std.bytes.of_str(seed).view_of())
+    let digest = std.hash.blake3(std.text.into_bytes(move seed).view_of())
     let full_hex = std.enc.hex_32(digest)
     let suffix = full_hex[0..6]
     "$base_name-$suffix"
@@ -899,7 +899,7 @@ priv fn run_join_request(
             }
             let req_path = std.path.join(session_dir, ".join-${linux_ns.current_pid()}.json")
             let encoded = std.json.encode(payload_from_exec_request(req))
-            linux_ns.write_file_mode(req_path, std.bytes.of_str(encoded).view_of(), 0o600) catch {
+            linux_ns.write_file_mode(req_path, std.text.into_bytes(move encoded).view_of(), 0o600) catch {
                 e => fail cli_err("failed to write join request '$req_path': ${e.msg}")
             }
             defer remove_if_present(req_path)

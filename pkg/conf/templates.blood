@@ -31,18 +31,18 @@ priv struct TemplateSpec {
 priv fn blood_on_create_script() -> str {
     let s = ""
     s.push("\"\"\"set -eu\n")
-    s.push("dir=/root/.cache/blood/toolchain-0.0.23\n")
+    s.push("dir=/root/.cache/blood/toolchain-0.0.24\n")
     s.push("if [ ! -x \"$$dir/blood\" ] || [ ! -s \"$$dir/std-store/sysroot.k2\" ]; then\n")
     s.push("  mkdir -p /root/.cache/blood\n")
-    s.push("  tmp=$$(mktemp -d /root/.cache/blood/.toolchain-0.0.23.XXXXXX)\n")
+    s.push("  tmp=$$(mktemp -d /root/.cache/blood/.toolchain-0.0.24.XXXXXX)\n")
     s.push("  trap 'rm -rf \"$$tmp\"' EXIT\n")
     s.push("  arch=$$(uname -m)\n")
     s.push("  case \"$$arch\" in\n")
-    s.push("    x86_64) host=linux-x86_64; sha=22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a ;;\n")
-    s.push("    aarch64|arm64) host=linux-arm64; sha=d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e ;;\n")
+    s.push("    x86_64) host=linux-x86_64; sha=e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94 ;;\n")
+    s.push("    aarch64|arm64) host=linux-arm64; sha=668b100fa33ad18a6ecd06977bf758c0c24eccdcdf2ea8f813d37d83c7f483d9 ;;\n")
     s.push("    *) echo \"unsupported architecture: $$arch\" >&2; exit 1 ;;\n")
     s.push("  esac\n")
-    s.push("  curl -fsSL \"https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-$$host.tar.gz\" -o \"$$tmp/blood.tar.gz\"\n")
+    s.push("  curl -fsSL \"https://github.com/anomalyco/blood/releases/download/v0.0.24/blood-0.0.24-$$host.tar.gz\" -o \"$$tmp/blood.tar.gz\"\n")
     s.push("  printf '%s  %s\\n' \"$$sha\" \"$$tmp/blood.tar.gz\" | sha256sum -c - >/dev/null\n")
     s.push("  mkdir -p \"$$tmp/install\"\n")
     s.push("  tar -xzf \"$$tmp/blood.tar.gz\" -C \"$$tmp/install\"\n")
@@ -91,7 +91,7 @@ priv fn lookup_app_template(template: str) -> TemplateSpec fails { Error } {
                 EnvEntry { key: "LANG", value: "C.UTF-8" },
                 EnvEntry { key: "BLOOD_TOOLCHAIN", value: "local" },
                 EnvEntry { key: "BLOOD_CC", value: "clang" },
-                EnvEntry { key: "BLOOD_STD_STORE", value: "/root/.cache/blood/toolchain-0.0.23/std-store" },
+                EnvEntry { key: "BLOOD_STD_STORE", value: "/root/.cache/blood/toolchain-0.0.24/std-store" },
                 EnvEntry { key: "BLOOD_CACHE_DIR", value: "/root/.cache/blood" },
             ],
             caches: [

@@ -437,7 +437,7 @@ priv fn copy_dirfd_root(
                                         src_parent_fd: csrc
                                         dst_parent_fd: cdst
                                         parent_label: child_label.clone()
-                                        name: se.name
+                                        name: se.name.clone()
                                         dtype: se.dtype
                                     })
                                 }
@@ -494,7 +494,7 @@ priv fn copy_dirfd_root(
             src_parent_fd: src_fd
             dst_parent_fd: dst_fd
             parent_label: label.clone()
-            name: entry.name
+            name: entry.name.clone()
             dtype: entry.dtype
         })
     }

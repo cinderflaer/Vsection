@@ -225,6 +225,51 @@ test "mcp initialize negotiation and tools/list schema validity" {
     for name in expected {
         assert found.contains(name)
     }
+
+    // Verify derived @derive(std.JsonSchema) properties and required fields on representative tools.
+    let iter2 = parse_json_doc(lrb.view_of()).field("result")?.field("tools")?
+    while true {
+        let next = iter2.next_elem()?
+        let .Some(t) = next else { break }
+        let name = t.field("name")?.as_str()?
+        let schema = t.field("inputSchema")?
+        let props = schema.field("properties")?
+        let req_cur = schema.field("required")?
+        let reqs: Vec<str> = []
+        let riter = req_cur
+        while true {
+            let rn = riter.next_elem()?
+            let .Some(rv) = rn else { break }
+            reqs.push(rv.as_str()?)
+        }
+        if name == "venesection_exec" {
+            assert reqs == ["command"]
+            assert props.field("command")?.field("type")?.as_str()? == "array"
+            assert props.field("command")?.field("items")?.field("type")?.as_str()? == "string"
+            let _ = props.field("session")?
+            let _ = props.field("cwd")?
+            let _ = props.field("user")?
+            let _ = props.field("timeout_secs")?
+        } else if name == "venesection_run" {
+            assert reqs == ["command"]
+            let _ = props.field("with_packages")?
+            let _ = props.field("allow_hosts")?
+            let _ = props.field("worktree")?
+            let _ = props.field("frozen")?
+        } else if name == "venesection_export" {
+            assert reqs == ["src_path", "dest_path"]
+            assert props.field("src_path")?.field("type")?.as_str()? == "string"
+            assert props.field("dest_path")?.field("type")?.as_str()? == "string"
+        } else if name == "venesection_snapshot" {
+            assert reqs == ["action"]
+        } else if name == "venesection_reset" {
+            assert reqs == ["name"]
+        } else if name == "venesection_add" || name == "venesection_remove" {
+            assert reqs == ["apps"]
+        } else if name == "venesection_ls" || name == "venesection_cache_ls" {
+            assert reqs.is_empty()
+        }
+    }
 }
 
 test "mcp build tool specs for all 12 tools" {

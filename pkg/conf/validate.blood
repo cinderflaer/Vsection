@@ -160,12 +160,8 @@ pub fn validate_guest_target(path: str, allow_workdir: bool) fails { Error } {
     if path.contains("//") {
         fail v_err("guest target '$path' must be normalized (no '//')")
     }
-    let segs = path.split("/")
-    for i in 1..segs.len() {
-        let seg = segs[i]
-        if seg == "." || seg == ".." || seg.is_empty() {
-            fail v_err("guest target '$path' must be normalized (no '.' or '..')")
-        }
+    if !std.path.is_normalized(path) {
+        fail v_err("guest target '$path' must be normalized (no '.' or '..')")
     }
 
     let reserved_exact = [

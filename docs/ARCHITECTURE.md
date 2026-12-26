@@ -2,7 +2,7 @@
 
 <p align="center"><img src="/docs/assets/venesection-arch.svg" alt="Venesection Architecture" width="100%"></p>
 
-Venesection is a single-workspace, **100% Pure Blood `v0.0.23`** repository rooted at [`/workspace.blood`](/workspace.blood) with **zero Nix CLI dependency**.
+Venesection is a single-workspace, **100% Pure Blood `v0.0.24`** repository rooted at [`/workspace.blood`](/workspace.blood) with **zero Nix CLI dependency**.
 The workspace contains **5 packages** (**35** source/test `.blood` files across `pkg/` and `venesection/`, **41** total `.blood` files including manifests, **24,089** lines) with **0** `.c`/`.h` source files and **0** `std.Unsafe` blocks. The workspace test suite comprises **90** unit and live rootless E2E tests (`blood test --show-output`), gated by [`/.github/workflows/ci.yml`](/.github/workflows/ci.yml).
 
 ## Workspace Layout
@@ -13,7 +13,7 @@ The workspace contains **5 packages** (**35** source/test `.blood` files across 
 | `store` | [`/pkg/store/`](/pkg/store/package.blood) | 7 | `caps: []` (pure) | Pure-Blood `cache.nixos.org` binary cache client: `nixbase32` encoding/decoding, `narinfo` parser & `cache.nixos.org-1` Ed25519 signature verification, Hydra channel metadata (`hydra.blood`), zero-copy NAR archive reader/writer (`nar.blood`), FHS rootfs layout builder (`rootfs.blood`) |
 | `state` | [`/pkg/state/`](/pkg/state/package.blood) | 3 | `caps: []` (pure, `deps: []`) | XDG state/cache layout resolution, `@derive(std.Json)` codecs (`SessionRecord`, `CacheMeta`, `GcRootMeta`, `SnapshotMeta`), `fs_backend_name`, shared longest-TTL merge, expiry math, `/proc/<pid>/stat` last-`)` parser, session auto-selection |
 | `linux_ns` | [`/pkg/linux_ns/`](/pkg/linux_ns/package.blood) | 14 | `ffi` (`c_sources: []`) | Direct glibc `extern service Linux` bindings: rootless `unshare`/`uid_map`/`gid_map`, `overlayfs` + `pivot_root`, `/proc/self/mountinfo`-preserving RO bind mounts, `anchor.sock` control loop, `spawn_anchor_direct`, rootless cgroups v2 (`cgroup.blood`), `setns` join/exec, `pidfd_open` teardown, `*at` + `d_type` symlink-safe wipe, Btrfs `FICLONE` CoW `--copy` & `copy_tree_snapshot`, HTTP/CONNECT allowlist proxy (`proxy.blood`) |
-| `venesection` | [`/venesection/`](/venesection/package.blood) | 9 | `Host` + `allow_ffi: true` | CLI parser (`cli.blood`), store/lock/fetch/unpack orchestration (`store_ops.blood`), native Pure-Blood MCP stdio JSON-RPC 2.0 server (`mcp.blood`, **16 tools**), cache lifecycle & auto-prune (`cache_ops.blood`), session orchestration (`session_ops.blood`), unit & live rootless E2E test suites (`e2e_tests.blood`, `mcp_tests.blood`) |
+| `venesection` | [`/venesection/`](/venesection/package.blood) | 9 | `Host` + `allow_ffi: true` | CLI parser (`cli.blood`), store/lock/fetch/unpack orchestration (`store_ops.blood`), native Pure-Blood MCP stdio JSON-RPC 2.0 server (`mcp.blood`, **16 tools** with `@derive(std.Json, std.JsonSchema)` schemas), cache lifecycle & auto-prune (`cache_ops.blood`), session orchestration (`session_ops.blood`), unit & live rootless E2E test suites (`e2e_tests.blood`, `mcp_tests.blood`) |
 
 ## Runtime Lifecycle
 

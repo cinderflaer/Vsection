@@ -1,10 +1,10 @@
 # Contributing to Venesection
 
-Venesection is a reproducible, rootless, disposable Linux FHS workspace runner written 100% in Pure Blood (`v0.0.23`).
+Venesection is a reproducible, rootless, disposable Linux FHS workspace runner written 100% in Pure Blood (`v0.0.24`).
 
 ## Development Setup
 
-Venesection builds and runs on any Linux distribution with **zero Nix required** — you only need Blood `v0.0.23`, `clang`, and `lld`:
+Venesection builds and runs on any Linux distribution with **zero Nix required** — you only need Blood `v0.0.24`, `clang`, and `lld`:
 
 ```sh
 git clone https://github.com/cinderflaer/venesection.git

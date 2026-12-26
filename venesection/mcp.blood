@@ -131,85 +131,273 @@ priv fn mcp_format_tool_result(text: str, is_error: bool) -> str {
     w.finish()
 }
 
-priv fn write_prop_str(mut w: std.json.Writer, name: str, desc: str) {
-    w.key(name)
-    w.begin_object()
-    w.field_str("type", "string")
-    w.field_str("description", desc)
-    w.end_object()
+/// Arguments for `venesection_up`.
+@derive(std.Json, std.JsonSchema)
+pub struct McpUpArgs {
+    /// Explicit session ID ([a-zA-Z0-9._-]{1,64}, no leading dot).
+    pub name: Option<str>
+    /// Path to system.conf.
+    pub config: Option<str>
+    /// Host file or directory path to CoW-copy into /work.
+    pub copy: Option<str>
+    /// Git repository URL to clone into /work.
+    pub clone: Option<str>
+    /// Host git repository path to check out as a worktree in /work.
+    pub worktree: Option<str>
+    /// Optional branch name to create for --worktree.
+    pub branch: Option<str>
+    /// Refuse updating system.lock if missing or out of sync.
+    pub frozen: Option<bool>
+    /// Extra apps or nixpkgs attributes to include.
+    pub with_packages: Option<Vec<str>>
+    /// Network mode: host, none, or allowlist.
+    pub network: Option<str>
+    /// Allowed HOST[:PORT] entries (implies allowlist mode).
+    pub allow_hosts: Option<Vec<str>>
+    /// Guest user spec (e.g. root, nobody, name, uid:gid).
+    pub user: Option<str>
+    /// Memory cap (e.g. 256M, 2G).
+    pub memory_max: Option<str>
+    /// Maximum PID/task count (>= 1).
+    pub pids_max: Option<i64>
+    /// CPU bandwidth cap (e.g. 50%, 150%).
+    pub cpu_quota: Option<str>
+    /// Isolation backend mode: ns, nspawn, or vm.
+    pub mode: Option<str>
+    /// Host working directory for resolving relative paths.
+    pub cwd: Option<str>
 }
 
-priv fn write_prop_bool(mut w: std.json.Writer, name: str, desc: str) {
-    w.key(name)
-    w.begin_object()
-    w.field_str("type", "boolean")
-    w.field_str("description", desc)
-    w.end_object()
+/// Arguments for `venesection_exec`.
+@derive(std.Json, std.JsonSchema)
+pub struct McpExecArgs {
+    /// Session ID (auto-selected when omitted).
+    pub session: Option<str>
+    /// Command argv array to execute inside the session.
+    pub command: Vec<str>
+    /// Working directory inside the guest.
+    pub cwd: Option<str>
+    /// Guest user spec override for this command.
+    pub user: Option<str>
+    /// Optional timeout in seconds (0 = none, max 3600).
+    pub timeout_secs: Option<i64>
 }
 
-priv fn write_prop_int(mut w: std.json.Writer, name: str, desc: str, min_val: i64) {
-    w.key(name)
-    w.begin_object()
-    w.field_str("type", "integer")
-    w.field_i64("minimum", min_val)
-    w.field_str("description", desc)
-    w.end_object()
+/// Arguments for `venesection_run`.
+@derive(std.Json, std.JsonSchema)
+pub struct McpRunArgs {
+    /// Command argv array to execute inside the disposable session.
+    pub command: Vec<str>
+    /// Path to system.conf.
+    pub config: Option<str>
+    /// Host file or directory path to CoW-copy into /work.
+    pub copy: Option<str>
+    /// Git repository URL to clone into /work.
+    pub clone: Option<str>
+    /// Host git repository path to check out as a worktree in /work.
+    pub worktree: Option<str>
+    /// Optional branch name to create for --worktree.
+    pub branch: Option<str>
+    /// Refuse updating system.lock if missing or out of sync.
+    pub frozen: Option<bool>
+    /// Extra apps or nixpkgs attributes to include.
+    pub with_packages: Option<Vec<str>>
+    /// Network mode: host, none, or allowlist.
+    pub network: Option<str>
+    /// Allowed HOST[:PORT] entries (implies allowlist mode).
+    pub allow_hosts: Option<Vec<str>>
+    /// Guest user spec (e.g. root, nobody, name, uid:gid).
+    pub user: Option<str>
+    /// Memory cap (e.g. 256M, 2G).
+    pub memory_max: Option<str>
+    /// Maximum PID/task count (>= 1).
+    pub pids_max: Option<i64>
+    /// CPU bandwidth cap (e.g. 50%, 150%).
+    pub cpu_quota: Option<str>
+    /// Isolation backend mode: ns, nspawn, or vm.
+    pub mode: Option<str>
+    /// Host working directory for resolving relative paths.
+    pub cwd: Option<str>
+    /// Optional timeout in seconds (0 = none, max 3600).
+    pub timeout_secs: Option<i64>
 }
 
-priv fn write_prop_str_array(mut w: std.json.Writer, name: str, desc: str, min_items: i64) {
-    w.key(name)
-    w.begin_object()
-    w.field_str("type", "array")
-    w.key("items")
-    w.begin_object()
-    w.field_str("type", "string")
-    w.end_object()
-    if min_items > 0 {
-        w.field_i64("minItems", min_items)
+/// Arguments for `venesection_down`.
+@derive(std.Json, std.JsonSchema)
+pub struct McpDownArgs {
+    /// Session ID to destroy.
+    pub session: Option<str>
+    /// Destroy all sessions.
+    pub all: Option<bool>
+}
+
+/// Arguments for `venesection_ls`.
+@derive(Copy, std.Json, std.JsonSchema)
+pub struct McpLsArgs {
+}
+
+/// Arguments for `venesection_path`.
+@derive(std.Json, std.JsonSchema)
+pub struct McpPathArgs {
+    /// Session ID (auto-selected when omitted).
+    pub session: Option<str>
+}
+
+/// Arguments for `venesection_diff`.
+@derive(std.Json, std.JsonSchema)
+pub struct McpDiffArgs {
+    /// Session ID (auto-selected when omitted).
+    pub session: Option<str>
+    /// Inspection scope: work, upper, or all.
+    pub scope: Option<str>
+}
+
+/// Arguments for `venesection_export`.
+@derive(std.Json, std.JsonSchema)
+pub struct McpExportArgs {
+    /// Session ID (auto-selected when omitted).
+    pub session: Option<str>
+    /// Source path relative to work/ (or upper/ when upper=true).
+    pub src_path: str
+    /// Destination path on the host.
+    pub dest_path: str
+    /// Export from upper/ instead of work/.
+    pub upper: Option<bool>
+    /// Overwrite existing destination.
+    pub force: Option<bool>
+}
+
+/// Arguments for `venesection_snapshot`.
+@derive(std.Json, std.JsonSchema)
+pub struct McpSnapshotArgs {
+    /// Snapshot action: create, ls, or rm.
+    pub action: str
+    /// Session ID (auto-selected when omitted).
+    pub session: Option<str>
+    /// Snapshot name (required for create and rm).
+    pub name: Option<str>
+}
+
+/// Arguments for `venesection_reset`.
+@derive(std.Json, std.JsonSchema)
+pub struct McpResetArgs {
+    /// Session ID (auto-selected when omitted).
+    pub session: Option<str>
+    /// Snapshot name to restore.
+    pub name: str
+}
+
+/// Arguments for `venesection_cache_ls`.
+@derive(Copy, std.Json, std.JsonSchema)
+pub struct McpCacheLsArgs {
+}
+
+/// Arguments for `venesection_cache_prune`.
+@derive(Copy, std.Json, std.JsonSchema)
+pub struct McpCachePruneArgs {
+    /// Report what would be pruned without deleting.
+    pub dry_run: Option<bool>
+}
+
+/// Arguments for `venesection_add`.
+@derive(std.Json, std.JsonSchema)
+pub struct McpAddArgs {
+    /// Path to system.conf.
+    pub config: Option<str>
+    /// App names or friendly specs (e.g. ripgrep, node@22, clang@21).
+    pub apps: Vec<str>
+    /// Host working directory for resolving relative paths.
+    pub cwd: Option<str>
+}
+
+/// Arguments for `venesection_remove`.
+@derive(std.Json, std.JsonSchema)
+pub struct McpRemoveArgs {
+    /// Path to system.conf.
+    pub config: Option<str>
+    /// App names to remove from apps = [...].
+    pub apps: Vec<str>
+    /// Host working directory for resolving relative paths.
+    pub cwd: Option<str>
+}
+
+/// Arguments for `venesection_search`.
+@derive(std.Json, std.JsonSchema)
+pub struct McpSearchArgs {
+    /// Search substring (omit or empty to list all curated apps).
+    pub query: Option<str>
+}
+
+/// Arguments for `venesection_update`.
+@derive(std.Json, std.JsonSchema)
+pub struct McpUpdateArgs {
+    /// Path to system.conf.
+    pub config: Option<str>
+    /// Host working directory for resolving relative paths.
+    pub cwd: Option<str>
+}
+
+priv fn mcp_object_schema(move schema: std.json.Value) -> std.json.Value {
+    match move schema {
+        .Object { keys, values } => {
+            let has_required = false
+            let has_additional = false
+            for i in 0..keys.len() {
+                let k = keys[i]
+                if k == "required" {
+                    has_required = true
+                } else if k == "additionalProperties" {
+                    has_additional = true
+                }
+            }
+            let out_keys: Vec<str> = []
+            let out_values: Vec<std.json.Value> = []
+            for i in 0..keys.len() {
+                out_keys.push(keys[i].clone())
+                out_values.push(values[i].clone())
+            }
+            if !has_required {
+                let empty_req: Vec<std.json.Value> = []
+                out_keys.push("required")
+                out_values.push(.List { items: empty_req.items })
+            }
+            if !has_additional {
+                out_keys.push("additionalProperties")
+                out_values.push(.Bool { value: false })
+            }
+            .Object { keys: out_keys.items, values: out_values.items }
+        }
+        other => other
     }
-    w.field_str("description", desc)
-    w.end_object()
 }
 
-priv fn write_prop_enum(mut w: std.json.Writer, name: str, desc: str, values: Vec<str>) {
-    w.key(name)
+priv fn write_mcp_tool(
+    mut w: std.json.Writer,
+    name: str,
+    description: str,
+    move schema: std.json.Value,
+) {
+    let final_schema = mcp_object_schema(move schema)
+    let schema_json = std.json.encode(final_schema)
     w.begin_object()
-    w.field_str("type", "string")
-    w.key("enum")
-    w.begin_array()
-    for v in values {
-        w.str(v)
+    w.field_str("name", name)
+    w.field_str("description", description)
+    w.field_raw("inputSchema", schema_json) catch {
+        std.json.Bad { .. } => {
+            w.key("inputSchema")
+            w.begin_object()
+            w.field_str("type", "object")
+            w.key("properties")
+            w.begin_object()
+            w.end_object()
+            w.key("required")
+            w.begin_array()
+            w.end_array()
+            w.field_bool("additionalProperties", false)
+            w.end_object()
+        }
     }
-    w.end_array()
-    w.field_str("description", desc)
     w.end_object()
-}
-
-priv fn write_required(mut w: std.json.Writer, req: Vec<str>) {
-    w.key("required")
-    w.begin_array()
-    for r in req {
-        w.str(r)
-    }
-    w.end_array()
-}
-
-priv fn write_up_run_common_props(mut w: std.json.Writer) {
-    write_prop_str(mut w, "config", "Path to system.conf")
-    write_prop_str(mut w, "copy", "Host file or directory path to CoW-copy into /work")
-    write_prop_str(mut w, "clone", "Git repository URL to clone into /work")
-    write_prop_str(mut w, "worktree", "Host git repository path to check out as a worktree in /work")
-    write_prop_str(mut w, "branch", "Optional branch name to create for --worktree")
-    write_prop_bool(mut w, "frozen", "Refuse updating system.lock if missing or out of sync")
-    write_prop_str_array(mut w, "with_packages", "Extra apps or nixpkgs attributes to include", 0)
-    write_prop_enum(mut w, "network", "Network mode: host, none, or allowlist", ["host", "none", "allowlist"])
-    write_prop_str_array(mut w, "allow_hosts", "Allowed HOST[:PORT] entries (implies allowlist mode)", 0)
-    write_prop_str(mut w, "user", "Guest user spec (e.g. root, nobody, name, uid:gid)")
-    write_prop_str(mut w, "memory_max", "Memory cap (e.g. 256M, 2G)")
-    write_prop_int(mut w, "pids_max", "Maximum PID/task count (>= 1)", 1)
-    write_prop_str(mut w, "cpu_quota", "CPU bandwidth cap (e.g. 50%, 150%)")
-    write_prop_enum(mut w, "mode", "Isolation backend mode", ["ns", "nspawn", "vm"])
-    write_prop_str(mut w, "cwd", "Host working directory for resolving relative paths")
 }
 
 pub fn mcp_tools_list_json() -> str {
@@ -217,282 +405,22 @@ pub fn mcp_tools_list_json() -> str {
     w.begin_object()
     w.key("tools")
     w.begin_array()
-
-    // 1. venesection_up
-    w.begin_object()
-    w.field_str("name", "venesection_up")
-    w.field_str("description", "Spawn a disposable, rootless Linux FHS workspace session.")
-    w.key("inputSchema")
-    w.begin_object()
-    w.field_str("type", "object")
-    w.key("properties")
-    w.begin_object()
-    write_prop_str(mut w, "name", "Explicit session ID ([a-zA-Z0-9._-]{1,64}, no leading dot)")
-    write_up_run_common_props(mut w)
-    w.end_object()
-    write_required(mut w, [])
-    w.field_bool("additionalProperties", false)
-    w.end_object()
-    w.end_object()
-
-    // 2. venesection_exec
-    w.begin_object()
-    w.field_str("name", "venesection_exec")
-    w.field_str("description", "Execute a command inside a running Venesection session.")
-    w.key("inputSchema")
-    w.begin_object()
-    w.field_str("type", "object")
-    w.key("properties")
-    w.begin_object()
-    write_prop_str(mut w, "session", "Session ID (auto-selected when omitted)")
-    write_prop_str_array(mut w, "command", "Command argv array to execute inside the session", 1)
-    write_prop_str(mut w, "cwd", "Working directory inside the guest")
-    write_prop_str(mut w, "user", "Guest user spec override for this command")
-    write_prop_int(mut w, "timeout_secs", "Optional timeout in seconds (0 = none, max 3600)", 0)
-    w.end_object()
-    write_required(mut w, ["command"])
-    w.field_bool("additionalProperties", false)
-    w.end_object()
-    w.end_object()
-
-    // 3. venesection_run
-    w.begin_object()
-    w.field_str("name", "venesection_run")
-    w.field_str("description", "One-shot workspace: spawn, execute command, and wipe completely on exit.")
-    w.key("inputSchema")
-    w.begin_object()
-    w.field_str("type", "object")
-    w.key("properties")
-    w.begin_object()
-    write_prop_str_array(mut w, "command", "Command argv array to execute inside the disposable session", 1)
-    write_up_run_common_props(mut w)
-    write_prop_int(mut w, "timeout_secs", "Optional timeout in seconds (0 = none, max 3600)", 0)
-    w.end_object()
-    write_required(mut w, ["command"])
-    w.field_bool("additionalProperties", false)
-    w.end_object()
-    w.end_object()
-
-    // 4. venesection_down
-    w.begin_object()
-    w.field_str("name", "venesection_down")
-    w.field_str("description", "Terminate a session and wipe its work/ and overlayfs directories.")
-    w.key("inputSchema")
-    w.begin_object()
-    w.field_str("type", "object")
-    w.key("properties")
-    w.begin_object()
-    write_prop_str(mut w, "session", "Session ID to destroy")
-    write_prop_bool(mut w, "all", "Destroy all sessions")
-    w.end_object()
-    write_required(mut w, [])
-    w.field_bool("additionalProperties", false)
-    w.end_object()
-    w.end_object()
-
-    // 5. venesection_ls
-    w.begin_object()
-    w.field_str("name", "venesection_ls")
-    w.field_str("description", "List active and stale Venesection sessions as JSON.")
-    w.key("inputSchema")
-    w.begin_object()
-    w.field_str("type", "object")
-    w.key("properties")
-    w.begin_object()
-    w.end_object()
-    write_required(mut w, [])
-    w.field_bool("additionalProperties", false)
-    w.end_object()
-    w.end_object()
-
-    // 6. venesection_path
-    w.begin_object()
-    w.field_str("name", "venesection_path")
-    w.field_str("description", "Return the absolute host path to a session's work/ directory.")
-    w.key("inputSchema")
-    w.begin_object()
-    w.field_str("type", "object")
-    w.key("properties")
-    w.begin_object()
-    write_prop_str(mut w, "session", "Session ID (auto-selected when omitted)")
-    w.end_object()
-    write_required(mut w, [])
-    w.field_bool("additionalProperties", false)
-    w.end_object()
-    w.end_object()
-
-    // 7. venesection_diff
-    w.begin_object()
-    w.field_str("name", "venesection_diff")
-    w.field_str("description", "Safely inspect modified files and whiteouts in work/ or upper/ as JSON.")
-    w.key("inputSchema")
-    w.begin_object()
-    w.field_str("type", "object")
-    w.key("properties")
-    w.begin_object()
-    write_prop_str(mut w, "session", "Session ID (auto-selected when omitted)")
-    write_prop_enum(mut w, "scope", "Inspection scope: work, upper, or all", ["work", "upper", "all"])
-    w.end_object()
-    write_required(mut w, [])
-    w.field_bool("additionalProperties", false)
-    w.end_object()
-    w.end_object()
-
-    // 8. venesection_export
-    w.begin_object()
-    w.field_str("name", "venesection_export")
-    w.field_str("description", "Safely copy a file or directory out of a session without following guest symlinks.")
-    w.key("inputSchema")
-    w.begin_object()
-    w.field_str("type", "object")
-    w.key("properties")
-    w.begin_object()
-    write_prop_str(mut w, "session", "Session ID (auto-selected when omitted)")
-    write_prop_str(mut w, "src_path", "Source path relative to work/ (or upper/ when upper=true)")
-    write_prop_str(mut w, "dest_path", "Destination path on the host")
-    write_prop_bool(mut w, "upper", "Export from upper/ instead of work/")
-    write_prop_bool(mut w, "force", "Overwrite existing destination")
-    w.end_object()
-    write_required(mut w, ["src_path", "dest_path"])
-    w.field_bool("additionalProperties", false)
-    w.end_object()
-    w.end_object()
-
-    // 9. venesection_snapshot
-    w.begin_object()
-    w.field_str("name", "venesection_snapshot")
-    w.field_str("description", "Create, list, or remove CoW snapshots of a session.")
-    w.key("inputSchema")
-    w.begin_object()
-    w.field_str("type", "object")
-    w.key("properties")
-    w.begin_object()
-    write_prop_enum(mut w, "action", "Snapshot action: create, ls, or rm", ["create", "ls", "rm"])
-    write_prop_str(mut w, "session", "Session ID (auto-selected when omitted)")
-    write_prop_str(mut w, "name", "Snapshot name (required for create and rm)")
-    w.end_object()
-    write_required(mut w, ["action"])
-    w.field_bool("additionalProperties", false)
-    w.end_object()
-    w.end_object()
-
-    // 10. venesection_reset
-    w.begin_object()
-    w.field_str("name", "venesection_reset")
-    w.field_str("description", "Roll back a session to a previously created snapshot.")
-    w.key("inputSchema")
-    w.begin_object()
-    w.field_str("type", "object")
-    w.key("properties")
-    w.begin_object()
-    write_prop_str(mut w, "session", "Session ID (auto-selected when omitted)")
-    write_prop_str(mut w, "name", "Snapshot name to restore")
-    w.end_object()
-    write_required(mut w, ["name"])
-    w.field_bool("additionalProperties", false)
-    w.end_object()
-    w.end_object()
-
-    // 11. venesection_cache_ls
-    w.begin_object()
-    w.field_str("name", "venesection_cache_ls")
-    w.field_str("description", "List persistent caches and Nix build GC roots as JSON.")
-    w.key("inputSchema")
-    w.begin_object()
-    w.field_str("type", "object")
-    w.key("properties")
-    w.begin_object()
-    w.end_object()
-    write_required(mut w, [])
-    w.field_bool("additionalProperties", false)
-    w.end_object()
-    w.end_object()
-
-    // 12. venesection_cache_prune
-    w.begin_object()
-    w.field_str("name", "venesection_cache_prune")
-    w.field_str("description", "Prune expired persistent caches and unused rootfs entries.")
-    w.key("inputSchema")
-    w.begin_object()
-    w.field_str("type", "object")
-    w.key("properties")
-    w.begin_object()
-    write_prop_bool(mut w, "dry_run", "Report what would be pruned without deleting")
-    w.end_object()
-    write_required(mut w, [])
-    w.field_bool("additionalProperties", false)
-    w.end_object()
-    w.end_object()
-
-    // 13. venesection_add
-    w.begin_object()
-    w.field_str("name", "venesection_add")
-    w.field_str("description", "Add apps to system.conf and update system.lock.")
-    w.key("inputSchema")
-    w.begin_object()
-    w.field_str("type", "object")
-    w.key("properties")
-    w.begin_object()
-    write_prop_str(mut w, "config", "Path to system.conf")
-    write_prop_str_array(mut w, "apps", "App names or friendly specs (e.g. ripgrep, node@22, clang@21)", 1)
-    write_prop_str(mut w, "cwd", "Host working directory for resolving relative paths")
-    w.end_object()
-    write_required(mut w, ["apps"])
-    w.field_bool("additionalProperties", false)
-    w.end_object()
-    w.end_object()
-
-    // 14. venesection_remove
-    w.begin_object()
-    w.field_str("name", "venesection_remove")
-    w.field_str("description", "Remove apps from system.conf and update system.lock.")
-    w.key("inputSchema")
-    w.begin_object()
-    w.field_str("type", "object")
-    w.key("properties")
-    w.begin_object()
-    write_prop_str(mut w, "config", "Path to system.conf")
-    write_prop_str_array(mut w, "apps", "App names to remove from apps = [...]", 1)
-    write_prop_str(mut w, "cwd", "Host working directory for resolving relative paths")
-    w.end_object()
-    write_required(mut w, ["apps"])
-    w.field_bool("additionalProperties", false)
-    w.end_object()
-    w.end_object()
-
-    // 15. venesection_search
-    w.begin_object()
-    w.field_str("name", "venesection_search")
-    w.field_str("description", "Search the curated Venesection app catalog.")
-    w.key("inputSchema")
-    w.begin_object()
-    w.field_str("type", "object")
-    w.key("properties")
-    w.begin_object()
-    write_prop_str(mut w, "query", "Search substring (omit or empty to list all curated apps)")
-    w.end_object()
-    write_required(mut w, [])
-    w.field_bool("additionalProperties", false)
-    w.end_object()
-    w.end_object()
-
-    // 16. venesection_update
-    w.begin_object()
-    w.field_str("name", "venesection_update")
-    w.field_str("description", "Force-refresh system.lock from Hydra and cache.nixos.org.")
-    w.key("inputSchema")
-    w.begin_object()
-    w.field_str("type", "object")
-    w.key("properties")
-    w.begin_object()
-    write_prop_str(mut w, "config", "Path to system.conf")
-    write_prop_str(mut w, "cwd", "Host working directory for resolving relative paths")
-    w.end_object()
-    write_required(mut w, [])
-    w.field_bool("additionalProperties", false)
-    w.end_object()
-    w.end_object()
-
+    write_mcp_tool(mut w, "venesection_up", "Spawn a disposable, rootless Linux FHS workspace session.", McpUpArgs.json_schema())
+    write_mcp_tool(mut w, "venesection_exec", "Execute a command inside a running Venesection session.", McpExecArgs.json_schema())
+    write_mcp_tool(mut w, "venesection_run", "One-shot workspace: spawn, execute command, and wipe completely on exit.", McpRunArgs.json_schema())
+    write_mcp_tool(mut w, "venesection_down", "Terminate a session and wipe its work/ and overlayfs directories.", McpDownArgs.json_schema())
+    write_mcp_tool(mut w, "venesection_ls", "List active and stale Venesection sessions as JSON.", McpLsArgs.json_schema())
+    write_mcp_tool(mut w, "venesection_path", "Return the absolute host path to a session's work/ directory.", McpPathArgs.json_schema())
+    write_mcp_tool(mut w, "venesection_diff", "Safely inspect modified files and whiteouts in work/ or upper/ as JSON.", McpDiffArgs.json_schema())
+    write_mcp_tool(mut w, "venesection_export", "Safely copy a file or directory out of a session without following guest symlinks.", McpExportArgs.json_schema())
+    write_mcp_tool(mut w, "venesection_snapshot", "Create, list, or remove CoW snapshots of a session.", McpSnapshotArgs.json_schema())
+    write_mcp_tool(mut w, "venesection_reset", "Roll back a session to a previously created snapshot.", McpResetArgs.json_schema())
+    write_mcp_tool(mut w, "venesection_cache_ls", "List persistent caches and Nix build GC roots as JSON.", McpCacheLsArgs.json_schema())
+    write_mcp_tool(mut w, "venesection_cache_prune", "Prune expired persistent caches and unused rootfs entries.", McpCachePruneArgs.json_schema())
+    write_mcp_tool(mut w, "venesection_add", "Add apps to system.conf and update system.lock.", McpAddArgs.json_schema())
+    write_mcp_tool(mut w, "venesection_remove", "Remove apps from system.conf and update system.lock.", McpRemoveArgs.json_schema())
+    write_mcp_tool(mut w, "venesection_search", "Search the curated Venesection app catalog.", McpSearchArgs.json_schema())
+    write_mcp_tool(mut w, "venesection_update", "Force-refresh system.lock from Hydra and cache.nixos.org.", McpUpdateArgs.json_schema())
     w.end_array()
     w.end_object()
     w.finish()

@@ -10,9 +10,9 @@
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f system);
 
-      bloodVersion = "0.0.23";
-      bloodRev = "f3fc22cb0beab5bef698feaf274a7d472deb61af";
-      bloodSrcSha256 = "0081f63n5x5skipy8pjx7phldl0avf7v1d65w999zdldisq1z38b";
+      bloodVersion = "0.0.24";
+      bloodRev = "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a";
+      bloodSrcSha256 = "0wzkbwp9nlsqg720dz9a9l4z06yamz0bkx8jhhlb4fhy0nznicc8";
 
       mkHelpers = system:
         let
@@ -23,13 +23,13 @@
           bloodSources = {
             x86_64-linux = {
               host = "linux-x86_64";
-              sha256 = "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a";
+              sha256 = "e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94";
               ld = "/lib64/ld-linux-x86-64.so.2";
               fallbackLd = "${pkgs.glibc}/lib/ld-linux-x86-64.so.2";
             };
             aarch64-linux = {
               host = "linux-arm64";
-              sha256 = "d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e";
+              sha256 = "668b100fa33ad18a6ecd06977bf758c0c24eccdcdf2ea8f813d37d83c7f483d9";
               ld = "/lib/ld-linux-aarch64.so.1";
               fallbackLd = "${pkgs.glibc}/lib/ld-linux-aarch64.so.1";
             };

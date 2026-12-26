@@ -440,7 +440,7 @@ pub fn edit_apps_in_toml(raw: str, add: Vec<str>, remove: Vec<str>) -> EditAppsR
     let formatted = format_apps_toml_array(updated)
     let text = if has_apps_key {
         let ops: Vec<toml.EditOp> = [
-            toml.EditOp.Set {
+            .Set {
                 path: "apps",
                 raw_value: formatted,
                 as_string: false,

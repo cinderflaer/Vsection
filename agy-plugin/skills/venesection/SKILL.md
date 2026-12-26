@@ -5,7 +5,7 @@ description: Spawn 100% reproducible, zero-Nix, rootless, disposable Linux FHS w
 
 # Venesection
 
-`venesection` (pure Blood `0.0.23`, installed at `~/.local/bin/venesection`, zero Nix required) resolves simple app lists directly from `cache.nixos.org` with Ed25519 signature verification (`pkg/store`), unpacks NARs into `<cache_dir>/store`, and launches unprivileged Linux namespace sessions (`user`, `mnt`, `uts`, `pid`, optional `net`) backed by kernel `overlayfs`.
+`venesection` (pure Blood `0.0.24`, installed at `~/.local/bin/venesection`, zero Nix required) resolves simple app lists directly from `cache.nixos.org` with Ed25519 signature verification (`pkg/store`), unpacks NARs into `<cache_dir>/store`, and launches unprivileged Linux namespace sessions (`user`, `mnt`, `uts`, `pid`, optional `net`) backed by kernel `overlayfs`.
 
 - **Host agent + host MCPs stay on the host:** Every active session exposes a normal user-owned directory `<session>/work` (`venesection path [SESSION]`). Open, read, and edit files there directly with host tools and MCPs — zero UID mismatch.
 - **Root access inside a clean `/`:** Inside `venesection exec` / `enter`, you run as `uid 0` (`root`) over an ephemeral overlayfs. Writes to `/etc`, `/usr`, `/var`, `/tmp`, `/root`, and `/work` never touch the host.

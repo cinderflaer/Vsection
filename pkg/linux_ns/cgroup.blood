@@ -15,14 +15,7 @@ pub fn is_valid_cgroup_path(p: str, allow_root: bool) -> bool {
     if !p.starts_with("/sys/fs/cgroup/") {
         return false
     }
-    let segs = p.split("/")
-    for i in 1..segs.len() {
-        let seg = segs[i]
-        if seg.is_empty() || seg == "." || seg == ".." {
-            return false
-        }
-    }
-    true
+    std.path.is_normalized(p)
 }
 
 pub fn parse_proc_cgroup_path(text: str) -> Option<str> {

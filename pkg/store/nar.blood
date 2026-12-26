@@ -132,7 +132,7 @@ priv fn parse_nar_node(
         let kind = NarEntryKind.Regular
         if tok == "executable" {
             expect_nar_str(data, mut r, "")?
-            kind = NarEntryKind.Executable
+            kind = .Executable
             expect_nar_str(data, mut r, "contents")?
         } else if tok != "contents" {
             fail Error { msg: "unexpected regular nar field: $tok" }
@@ -169,7 +169,7 @@ priv fn parse_nar_node(
         }
         out.push(NarEntry {
             rel_path: rel_path.clone()
-            kind: NarEntryKind.Symlink
+            kind: .Symlink
             data_off: 0
             data_len: 0
             target: target
@@ -183,7 +183,7 @@ priv fn parse_nar_node(
         }
         out.push(NarEntry {
             rel_path: rel_path.clone()
-            kind: NarEntryKind.Directory
+            kind: .Directory
             data_off: 0
             data_len: 0
             target: ""

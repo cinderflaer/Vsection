@@ -1,6 +1,6 @@
 # Venesection Antigravity Plugin
 
-Integrates [Venesection](https://github.com/cinderflaer/venesection) — a pure-Blood (`0.0.23`) tool for spawning 100% reproducible, rootless, disposable Linux FHS workspaces — directly into Antigravity.
+Integrates [Venesection](https://github.com/cinderflaer/venesection) — a pure-Blood (`0.0.24`) tool for spawning 100% reproducible, rootless, disposable Linux FHS workspaces — directly into Antigravity.
 
 ## What This Plugin Provides
 
