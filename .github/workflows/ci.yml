@@ -1,0 +1,252 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  invariants:
+    name: Pure-Blood & Docs Invariants
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Assert zero .c, .h, .py, .js tracked files
+        run: |
+          set -eu
+          bad=$(git ls-files '*.c' '*.h' '*.py' '*.js')
+          if [ -n "$bad" ]; then
+            echo "Forbidden non-Blood source files tracked in git:" >&2
+            echo "$bad" >&2
+            exit 1
+          fi
+          echo "OK: 0 .c/.h/.py/.js files tracked."
+
+      - name: Assert zero std.Unsafe usage
+        run: |
+          set -eu
+          if grep -rn 'std\.Unsafe' pkg/ venesection/; then
+            echo "Forbidden std.Unsafe usage found." >&2
+            exit 1
+          fi
+          echo "OK: 0 std.Unsafe occurrences in pkg/ and venesection/."
+
+      - name: Assert package capability and c_sources invariants
+        run: |
+          set -eu
+          for manifest in pkg/conf/package.blood pkg/nixgen/package.blood pkg/state/package.blood; do
+            if ! grep -Eq '^[[:space:]]*caps:[[:space:]]*\[\][[:space:]]*$' "$manifest"; then
+              echo "Invariant violated: $manifest must declare caps: []" >&2
+              exit 1
+            fi
+          done
+          if ! grep -Eq '^[[:space:]]*c_sources:[[:space:]]*\[\][[:space:]]*$' pkg/linux_ns/package.blood; then
+            echo "Invariant violated: pkg/linux_ns/package.blood must declare c_sources: []" >&2
+            exit 1
+          fi
+          echo "OK: caps: [] on conf/nixgen/state and c_sources: [] on linux_ns."
+
+      - name: Assert repo-root Markdown links resolve
+        run: |
+          set -eu
+          fail=0
+          for f in README.md ROADMAP.md AGENTS.md docs/*.md .github/*.md; do
+            [ -f "$f" ] || continue
+            links=$(grep -oE '\]\(/[^)#[:space:]]+' "$f" | sed 's/^](//' || true)
+            for target in $links; do
+              case "$target" in
+                //*) continue ;;
+              esac
+              rel="${target#/}"
+              if [ ! -e "$rel" ]; then
+                echo "Broken repo-root link in $f: $target (missing $rel)" >&2
+                fail=1
+              fi
+            done
+          done
+          if [ "$fail" -ne 0 ]; then
+            exit 1
+          fi
+          echo "OK: all repo-root Markdown links resolve."
+
+  unit-and-isolation:
+    name: Unit & Isolation (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-22.04]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld git curl bsdutils ca-certificates
+
+      - name: Install Blood 0.0.23 (SHA-256 verified)
+        run: |
+          set -eu
+          ver="0.0.23"
+          archive="blood-${ver}-linux-x86_64.tar.gz"
+          expected_sha="22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a"
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${ver}/${archive}" -o "$tmp/$archive"
+          echo "${expected_sha}  $tmp/${archive}" | sha256sum -c -
+          install_dir="$HOME/.local/blood"
+          rm -rf "$install_dir"
+          mkdir -p "$install_dir"
+          tar -xzf "$tmp/$archive" -C "$install_dir"
+          test -x "$install_dir/blood"
+          test -s "$install_dir/std-store/sysroot.k2"
+          echo "$install_dir" >> "$GITHUB_PATH"
+          echo "BLOOD_STD_STORE=$install_dir/std-store" >> "$GITHUB_ENV"
+          echo "BLOOD_CC=clang" >> "$GITHUB_ENV"
+          echo "BLOOD_WASM_LD=wasm-ld" >> "$GITHUB_ENV"
+          "$install_dir/blood" --version
+
+      - name: Fetch, check, lint, and build release binary
+        run: |
+          set -eu
+          blood pkg fetch
+          blood check
+          blood lint
+          blood build venesection.main --release --opt 3 -o target/venesection
+          ./target/venesection --version
+
+      - name: Verify AppArmor hint and enable unprivileged userns (Ubuntu 24.04)
+        run: |
+          set -eu
+          aa_file="/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
+          if [ -r "$aa_file" ] && [ "$(cat "$aa_file")" = "1" ]; then
+            echo "AppArmor restricts unprivileged userns; verifying actionable hint..."
+            probe_log=$(mktemp)
+            trap 'rm -f "$probe_log"' EXIT
+            if blood test pkg/linux_ns -k "live rootless namespace anchor" --show-output >"$probe_log" 2>&1; then
+              echo "Note: live userns test passed even with apparmor_restrict_unprivileged_userns=1"
+            else
+              cat "$probe_log"
+              grep -q "apparmor_restrict_unprivileged_userns=1" "$probe_log"
+              echo "OK: actionable AppArmor hint verified."
+            fi
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          else
+            echo "AppArmor userns restriction not active on this runner."
+          fi
+
+      - name: Run pure unit suites (conf, nixgen, state)
+        run: blood test pkg/conf pkg/nixgen pkg/state --show-output
+
+      - name: Run adversarial FFI, isolation, proxy, and ABI probes (linux_ns)
+        run: blood test pkg/linux_ns --show-output
+
+      - name: Run CLI and MCP unit tests
+        run: blood test venesection/cli.blood venesection/mcp_tests.blood --show-output
+
+  live-e2e:
+    name: Live E2E & Smoke Tests (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld git curl bsdutils ca-certificates
+
+      - name: Install Blood 0.0.23 (SHA-256 verified)
+        run: |
+          set -eu
+          ver="0.0.23"
+          archive="blood-${ver}-linux-x86_64.tar.gz"
+          expected_sha="22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a"
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${ver}/${archive}" -o "$tmp/$archive"
+          echo "${expected_sha}  $tmp/${archive}" | sha256sum -c -
+          install_dir="$HOME/.local/blood"
+          rm -rf "$install_dir"
+          mkdir -p "$install_dir"
+          tar -xzf "$tmp/$archive" -C "$install_dir"
+          test -x "$install_dir/blood"
+          test -s "$install_dir/std-store/sysroot.k2"
+          echo "$install_dir" >> "$GITHUB_PATH"
+          echo "BLOOD_STD_STORE=$install_dir/std-store" >> "$GITHUB_ENV"
+          echo "BLOOD_CC=clang" >> "$GITHUB_ENV"
+          echo "BLOOD_WASM_LD=wasm-ld" >> "$GITHUB_ENV"
+          "$install_dir/blood" --version
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Enable unprivileged userns if restricted by AppArmor
+        run: |
+          set -eu
+          aa_file="/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
+          if [ -r "$aa_file" ] && [ "$(cat "$aa_file")" = "1" ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      - name: Build release binary
+        run: |
+          set -eu
+          blood pkg fetch
+          blood build venesection.main --release --opt 3 -o target/venesection
+          ./target/venesection --version
+
+      - name: Run full workspace test suite (live CLI, MCP, proxy, snapshot, user, diff/export, backends)
+        run: VENESECTION_BIN="$PWD/target/venesection" blood test --timeout 300 --show-output
+
+      - name: Zero-config smoke test (venesection run --with jq)
+        run: |
+          set -eu
+          out=$(./target/venesection run --with jq -- sh -c 'id -u && jq -n 1+1')
+          echo "$out"
+          test "$(printf '%s\n' "$out" | sed -n '1p')" = "0"
+          test "$(printf '%s\n' "$out" | sed -n '2p')" = "2"
+
+  nix-flake-check:
+    name: Nix Flake Checks (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Run nix flake check
+        run: nix flake check --print-build-logs
+
+      - name: Build default flake package
+        run: nix build --no-link .#default
+
+      - name: Evaluate aarch64-linux derivation path
+        run: nix eval --raw .#packages.aarch64-linux.default.drvPath

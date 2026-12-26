@@ -1,6 +1,6 @@
 # Venesection
 
-Venesection is a **100% Pure Blood `v0.0.23`** repository (`5` packages, `21` `.blood` source files, `0` `.c`/`.h` files, `0` `std.Unsafe`).
+Venesection is a **100% Pure Blood `v0.0.23`** repository (`5` packages, `30` source/test `.blood` files, `0` `.c`/`.h` files, `0` `std.Unsafe`).
 
 ## Where Everything Lives
 
@@ -41,4 +41,4 @@ nix develop -c sh -c '
 
 ## CLI Subcommands
 
-`init | lock | build | up | enter (login, shell) | exec | path | ls (status) | down (destroy, rm) | run | cache (ls, prune, rm, clear) | --version | --help`
+`init | lock | build | up | enter (login, shell) | exec | path | ls (status) | down (destroy, rm) | run | diff | export | snapshot | reset | mcp | cache (ls, prune, rm, clear) | --version | --help`

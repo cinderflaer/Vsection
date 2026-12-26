@@ -3,16 +3,16 @@
 <p align="center"><img src="/docs/assets/venesection-arch.svg" alt="Venesection Architecture" width="100%"></p>
 
 Venesection is a single-workspace, **100% Pure Blood `v0.0.23`** repository rooted at [`/workspace.blood`](/workspace.blood).
-The workspace contains **5 packages** (`21` `.blood` source files, `8,032` lines) with **0** `.c`/`.h` source files and **0** `std.Unsafe` blocks. Compiling with `--release --opt 3` produces a single `1.7 MB` (`1,767,184 B`) native binary passing **35/35** unit and live rootless E2E tests with **0** lint warnings or errors.
+The workspace contains **5 packages** (**30** source/test `.blood` files across `pkg/` and `venesection/`, **36** total `.blood` files including manifests, **22,028** lines) with **0** `.c`/`.h` source files and **0** `std.Unsafe` blocks. The workspace test suite comprises **91** unit and live rootless E2E tests (`blood test --show-output`), gated by [`/.github/workflows/ci.yml`](/.github/workflows/ci.yml).
 
 ## Workspace Layout
 
 | Package | Path | Files | Capabilities / FFI | Responsibility |
 | :--- | :--- | ---: | :--- | :--- |
-| `conf` | [`/pkg/conf/`](/pkg/conf/package.blood) | 4 | `caps: []` (pure) | `system.conf` TOML parsing via `pkg/toml`, strict identifier/path/Nix-ident validation, duration TTL parsing, canonical BLAKE3 `env_id`, comment-preserving CST lock updates, scratch config synthesis |
+| `conf` | [`/pkg/conf/`](/pkg/conf/package.blood) | 5 | `caps: []` (pure) | `system.conf` TOML parsing via `pkg/toml`, strict identifier/path/Nix-ident validation, duration TTL parsing, canonical BLAKE3 `env_id`, comment-preserving CST lock updates, scratch config synthesis |
 | `nixgen` | [`/pkg/nixgen/`](/pkg/nixgen/package.blood) | 2 | `caps: []` (pure) | Deterministic `flake.nix` + pinned `flake.lock` v7 generation for generic `linux-fhs` rootfs closures, `[[flake]]` `follows = "nixpkgs"` wiring, `/etc/nixos/flake.lock` + `nix flake metadata` parser |
 | `state` | [`/pkg/state/`](/pkg/state/package.blood) | 2 | `caps: []` (pure, `deps: []`) | XDG state/cache layout resolution, `@derive(std.Json)` codecs (`SessionRecord`, `CacheMeta`, `GcRootMeta`, `SnapshotMeta`), `fs_backend_name`, shared longest-TTL merge, expiry math, `/proc/<pid>/stat` last-`)` parser, session auto-selection |
-| `linux_ns` | [`/pkg/linux_ns/`](/pkg/linux_ns/package.blood) | 8 | `ffi` (`c_sources: []`) | Direct glibc `extern service Linux` bindings: rootless `unshare`/`uid_map`/`gid_map`, `overlayfs` + `pivot_root`, `/proc/self/mountinfo`-preserving RO bind mounts, `anchor.sock` control loop, `spawn_anchor_direct`, rootless cgroups v2 (`cgroup.blood`: direct `cgroupfs` + `systemd-run --user --scope`), `setns` join/exec, `pidfd_open` teardown, `*at` + `d_type` symlink-safe wipe, Btrfs `FICLONE` CoW `--copy` & `copy_tree_snapshot`, `statfs` FS detection, `rename` atomic swaps |
+| `linux_ns` | [`/pkg/linux_ns/`](/pkg/linux_ns/package.blood) | 13 | `ffi` (`c_sources: []`) | Direct glibc `extern service Linux` bindings: rootless `unshare`/`uid_map`/`gid_map`, `overlayfs` + `pivot_root`, `/proc/self/mountinfo`-preserving RO bind mounts, `anchor.sock` control loop, `spawn_anchor_direct`, rootless cgroups v2 (`cgroup.blood`: direct `cgroupfs` + `systemd-run --user --scope`), `setns` join/exec, `pidfd_open` teardown, `*at` + `d_type` symlink-safe wipe, Btrfs `FICLONE` CoW `--copy` & `copy_tree_snapshot`, `statfs` FS detection, `rename` atomic swaps |
 | `venesection` | [`/venesection/`](/venesection/package.blood) | 8 | `Host` + `allow_ffi: true` | CLI parser, native Pure-Blood MCP stdio JSON-RPC 2.0 server (`mcp.blood`), Nix/lock/build orchestration, cache lifecycle & 60s auto-prune throttling, session orchestration (`up`/`enter`/`exec`/`down`/`run`), unit & live rootless E2E test suites |
 
 ## Runtime Lifecycle

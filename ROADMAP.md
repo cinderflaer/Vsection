@@ -1,5 +1,3 @@
 # Roadmap
 
-What is still missing:
-
-- [ ] GitHub Actions CI matrix (unit tests, adversarial FFI/isolation probes, flake checks)
+All currently planned items are implemented. Future items will be listed here as needed.

@@ -7,9 +7,9 @@
 [![Sandbox: Rootless Userns + OverlayFS](https://img.shields.io/badge/Sandbox-Rootless%20Userns%20%2B%20OverlayFS-2f855a)](#architecture)
 [![Platform: Linux x86_64 | aarch64](https://img.shields.io/badge/Platform-Linux%20x86__64%20%7C%20aarch64-4a5568)](#requirements--verified-distributions)
 
-Venesection is a reproducible, rootless, disposable Linux FHS workspace runner written in **100% Pure Blood (`v0.0.23`)**. Instead of letting coding agents or ad-hoc experiments pile up caches, stray packages, and scratch folders on your host machine, Venesection spawns a clean isolated Linux filesystem from one pinned `system.conf` (or zero-config scratch mode), exposes its `work/` directory directly to host agents and MCP servers with zero UID friction, gives you `uid 0` (`root`) inside, and wipes 100% of the session on teardown while preserving configured persistent caches on their TTLs. The repository holds only `.blood` source files (`5` packages, `21` source files, `0` `.c`/`.h` files, `0` `std.Unsafe`).
+Venesection is a reproducible, rootless, disposable Linux FHS workspace runner written in **100% Pure Blood (`v0.0.23`)**. Instead of letting coding agents or ad-hoc experiments pile up caches, stray packages, and scratch folders on your host machine, Venesection spawns a clean isolated Linux filesystem from one pinned `system.conf` (or zero-config scratch mode), exposes its `work/` directory directly to host agents and MCP servers with zero UID friction, gives you `uid 0` (`root`) inside, and wipes 100% of the session on teardown while preserving configured persistent caches on their TTLs. The repository holds only `.blood` source files (`5` packages, `30` source/test `.blood` files, `0` `.c`/`.h` files, `0` `std.Unsafe`).
 
-> **Status:** Active `v0.1.1` release build (`1.7 MB` single native binary, `35/35` unit & live rootless E2E tests passing, self-hosting inside its own [`/system.conf`](/system.conf)).
+> **Status:** Active `v0.1.1` release build (`91/91` unit & live rootless E2E tests, self-hosting inside its own [`/system.conf`](/system.conf), GitHub Actions CI matrix in [`/.github/workflows/ci.yml`](/.github/workflows/ci.yml)).
 
 ## Verified Benchmarks (`v0.1.1`)
 
