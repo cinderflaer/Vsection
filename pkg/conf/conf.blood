@@ -103,12 +103,32 @@ pub fn default_root_user() -> UserSpec {
 }
 
 @derive(std.Eq, std.Show)
+pub struct VmConfig {
+    pub vcpus: u32
+    pub memory_bytes: u64
+    pub kernel: str
+    pub initrd: str
+    pub virtiofsd: str
+}
+
+pub fn default_vm_config() -> VmConfig {
+    VmConfig {
+        vcpus: 2
+        memory_bytes: 2147483648
+        kernel: ""
+        initrd: ""
+        virtiofsd: ""
+    }
+}
+
+@derive(std.Eq, std.Show)
 pub struct SystemConf {
     pub name: str
     pub hostname: str
     pub shell: str
     pub workdir: str
     pub user: str
+    pub mode: str
     pub network: bool
     pub network_mode: str
     pub network_allow: Vec<str>
@@ -122,6 +142,7 @@ pub struct SystemConf {
     pub caches: Vec<CacheSpec>
     pub mounts: Vec<MountSpec>
     pub limits: ResourceLimits
+    pub vm: VmConfig
 }
 
 @derive(std.Eq, std.Show)
@@ -234,7 +255,7 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
     check_allowed_keys(
         root,
         "root",
-        ["system", "nix", "env", "packages", "flake", "setup", "cache", "mount", "limits", "network"],
+        ["system", "nix", "env", "packages", "flake", "setup", "cache", "mount", "limits", "network", "vm"],
     )?
 
     // [system]
@@ -244,7 +265,7 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
     check_allowed_keys(
         sys_tbl,
         "system",
-        ["name", "hostname", "shell", "workdir", "user", "network", "gui", "base"],
+        ["name", "hostname", "shell", "workdir", "user", "mode", "network", "gui", "base"],
     )?
     let name = req_str(sys_tbl, "system", "name")?
     if !validate_ident(name) {
@@ -260,6 +281,8 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
     validate_guest_target(workdir, true)?
     let user = opt_str(sys_tbl, "system", "user", "root")?
     let _ = parse_user_spec(user)?
+    let mode = opt_str(sys_tbl, "system", "mode", "ns")?
+    validate_backend_mode(mode)?
     let (network, network_mode) = if sys_tbl.get("network") is .Some(net_val) {
         match net_val {
             .Bool { v } => (v, if v { "host" } else { "none" }),
@@ -493,6 +516,37 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
         fail err("[network].allow must be non-empty when system.network = \"allowlist\"")
     }
 
+    // [vm]
+    let vm = default_vm_config()
+    if root.get("vm") is .Some(vm_tbl) {
+        check_allowed_keys(vm_tbl, "vm", ["vcpus", "memory", "kernel", "initrd", "virtiofsd"])?
+        if vm_tbl.get("vcpus") is .Some(vc_val) {
+            match vc_val {
+                .Int { v } => {
+                    vm.vcpus = parse_vm_vcpus(v)?
+                }
+                _ => fail err("expected integer for 'vm.vcpus'"),
+            }
+        }
+        if vm_tbl.get("memory") is .Some(mem_val) {
+            match mem_val {
+                .Str { v } => {
+                    vm.memory_bytes = parse_vm_memory(v)?
+                }
+                _ => fail err("expected string for 'vm.memory' (e.g. \"2G\")"),
+            }
+        }
+        let kernel = opt_str(vm_tbl, "vm", "kernel", "")?
+        validate_opt_abs_path(kernel, "vm.kernel")?
+        vm.kernel = kernel
+        let initrd = opt_str(vm_tbl, "vm", "initrd", "")?
+        validate_opt_abs_path(initrd, "vm.initrd")?
+        vm.initrd = initrd
+        let virtiofsd = opt_str(vm_tbl, "vm", "virtiofsd", "")?
+        validate_opt_abs_path(virtiofsd, "vm.virtiofsd")?
+        vm.virtiofsd = virtiofsd
+    }
+
     // Verify no duplicate or overlapping guest mount targets across workdir, caches, mounts
     let all_targets: Vec<str> = [workdir.clone()]
     for c in caches {
@@ -509,6 +563,7 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
         shell,
         workdir,
         user,
+        mode,
         network,
         network_mode,
         network_allow,
@@ -522,6 +577,7 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
         caches,
         mounts,
         limits,
+        vm,
     }
 }
 
@@ -636,6 +692,7 @@ pub fn scratch_config(
         shell: "/bin/bash",
         workdir: "/work",
         user: "root",
+        mode: "ns",
         network,
         network_mode: if network { "host" } else { "none" },
         network_allow: [],
@@ -653,6 +710,7 @@ pub fn scratch_config(
         caches: [],
         mounts: [],
         limits: empty_limits(),
+        vm: default_vm_config(),
     }
 }
 

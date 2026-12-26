@@ -1,0 +1,449 @@
+namespace linux_ns
+
+pub struct NspawnSpec {
+    pub bin: str
+    pub machine_id: str
+    pub hostname: str
+    pub rootfs_path: str
+    pub upper_dir: str
+    pub workdir_host: str
+    pub workdir_guest: str
+    pub caches: Vec<BindMount>
+    pub mounts: Vec<BindMount>
+    pub network: bool
+    pub user_name: str
+    pub env: Vec<str>
+    pub cmd: Vec<str>
+}
+
+pub struct VirtiofsShare {
+    pub tag: str
+    pub sock_path: str
+    pub shared_dir: str
+    pub read_only: bool
+}
+
+pub struct QemuVmSpec {
+    pub arch: LinuxArch
+    pub bin: str
+    pub vcpus: u32
+    pub memory_bytes: u64
+    pub kernel: str
+    pub initrd: str
+    pub hostname: str
+    pub workdir_guest: str
+    pub network: bool
+    pub console_log: str
+    pub qmp_sock: str
+    pub shares: Vec<VirtiofsShare>
+}
+
+/// Sanitizes an arbitrary identifier into a systemd-compatible machine name fragment.
+/// Keeps only `[a-zA-Z0-9._-]` (replacing anything else with `-`), strips leading `.`/`-`,
+/// and caps length at 48 characters so `venesection-<fragment>` stays well under 64 bytes.
+pub fn sanitize_machine_name(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let len = raw.len()
+    for i in 0..len {
+        if out.len() >= 48 {
+            break
+        }
+        let b = raw.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '_'
+            || b == '-'
+        let ch = if ok { b } else { '-' }
+        if out.len() == 0 && (ch == '.' || ch == '-') {
+            continue
+        }
+        out.push_byte(ch)
+    }
+    let s = out.to_str() catch { std.Malformed { .. } => "session" }
+    if s.is_empty() { "session" } else { s }
+}
+
+/// Builds the exact `systemd-nspawn` argv vector for a session.
+/// Pure function: zero I/O, testable without root or systemd-nspawn installed.
+pub fn build_nspawn_argv(spec: NspawnSpec) -> Vec<str> {
+    let bin = if spec.bin.is_empty() { "systemd-nspawn" } else { spec.bin.clone() }
+    let machine = sanitize_machine_name(spec.machine_id)
+    let argv: Vec<str> = [
+        bin,
+        "--quiet",
+        "--register=no",
+        "--keep-unit",
+        "--machine=venesection-$machine",
+        "--hostname=${spec.hostname}",
+        "--directory=${spec.rootfs_path}",
+        "--overlay=${spec.rootfs_path}:${spec.upper_dir}:/",
+        "--bind-ro=/nix/store:/nix/store",
+        "--bind=${spec.workdir_host}:${spec.workdir_guest}",
+    ]
+    for c in spec.caches {
+        let flag = if c.read_only { "--bind-ro" } else { "--bind" }
+        argv.push("$flag=${c.host_path}:${c.guest_path}")
+    }
+    for m in spec.mounts {
+        let flag = if m.read_only { "--bind-ro" } else { "--bind" }
+        argv.push("$flag=${m.host_path}:${m.guest_path}")
+    }
+    if !spec.network {
+        argv.push("--private-network")
+    }
+    argv.push("--chdir=${spec.workdir_guest}")
+    if !spec.user_name.is_empty() && spec.user_name != "root" {
+        argv.push("--user=${spec.user_name}")
+    }
+    for e in spec.env {
+        argv.push("--setenv=$e")
+    }
+    if !spec.cmd.is_empty() {
+        argv.push("--")
+        for a in spec.cmd {
+            argv.push(a.clone())
+        }
+    }
+    argv
+}
+
+/// Builds the exact Rust `virtiofsd` argv vector for a rootless shared directory.
+/// Pure function: zero I/O.
+pub fn build_virtiofsd_argv(bin: str, sock_path: str, shared_dir: str, read_only: bool) -> Vec<str> {
+    let exe = if bin.is_empty() { "virtiofsd" } else { bin.clone() }
+    let argv: Vec<str> = [
+        exe,
+        "--socket-path=$sock_path",
+        "--shared-dir=$shared_dir",
+        "--sandbox=none",
+        "--cache=auto",
+    ]
+    if read_only {
+        argv.push("--readonly")
+    }
+    argv
+}
+
+pub fn qemu_machine_for_arch(arch: LinuxArch) -> str {
+    match arch {
+        .X86_64 => "q35,accel=kvm"
+        .AArch64 => "virt,accel=kvm"
+    }
+}
+
+pub fn qemu_bin_name_for_arch(arch: LinuxArch) -> str {
+    match arch {
+        .X86_64 => "qemu-system-x86_64"
+        .AArch64 => "qemu-system-aarch64"
+    }
+}
+
+pub fn qemu_console_for_arch(arch: LinuxArch) -> str {
+    match arch {
+        .X86_64 => "ttyS0"
+        .AArch64 => "ttyAMA0"
+    }
+}
+
+/// Builds the exact `qemu-system-<arch>` microVM argv vector with KVM + `vhost-user-fs-pci` shares.
+/// Pure function: zero I/O, supports both x86_64 (`q35`, `ttyS0`) and aarch64 (`virt`, `ttyAMA0`).
+pub fn build_qemu_vm_argv(spec: QemuVmSpec) -> Vec<str> {
+    let exe = if spec.bin.is_empty() { qemu_bin_name_for_arch(spec.arch) } else { spec.bin.clone() }
+    let mem_mb_raw = spec.memory_bytes / (1024 * 1024)
+    let mem_mb: u64 = if mem_mb_raw < 128 { 128 } else { mem_mb_raw }
+    let machine = qemu_machine_for_arch(spec.arch)
+    let console = qemu_console_for_arch(spec.arch)
+    let vcpus = if spec.vcpus == 0 { 1u32 } else { spec.vcpus }
+
+    let argv: Vec<str> = [
+        exe,
+        "-machine",
+        machine,
+        "-cpu",
+        "host",
+        "-smp",
+        "$vcpus",
+        "-m",
+        "${mem_mb}M",
+        "-object",
+        "memory-backend-memfd,id=mem,size=${mem_mb}M,share=on",
+        "-numa",
+        "node,memdev=mem",
+    ]
+    for s in spec.shares {
+        argv.push("-chardev")
+        argv.push("socket,id=vfs_${s.tag},path=${s.sock_path}")
+        argv.push("-device")
+        argv.push("vhost-user-fs-pci,chardev=vfs_${s.tag},tag=${s.tag}")
+    }
+    argv.push("-kernel")
+    argv.push(spec.kernel.clone())
+    if !spec.initrd.is_empty() {
+        argv.push("-initrd")
+        argv.push(spec.initrd.clone())
+    }
+    let append = "rootfstype=virtiofs root=rootfs rw console=$console quiet venesection.hostname=${spec.hostname} venesection.workdir=${spec.workdir_guest}"
+    argv.push("-append")
+    argv.push(append)
+    argv.push("-nographic")
+    if !spec.console_log.is_empty() {
+        argv.push("-serial")
+        argv.push("file:${spec.console_log}")
+    }
+    if !spec.qmp_sock.is_empty() {
+        argv.push("-qmp")
+        argv.push("unix:${spec.qmp_sock},server=on,wait=off")
+    }
+    if spec.network {
+        argv.push("-netdev")
+        argv.push("user,id=net0")
+        argv.push("-device")
+        argv.push("virtio-net-pci,netdev=net0")
+    } else {
+        argv.push("-nic")
+        argv.push("none")
+    }
+    argv
+}
+
+pub fn current_uid() -> u32 needs { Linux } {
+    Linux.getuid()
+}
+
+pub fn can_rw_path(path: str) -> bool needs { Linux } {
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return false }
+        let fd = Linux.open(cpath, O_RDWR | O_CLOEXEC, 0) catch {
+            std.os.Errno { .. } => return false
+        }
+        close_quiet(fd)
+        true
+    }
+}
+
+pub fn is_exec_file(path: str) -> bool needs { Linux } {
+    let abi = host_abi() catch { Error { .. } => return false }
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return false }
+        let buf = Vec.filled<u8>(abi.stat_buf_size, 0u8)
+        let _ = Linux.stat(cpath, mut buf) catch {
+            std.os.Errno { .. } => return false
+        }
+        let st = parse_stat_fields(abi, buf)
+        (st.mode & S_IFMT) == S_IFREG && (st.mode & 0o111u32) != 0u32
+    }
+}
+
+priv fn execve_with_vecs(program: str, cmd_args: Vec<str>, env_vars: Vec<str>) needs { Linux } {
+    provide { std.mem.Arena } {
+        let cexe = std.ffi.CStr.from_str(program) catch {
+            std.Malformed { .. } => {
+                Linux.exit_raw(127)
+                c""
+            }
+        }
+        let argv: Vec<u64> = []
+        for a in cmd_args {
+            let ca = std.ffi.CStr.from_str(a) catch { std.Malformed { .. } => c"" }
+            argv.push(std.ffi.CStr.as_ptr(ca))
+        }
+        argv.push(0)
+
+        let envp: Vec<u64> = []
+        for e in env_vars {
+            let ce = std.ffi.CStr.from_str(e) catch { std.Malformed { .. } => c"" }
+            envp.push(std.ffi.CStr.as_ptr(ce))
+        }
+        envp.push(0)
+
+        defer keep(argv)
+        defer keep(envp)
+        let _ = Linux.execve(cexe, argv, envp) catch { std.os.Errno { .. } => 0i32 }
+        let _ = try_write_all_fd(2, std.bytes.of_str("venesection: execve failed: $program\n"))
+        Linux.exit_raw(127)
+    }
+}
+
+/// Spawns `program` with inherited stdio, waits for it to exit, and returns its exact exit code.
+pub fn spawn_foreground_command(
+    program: str,
+    cmd_args: Vec<str>,
+    env_vars: Vec<str>,
+) -> u8 needs { Linux } fails { Error } {
+    let pid = Linux.fork() catch {
+        e => fail errno_error("fork($program)", e)
+    }
+    if pid == 0 {
+        execve_with_vecs(program, cmd_args, env_vars)
+        Linux.exit_raw(127)
+    }
+    let st = waitpid_blocking(pid)?
+    wait_status_to_exit_code(st)
+}
+
+/// Spawns `program` detached in its own session (`setsid`), optionally redirecting stdout/stderr
+/// to `stdout_log` (otherwise `/dev/null`), and returns its PID + `/proc/<pid>/stat` start_ticks.
+pub fn spawn_daemon_command(
+    program: str,
+    cmd_args: Vec<str>,
+    env_vars: Vec<str>,
+    stdout_log: Option<str>,
+) -> AnchorHandle needs { Linux } fails { Error } {
+    let pid = Linux.fork() catch {
+        e => fail errno_error("fork($program)", e)
+    }
+    if pid == 0 {
+        let _ = Linux.setsid() catch { std.os.Errno { .. } => 0i32 }
+        provide { std.mem.Arena } {
+            let null_res = try Linux.open(c"/dev/null", O_RDONLY, 0)
+            if null_res is .Ok(devnull) {
+                let _ = Linux.dup2(devnull, 0) catch { std.os.Errno { .. } => 0i32 }
+                if devnull > 2 {
+                    close_quiet(devnull)
+                }
+            }
+            let out_fd: i32 = if stdout_log is .Some(log_path) {
+                let clog = std.ffi.CStr.from_str(log_path) catch { std.Malformed { .. } => c"/dev/null" }
+                Linux.open(clog, O_CREAT | O_APPEND | O_WRONLY | O_CLOEXEC, 0o644) catch {
+                    std.os.Errno { .. } => -1i32
+                }
+            } else {
+                Linux.open(c"/dev/null", O_WRONLY, 0) catch { std.os.Errno { .. } => -1i32 }
+            }
+            if out_fd >= 0 {
+                let _ = Linux.dup2(out_fd, 1) catch { std.os.Errno { .. } => 0i32 }
+                let _ = Linux.dup2(out_fd, 2) catch { std.os.Errno { .. } => 0i32 }
+                if out_fd > 2 {
+                    close_quiet(out_fd)
+                }
+            }
+        }
+        execve_with_vecs(program, cmd_args, env_vars)
+        Linux.exit_raw(127)
+    }
+
+    let ticks = read_proc_start_ticks(pid.to_u64()) catch {
+        e => {
+            let _ = Linux.kill(pid, SIGKILL) catch { std.os.Errno { .. } => 0i32 }
+            let _ = waitpid_blocking(pid) catch { Error { .. } => 0i32 }
+            fail e
+        }
+    }
+    AnchorHandle { pid: pid.to_u64(), start_ticks: ticks }
+}
+
+/// Waits briefly with adaptive backoff for a file or Unix socket to appear on disk.
+pub fn wait_for_file_exists(path: str, timeout_ms: u64) -> bool needs { Linux } {
+    let elapsed_us: u64 = 0
+    let max_us = timeout_ms * 1000
+    let delay_us: u32 = 1000
+    while elapsed_us < max_us {
+        let kind = stat_path_kind(path) catch { Error { .. } => 0u8 }
+        if kind != 0 {
+            return true
+        }
+        let _ = Linux.usleep(delay_us)
+        elapsed_us += delay_us.to_u64()
+        if delay_us < 20000 {
+            delay_us = delay_us * 2
+            if delay_us > 20000 {
+                delay_us = 20000
+            }
+        }
+    }
+    let final_kind = stat_path_kind(path) catch { Error { .. } => 0u8 }
+    final_kind != 0
+}
+
+/// Best-effort QMP graceful shutdown sequence.
+pub fn send_qmp_quit(sock_path: str) needs { Linux } {
+    if sock_path.is_empty() {
+        return
+    }
+    let fd = Linux.socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0) catch {
+        std.os.Errno { .. } => return
+    }
+    defer close_quiet(fd)
+    if !connect_unix_socket(fd, sock_path) {
+        return
+    }
+    let payload = "{\"execute\":\"qmp_capabilities\"}\n{\"execute\":\"quit\"}\n"
+    let _ = try_write_all_fd(fd, std.bytes.of_str(payload))
+    let pfd = Vec.filled<u8>(8, 0u8)
+    put_i32_le(mut pfd, 0, fd)
+    put_i16_le(mut pfd, 4, POLLIN)
+    put_i16_le(mut pfd, 6, 0)
+    let poll_res = try Linux.poll(mut pfd, std.ffi.CNfds.from_u64(1), 50)
+    if poll_res is .Err(_) {
+        return
+    }
+}
+
+/// PID-reuse-safe process terminator (`SIGTERM` -> `pidfd_open` -> `SIGKILL`).
+pub fn stop_process_by_pid_ticks(pid: u64, start_ticks: u64) needs { Linux } fails { Error } {
+    if pid == 0 || !is_anchor_alive(pid, start_ticks) {
+        return
+    }
+    let abi = host_abi()?
+    let pidfd: i32 = -1
+    let pfd_res = try Linux.pidfd_open_sys(std.ffi.CLong.from_i64(abi.sys_pidfd_open), pid.to_i32(), 0)
+    if pfd_res is .Ok(raw_fd) {
+        pidfd = std.ffi.CLong.to_i64(raw_fd).to_i32()
+    }
+    defer close_quiet(pidfd)
+
+    if !is_anchor_alive(pid, start_ticks) {
+        return
+    }
+    let _ = Linux.kill(pid.to_i32(), SIGTERM) catch {
+        e => {
+            if e.code != std.os.ESRCH {
+                fail errno_error("kill(SIGTERM)", e)
+            }
+            0i32
+        }
+    }
+
+    if pidfd >= 0 {
+        let _ = wait_pidfd_exit(pidfd, 5000)
+        if !is_anchor_alive(pid, start_ticks) {
+            return
+        }
+    } else if wait_exit_adaptive(pid, start_ticks, 5000) {
+        return
+    }
+
+    if !is_anchor_alive(pid, start_ticks) {
+        return
+    }
+    let _ = Linux.kill(pid.to_i32(), SIGKILL) catch {
+        e => {
+            if e.code != std.os.ESRCH {
+                fail errno_error("kill(SIGKILL)", e)
+            }
+            0i32
+        }
+    }
+
+    if pidfd >= 0 {
+        let _ = wait_pidfd_exit(pidfd, 5000)
+        if !is_anchor_alive(pid, start_ticks) {
+            return
+        }
+    } else if wait_exit_adaptive(pid, start_ticks, 5000) {
+        return
+    }
+
+    if is_anchor_alive(pid, start_ticks) {
+        fail Error { code: -1, msg: "process pid $pid did not exit after SIGKILL" }
+    }
+}
+
+pub fn stop_process_best_effort(pid: u64, start_ticks: u64) needs { Linux } {
+    let res = try stop_process_by_pid_ticks(pid, start_ticks)
+    if res is .Err(_) {
+        return
+    }
+}

@@ -32,6 +32,7 @@ pub struct UpOptions {
     pub allow_hosts: Vec<str>
     pub gui: bool
     pub user: Option<str>
+    pub mode: Option<str>
     pub keep_on_fail: bool
     pub print_path: bool
     pub memory_max: Option<u64>
@@ -129,7 +130,7 @@ pub fn usage_text() -> str {
     out.push("  lock [-c FILE]                                 Pin [nix] and [[flake]] revs/hashes inline\n")
     out.push("  build [-c FILE]                                Build and cache reproducible FHS rootfs\n")
     out.push("  up [-c FILE] [--name NAME] [--with P]          Spawn disposable session (or scratch mode)\n")
-    out.push("     [--clone URL] [--copy PATH] [--no-net]\n")
+    out.push("     [--clone URL] [--copy PATH] [--no-net] [--mode ns|nspawn|vm]\n")
     out.push("     [--network host|none|allowlist] [--allow-host HOST[:PORT]]\n")
     out.push("     [--gui] [--user SPEC] [--keep-on-fail] [--print-path]\n")
     out.push("     [--memory-max SIZE] [--pids-max N] [--cpu-quota Q]\n")
@@ -148,7 +149,7 @@ pub fn usage_text() -> str {
     out.push("  reset [SESSION] <NAME>                         Rollback session to snapshot (restarts anchor)\n")
     out.push("  run [-c FILE] [--with P] [--clone URL]         One-shot: up -> enter/exec -> guaranteed down\n")
     out.push("      [--copy PATH] [--no-net] [--network MODE] [--allow-host H]\n")
-    out.push("      [--gui] [--user SPEC]\n")
+    out.push("      [--gui] [--user SPEC] [--mode ns|nspawn|vm]\n")
     out.push("      [--memory-max SIZE] [--pids-max N] [--cpu-quota Q] [-- <CMD...>]\n")
     out.push("  cache ls [--json]                              List persistent caches and build GC roots\n")
     out.push("  cache prune [--dry-run]                        Remove expired caches and GC roots\n")
@@ -252,6 +253,7 @@ priv fn parse_up_or_run(args: Vec<str>, is_run: bool) -> Command fails { CliErro
         allow_hosts: []
         gui: false
         user: .None
+        mode: .None
         keep_on_fail: false
         print_path: false
         memory_max: .None
@@ -325,6 +327,13 @@ priv fn parse_up_or_run(args: Vec<str>, is_run: bool) -> Command fails { CliErro
                 e => fail usage_err(e.msg)
             }
             opts.user = .Some(v)
+        } else if a == "--mode" {
+            i += 1
+            let v = require_value(args, i, "--mode")?
+            conf.validate_backend_mode(v) catch {
+                e => fail usage_err(e.msg)
+            }
+            opts.mode = .Some(v)
         } else if a == "--keep-on-fail" {
             opts.keep_on_fail = true
         } else if a == "--print-path" {
@@ -1292,4 +1301,59 @@ test "cli parse snapshot and reset subcommands and reject invalid names" {
     assert (try parse_args(["reset"])).is_err()
     assert (try parse_args(["reset", "../evil"])).is_err()
     assert (try parse_args(["reset", "a", "b", "c"])).is_err()
+}
+
+test "cli parse --mode on up and run and reject invalid values" {
+    let u_ns = parse_args(["up", "--mode", "ns"])?
+    match u_ns {
+        .Up { opts } => assert opts.mode == .Some("ns")
+        _ => assert false
+    }
+
+    let u_nspawn = parse_args(["up", "--mode", "nspawn"])?
+    match u_nspawn {
+        .Up { opts } => assert opts.mode == .Some("nspawn")
+        _ => assert false
+    }
+
+    let u_vm = parse_args(["up", "--mode", "vm"])?
+    match u_vm {
+        .Up { opts } => assert opts.mode == .Some("vm")
+        _ => assert false
+    }
+
+    let r_nspawn = parse_args(["run", "--mode", "nspawn", "--", "echo", "ok"])?
+    match r_nspawn {
+        .Run { opts } => {
+            assert opts.up.mode == .Some("nspawn")
+            assert opts.cmd.len() == 2
+        }
+        _ => assert false
+    }
+
+    let r_vm = parse_args(["run", "--mode", "vm", "--", "true"])?
+    match r_vm {
+        .Run { opts } => {
+            assert opts.up.mode == .Some("vm")
+            assert opts.cmd.len() == 1
+        }
+        _ => assert false
+    }
+
+    // Invalid or missing --mode yields exit code 2
+    let bad = try parse_args(["up", "--mode", "docker"])
+    match bad {
+        .Err(e) => assert e.code == 2
+        .Ok(_) => assert false
+    }
+    let bad_run = try parse_args(["run", "--mode", "lxc", "--", "true"])
+    match bad_run {
+        .Err(e) => assert e.code == 2
+        .Ok(_) => assert false
+    }
+    let missing = try parse_args(["up", "--mode"])
+    match missing {
+        .Err(e) => assert e.code == 2
+        .Ok(_) => assert false
+    }
 }

@@ -139,6 +139,10 @@ test "guest env sanitization removes host BASH_ENV and applies custom env" {
             proxy_pid: .None
             proxy_start_ticks: .None
             proxy_port: .None
+            mode: ""
+            helper_pids: []
+            helper_start_ticks: []
+            vm_qmp_sock: ""
         }
         let env = build_guest_env(rec, conf.default_root_user())
         assert env.contains("HOME=/root")
@@ -1352,5 +1356,180 @@ test "live E2E network allowlist proxy enforces isolation, HTTP/CONNECT allow/de
         assert_cmd_ok("down sess_allow", down_res)
         assert !linux_ns.is_anchor_alive(rec.anchor_pid, rec.anchor_start_ticks)
         assert !linux_ns.is_anchor_alive(proxy_pid, proxy_ticks)
+    }
+}
+
+priv fn make_exec_script(path: str, body: str) needs { std.sys.Fs, linux_ns.Linux } {
+    write_file_str(path, body)
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => { assert false; return } }
+        let _ = linux_ns.Linux.chmod(cpath, 0o755) catch { std.os.Errno { .. } => { assert false; 0i32 } }
+    }
+}
+
+test "E2E mock-shim nspawn backend: run, up, ls --json, down, and session wipe" {
+    assert version_text().starts_with("venesection ")
+    provide { std.sys.Host, linux_ns.Linux } {
+        let .Some(bin) = find_release_binary() else { return }
+        let tmp = std.r#test.TempDir.with_prefix("venesection-e2e-nspawn-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let state_dir = std.path.join(tmp.path(), "state")
+        let cache_dir = std.path.join(tmp.path(), "cache")
+        let home_dir = std.path.join(tmp.path(), "home")
+        let work_proj = std.path.join(tmp.path(), "proj")
+        std.sys.Fs.make_dir_all(state_dir)?
+        std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.Fs.make_dir_all(home_dir)?
+        std.sys.Fs.make_dir_all(work_proj)?
+
+        let argv_log = std.path.join(tmp.path(), "nspawn-argv.log")
+        let nspawn_shim = std.path.join(tmp.path(), "mock-nspawn.sh")
+        make_exec_script(
+            nspawn_shim,
+            "#!/bin/sh\nprintf '%s\\n' \"$$@\" > '$argv_log'\nfor a in \"$$@\"; do\n  if [ \"$$a\" = \"echo\" ]; then\n    echo NSPAWN_SHIM_OK\n    exit 0\n  fi\ndone\nexec sleep 60\n",
+        )
+
+        let base_env = build_test_env(state_dir, cache_dir, home_dir)
+        let env: Vec<str> = base_env.clone()
+        env.push("VENESECTION_NSPAWN_BIN=$nspawn_shim")
+
+        // Scaffold a minimal system.conf using host nixpkgs
+        let init_res = run_bin(bin, ["init", "--name", "nspt", "--packages", "jq"], work_proj, env)
+        assert_cmd_ok("init nspawn", init_res)
+
+        // 1. One-shot `venesection run --mode nspawn -- echo NSPAWN_SHIM_OK`
+        let run_res = run_bin(bin, ["run", "--name", "nrun1", "--mode", "nspawn", "--", "echo", "NSPAWN_SHIM_OK"], work_proj, env)
+        assert_cmd_ok("run --mode nspawn", run_res)
+        assert run_res.stdout.contains("NSPAWN_SHIM_OK")
+
+        let logged = read_file_str(argv_log)
+        assert logged.contains("--overlay=")
+        assert logged.contains("--bind-ro=/nix/store:/nix/store")
+        assert logged.contains(":/work")
+        assert logged.contains("--hostname=nspt")
+        assert logged.contains("--machine=venesection-nrun1")
+
+        // Session directory wiped cleanly after `run` exits
+        let run_sdir = std.path.join(state_dir, "sessions/nrun1")
+        assert !(std.sys.Fs.exists(run_sdir) catch { std.sys.IoError { .. } => true })
+
+        // 2. Persistent `up --mode nspawn` -> `ls --json` shows mode=nspawn -> `down` reaps & wipes
+        let up_res = run_bin(bin, ["up", "--name", "nsup1", "--mode", "nspawn"], work_proj, env)
+        assert_cmd_ok("up --mode nspawn", up_res)
+
+        let ls_res = run_bin(bin, ["ls", "--json"], work_proj, env)
+        assert_cmd_ok("ls --json nspawn", ls_res)
+        assert ls_res.stdout.contains("\"mode\":\"nspawn\"")
+        assert ls_res.stdout.contains("\"alive\":true")
+
+        let sj_path = std.path.join(state_dir, "sessions/nsup1/session.json")
+        let rec = state.decode_session(read_file_str(sj_path))?
+        assert state.effective_mode(rec) == "nspawn"
+        assert linux_ns.is_anchor_alive(rec.anchor_pid, rec.anchor_start_ticks)
+
+        let down_res = run_bin(bin, ["down", "nsup1"], work_proj, env)
+        assert_cmd_ok("down nsup1", down_res)
+        assert !linux_ns.is_anchor_alive(rec.anchor_pid, rec.anchor_start_ticks)
+        let up_sdir = std.path.join(state_dir, "sessions/nsup1")
+        assert !(std.sys.Fs.exists(up_sdir) catch { std.sys.IoError { .. } => true })
+    }
+}
+
+test "E2E mock-shim vm backend: preflight failure, up spawns virtiofsd + qemu, ls --json, down reaps all" {
+    assert version_text().starts_with("venesection ")
+    provide { std.sys.Host, linux_ns.Linux } {
+        let .Some(bin) = find_release_binary() else { return }
+        let tmp = std.r#test.TempDir.with_prefix("venesection-e2e-vm-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let state_dir = std.path.join(tmp.path(), "state")
+        let cache_dir = std.path.join(tmp.path(), "cache")
+        let home_dir = std.path.join(tmp.path(), "home")
+        let work_proj = std.path.join(tmp.path(), "proj")
+        std.sys.Fs.make_dir_all(state_dir)?
+        std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.Fs.make_dir_all(home_dir)?
+        std.sys.Fs.make_dir_all(work_proj)?
+
+        let fake_kernel = std.path.join(tmp.path(), "fake-bzImage")
+        write_file_str(fake_kernel, "not-a-real-kernel")
+
+        let qemu_argv_log = std.path.join(tmp.path(), "qemu-argv.log")
+        let qemu_shim = std.path.join(tmp.path(), "mock-qemu.sh")
+        make_exec_script(
+            qemu_shim,
+            "#!/bin/sh\nprintf '%s\\n' \"$$@\" > '$qemu_argv_log'\nexec sleep 60\n",
+        )
+
+        let vfs_shim = std.path.join(tmp.path(), "mock-virtiofsd.sh")
+        make_exec_script(
+            vfs_shim,
+            "#!/bin/sh\nSOCK=\"\"\nfor a in \"$$@\"; do\n  case \"$$a\" in\n    --socket-path=*) SOCK=\"$${a#--socket-path=}\" ;;\n  esac\ndone\nif [ -n \"$$SOCK\" ]; then\n  : > \"$$SOCK\"\nfi\nexec sleep 60\n",
+        )
+
+        let base_env = build_test_env(state_dir, cache_dir, home_dir)
+        let bad_env: Vec<str> = base_env.clone()
+        bad_env.push("VENESECTION_QEMU_BIN=/nonexistent/qemu-system-x86_64")
+        let init_res = run_bin(bin, ["init", "--name", "vmtest", "--packages", "jq"], work_proj, base_env)
+        assert_cmd_ok("init vm", init_res)
+
+        // Append a persistent cache so we verify cache_0 virtiofs share is also spawned & reaped
+        let conf_path = std.path.join(work_proj, "system.conf")
+        let conf_txt = read_file_str(conf_path)
+        conf_txt.push("\n[[cache]]\nname = \"vmcache\"\ntarget = \"/root/.vmcache\"\nttl = \"1d\"\nscope = \"project\"\n")
+        write_file_str(conf_path, conf_txt)
+
+        // 1. Preflight error when QEMU binary override does not exist (zero leftover session dirs!)
+        let fail_res = run_bin(bin, ["up", "--name", "vmfail", "--mode", "vm"], work_proj, bad_env)
+        assert exit_code_of(fail_res) != 0
+        assert fail_res.stderr.contains("VENESECTION_QEMU_BIN")
+        let fail_sdir = std.path.join(state_dir, "sessions/vmfail")
+        assert !(std.sys.Fs.exists(fail_sdir) catch { std.sys.IoError { .. } => true })
+
+        // 2. Successful mock-shim `up --mode vm`
+        let env: Vec<str> = base_env.clone()
+        env.push("VENESECTION_QEMU_BIN=$qemu_shim")
+        env.push("VENESECTION_VIRTIOFSD_BIN=$vfs_shim")
+        env.push("VENESECTION_VM_KERNEL=$fake_kernel")
+
+        let up_res = run_bin(bin, ["up", "--name", "vm1", "--mode", "vm"], work_proj, env)
+        assert_cmd_ok("up --mode vm", up_res)
+
+        assert linux_ns.wait_for_file_exists(qemu_argv_log, 5000)
+        let qlog = read_file_str(qemu_argv_log)
+        assert qlog.contains("memory-backend-memfd")
+        assert qlog.contains("vhost-user-fs-pci,chardev=vfs_rootfs,tag=rootfs")
+        assert qlog.contains("vhost-user-fs-pci,chardev=vfs_work,tag=work")
+        assert qlog.contains("vhost-user-fs-pci,chardev=vfs_nixstore,tag=nixstore")
+        assert qlog.contains("vhost-user-fs-pci,chardev=vfs_cache_0,tag=cache_0")
+        assert qlog.contains("-qmp")
+        assert qlog.contains("vm-qmp.sock")
+
+        let ls_res = run_bin(bin, ["ls", "--json"], work_proj, env)
+        assert_cmd_ok("ls --json vm", ls_res)
+        assert ls_res.stdout.contains("\"mode\":\"vm\"")
+        assert ls_res.stdout.contains("\"alive\":true")
+
+        let sj_path = std.path.join(state_dir, "sessions/vm1/session.json")
+        let rec = state.decode_session(read_file_str(sj_path))?
+        assert state.effective_mode(rec) == "vm"
+        assert rec.helper_pids.len() == 4
+        assert rec.helper_start_ticks.len() == 4
+        assert !rec.vm_qmp_sock.is_empty()
+        assert linux_ns.is_anchor_alive(rec.anchor_pid, rec.anchor_start_ticks)
+        for i in 0..rec.helper_pids.len() {
+            assert linux_ns.is_anchor_alive(rec.helper_pids[i], rec.helper_start_ticks[i])
+        }
+
+        // 3. `down` kills mock QEMU AND every mock virtiofsd PID and wipes session dir
+        let down_res = run_bin(bin, ["down", "vm1"], work_proj, env)
+        assert_cmd_ok("down vm1", down_res)
+        assert !linux_ns.is_anchor_alive(rec.anchor_pid, rec.anchor_start_ticks)
+        for i in 0..rec.helper_pids.len() {
+            assert !linux_ns.is_anchor_alive(rec.helper_pids[i], rec.helper_start_ticks[i])
+        }
+        let vm_sdir = std.path.join(state_dir, "sessions/vm1")
+        assert !(std.sys.Fs.exists(vm_sdir) catch { std.sys.IoError { .. } => true })
     }
 }

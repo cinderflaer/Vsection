@@ -164,6 +164,7 @@ test "generate rejects unpinned config, bad flake name, and nix injection" {
             shell: "/bin/bash",
             workdir: "/work",
             user: "root",
+            mode: "ns",
             network: true,
             network_mode: "host",
             network_allow: [],
@@ -190,6 +191,7 @@ test "generate rejects unpinned config, bad flake name, and nix injection" {
             caches: [],
             mounts: [],
             limits: conf.empty_limits(),
+            vm: conf.default_vm_config(),
         }
         assert (try generate(cfg)).is_err()
     }

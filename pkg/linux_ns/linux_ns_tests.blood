@@ -1212,3 +1212,158 @@ test "parse_stat_fields decodes synthetic 128-byte aarch64 struct stat" {
     assert sf.mtime_sec == 1700000002i64
     assert sf.mtime_nsec == 987654321i64
 }
+
+test "build_nspawn_argv emits expected overlay, binds, network, user, env, and command" {
+    let argv = build_nspawn_argv(NspawnSpec {
+        bin: "/usr/bin/systemd-nspawn"
+        machine_id: "demo/app:1!"
+        hostname: "demo-box"
+        rootfs_path: "/nix/store/abc-rootfs"
+        upper_dir: "/state/sessions/demo/upper"
+        workdir_host: "/state/sessions/demo/work"
+        workdir_guest: "/work"
+        caches: [
+            BindMount {
+                host_path: "/cache/cargo"
+                guest_path: "/root/.cargo"
+                read_only: false
+            },
+        ]
+        mounts: [
+            BindMount {
+                host_path: "/host/ro"
+                guest_path: "/mnt/ro"
+                read_only: true
+            },
+        ]
+        network: false
+        user_name: "builder"
+        env: ["LANG=C.UTF-8", "FOO=bar"]
+        cmd: ["/bin/sh", "-c", "echo hi"]
+    })
+    assert argv[0] == "/usr/bin/systemd-nspawn"
+    assert argv.contains("--quiet")
+    assert argv.contains("--register=no")
+    assert argv.contains("--keep-unit")
+    assert argv.contains("--machine=venesection-demo-app-1-")
+    assert argv.contains("--hostname=demo-box")
+    assert argv.contains("--directory=/nix/store/abc-rootfs")
+    assert argv.contains("--overlay=/nix/store/abc-rootfs:/state/sessions/demo/upper:/")
+    assert argv.contains("--bind-ro=/nix/store:/nix/store")
+    assert argv.contains("--bind=/state/sessions/demo/work:/work")
+    assert argv.contains("--bind=/cache/cargo:/root/.cargo")
+    assert argv.contains("--bind-ro=/host/ro:/mnt/ro")
+    assert argv.contains("--private-network")
+    assert argv.contains("--chdir=/work")
+    assert argv.contains("--user=builder")
+    assert argv.contains("--setenv=LANG=C.UTF-8")
+    assert argv.contains("--setenv=FOO=bar")
+    assert argv.contains("--")
+    assert argv[argv.len() - 1] == "echo hi"
+
+    // Root + host network omits --private-network and --user
+    let argv_root = build_nspawn_argv(NspawnSpec {
+        bin: ""
+        machine_id: "plain"
+        hostname: "plain"
+        rootfs_path: "/nix/store/r"
+        upper_dir: "/u"
+        workdir_host: "/w"
+        workdir_guest: "/work"
+        caches: []
+        mounts: []
+        network: true
+        user_name: "root"
+        env: []
+        cmd: []
+    })
+    assert argv_root[0] == "systemd-nspawn"
+    assert !argv_root.contains("--private-network")
+    assert !argv_root.contains("--user=root")
+    assert !argv_root.contains("--")
+}
+
+test "build_virtiofsd_argv emits rootless flags and optional --readonly" {
+    let rw = build_virtiofsd_argv("/usr/libexec/virtiofsd", "/s/vfs.sock", "/shared", false)
+    assert rw[0] == "/usr/libexec/virtiofsd"
+    assert rw.contains("--socket-path=/s/vfs.sock")
+    assert rw.contains("--shared-dir=/shared")
+    assert rw.contains("--sandbox=none")
+    assert rw.contains("--cache=auto")
+    assert !rw.contains("--readonly")
+
+    let ro = build_virtiofsd_argv("", "/s/nix.sock", "/nix/store", true)
+    assert ro[0] == "virtiofsd"
+    assert ro.contains("--readonly")
+}
+
+test "build_qemu_vm_argv supports x86_64 and aarch64 with virtiofs, memfd, QMP, and networking" {
+    let shares: Vec<VirtiofsShare> = [
+        VirtiofsShare { tag: "rootfs", sock_path: "/s/vfs-rootfs.sock", shared_dir: "/r", read_only: false },
+        VirtiofsShare { tag: "work", sock_path: "/s/vfs-work.sock", shared_dir: "/w", read_only: false },
+        VirtiofsShare { tag: "nixstore", sock_path: "/s/vfs-nixstore.sock", shared_dir: "/nix/store", read_only: true },
+        VirtiofsShare { tag: "cache_0", sock_path: "/s/vfs-cache-0.sock", shared_dir: "/c0", read_only: false },
+    ]
+    let x86 = build_qemu_vm_argv(QemuVmSpec {
+        arch: .X86_64
+        bin: ""
+        vcpus: 4
+        memory_bytes: 2147483648
+        kernel: "/boot/bzImage"
+        initrd: "/boot/initrd"
+        hostname: "vm-x86"
+        workdir_guest: "/work"
+        network: true
+        console_log: "/s/vm-console.log"
+        qmp_sock: "/s/vm-qmp.sock"
+        shares: shares
+    })
+    assert x86[0] == "qemu-system-x86_64"
+    assert x86.contains("q35,accel=kvm")
+    assert x86.contains("host")
+    assert x86.contains("4")
+    assert x86.contains("2048M")
+    assert x86.contains("memory-backend-memfd,id=mem,size=2048M,share=on")
+    assert x86.contains("node,memdev=mem")
+    assert x86.contains("socket,id=vfs_rootfs,path=/s/vfs-rootfs.sock")
+    assert x86.contains("vhost-user-fs-pci,chardev=vfs_rootfs,tag=rootfs")
+    assert x86.contains("socket,id=vfs_work,path=/s/vfs-work.sock")
+    assert x86.contains("vhost-user-fs-pci,chardev=vfs_work,tag=work")
+    assert x86.contains("socket,id=vfs_nixstore,path=/s/vfs-nixstore.sock")
+    assert x86.contains("vhost-user-fs-pci,chardev=vfs_nixstore,tag=nixstore")
+    assert x86.contains("socket,id=vfs_cache_0,path=/s/vfs-cache-0.sock")
+    assert x86.contains("vhost-user-fs-pci,chardev=vfs_cache_0,tag=cache_0")
+    assert x86.contains("-kernel")
+    assert x86.contains("/boot/bzImage")
+    assert x86.contains("-initrd")
+    assert x86.contains("/boot/initrd")
+    assert x86.contains("rootfstype=virtiofs root=rootfs rw console=ttyS0 quiet venesection.hostname=vm-x86 venesection.workdir=/work")
+    assert x86.contains("-nographic")
+    assert x86.contains("file:/s/vm-console.log")
+    assert x86.contains("unix:/s/vm-qmp.sock,server=on,wait=off")
+    assert x86.contains("user,id=net0")
+    assert x86.contains("virtio-net-pci,netdev=net0")
+
+    let arm = build_qemu_vm_argv(QemuVmSpec {
+        arch: .AArch64
+        bin: ""
+        vcpus: 2
+        memory_bytes: 134217728
+        kernel: "/boot/Image"
+        initrd: ""
+        hostname: "vm-arm"
+        workdir_guest: "/workspace"
+        network: false
+        console_log: "/s/arm-console.log"
+        qmp_sock: "/s/arm-qmp.sock"
+        shares: []
+    })
+    assert arm[0] == "qemu-system-aarch64"
+    assert arm.contains("virt,accel=kvm")
+    assert arm.contains("128M")
+    assert arm.contains("memory-backend-memfd,id=mem,size=128M,share=on")
+    assert !arm.contains("-initrd")
+    assert arm.contains("rootfstype=virtiofs root=rootfs rw console=ttyAMA0 quiet venesection.hostname=vm-arm venesection.workdir=/workspace")
+    assert arm.contains("-nic")
+    assert arm.contains("none")
+}

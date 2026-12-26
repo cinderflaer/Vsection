@@ -1039,3 +1039,87 @@ test "blood template auto-detects x86_64 and aarch64 archives and SHA-256 sums" 
     assert script.contains("linux-arm64")
     assert script.contains("d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e")
 }
+
+test "parse [system].mode and [vm] config with validation and env_id invariance" {
+    let base_src = """
+    [system]
+    name = "be-test"
+
+    [nix]
+    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
+    rev = "0123456789abcdef0123456789abcdef01234567"
+    nar_hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    """
+    let c_default = parse(base_src)?
+    assert c_default.mode == "ns"
+    assert c_default.vm.vcpus == 2
+    assert c_default.vm.memory_bytes == 2147483648
+    assert c_default.vm.kernel == ""
+    assert c_default.vm.initrd == ""
+    assert c_default.vm.virtiofsd == ""
+
+    let nspawn_src = """
+    [system]
+    name = "be-test"
+    mode = "nspawn"
+
+    [nix]
+    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
+    rev = "0123456789abcdef0123456789abcdef01234567"
+    nar_hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    """
+    let c_nspawn = parse(nspawn_src)?
+    assert c_nspawn.mode == "nspawn"
+    assert compute_env_id(c_nspawn) == compute_env_id(c_default)
+
+    let vm_src = """
+    [system]
+    name = "be-test"
+    mode = "vm"
+
+    [nix]
+    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
+    rev = "0123456789abcdef0123456789abcdef01234567"
+    nar_hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+
+    [vm]
+    vcpus = 4
+    memory = "4G"
+    kernel = "/boot/bzImage"
+    initrd = "/boot/initrd.img"
+    virtiofsd = "/usr/libexec/virtiofsd"
+    """
+    let c_vm = parse(vm_src)?
+    assert c_vm.mode == "vm"
+    assert c_vm.vm.vcpus == 4
+    assert c_vm.vm.memory_bytes == 4294967296
+    assert c_vm.vm.kernel == "/boot/bzImage"
+    assert c_vm.vm.initrd == "/boot/initrd.img"
+    assert c_vm.vm.virtiofsd == "/usr/libexec/virtiofsd"
+    assert compute_env_id(c_vm) == compute_env_id(c_default)
+    assert compute_env_id_for_system(c_vm, "aarch64-linux") == compute_env_id_for_system(c_default, "aarch64-linux")
+
+    // Invalid mode rejected
+    assert (try parse(base_src.replace("name = \"be-test\"", "name = \"be-test\"\nmode = \"docker\""))).is_err()
+
+    // Bounds checks for [vm].vcpus and [vm].memory
+    assert (try parse_vm_vcpus(0)).is_err()
+    assert (try parse_vm_vcpus(-1)).is_err()
+    assert (try parse_vm_vcpus(257)).is_err()
+    assert parse_vm_vcpus(1)? == 1
+    assert parse_vm_vcpus(256)? == 256
+
+    assert (try parse_vm_memory("64M")).is_err()
+    assert (try parse_vm_memory("127M")).is_err()
+    assert parse_vm_memory("128M")? == 134217728
+    assert parse_vm_memory("1T")? == 1099511627776
+    assert (try parse_vm_memory("2T")).is_err()
+
+    // Path validation for [vm].{kernel,initrd,virtiofsd}
+    validate_opt_abs_path("", "vm.kernel")?
+    validate_opt_abs_path("/boot/vmlinuz", "vm.kernel")?
+    assert (try validate_opt_abs_path("relative/bzImage", "vm.kernel")).is_err()
+    assert (try validate_opt_abs_path("/boot/../etc/passwd", "vm.kernel")).is_err()
+    assert (try validate_opt_abs_path("/boot/vmlinuz\n", "vm.kernel")).is_err()
+    assert (try parse(vm_src.replace("kernel = \"/boot/bzImage\"", "kernel = \"rel/bzImage\""))).is_err()
+}

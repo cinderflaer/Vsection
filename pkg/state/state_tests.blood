@@ -25,6 +25,10 @@ priv fn sample_session(id: str, name: str, pid: u64, ticks: u64) -> SessionRecor
         proxy_pid: .None
         proxy_start_ticks: .None
         proxy_port: .None
+        mode: ""
+        helper_pids: []
+        helper_start_ticks: []
+        vm_qmp_sock: ""
     }
 }
 
@@ -190,6 +194,11 @@ test "JSON round-trips for SessionRecord, CacheMeta, GcRootMeta" {
     assert legacy.proxy_pid == .None
     assert legacy.proxy_start_ticks == .None
     assert legacy.proxy_port == .None
+    assert legacy.mode == ""
+    assert legacy.helper_pids.is_empty()
+    assert legacy.helper_start_ticks.is_empty()
+    assert legacy.vm_qmp_sock == ""
+    assert effective_mode(legacy) == "ns"
     assert effective_network_mode(legacy) == "host"
 
     let legacy_nonet = legacy.clone()
@@ -327,4 +336,37 @@ test "snapshot paths, fs_backend_name, and SnapshotMeta JSON round-trip" {
     assert decoded.whiteouts[1] == "usr/share/doc/old"
 
     assert (try decode_snapshot_meta("not json")).is_err()
+}
+
+test "SessionRecord round-trips mode, helper_pids, helper_start_ticks, and vm_qmp_sock" {
+    let layout = Layout {
+        state_dir: "/var/state/venesection"
+        cache_dir: "/var/cache/venesection"
+    }
+    assert session_vm_qmp_sock_path(layout, "vm-1") == "/var/state/venesection/sessions/vm-1/vm-qmp.sock"
+    assert session_vm_console_log_path(layout, "vm-1") == "/var/state/venesection/sessions/vm-1/vm-console.log"
+
+    let rec = sample_session("vm-1", "vm", 9001, 55555)
+    assert effective_mode(rec) == "ns"
+    let base_json = encode_session(rec)
+    assert !base_json.contains("helper_pids")
+    assert !base_json.contains("vm_qmp_sock")
+
+    let vm_rec = sample_session("vm-1", "vm", 9001, 55555)
+    vm_rec.mode = "vm"
+    vm_rec.helper_pids = [101, 102, 103]
+    vm_rec.helper_start_ticks = [1001, 1002, 1003]
+    vm_rec.vm_qmp_sock = "/var/state/venesection/sessions/vm-1/vm-qmp.sock"
+    let encoded = encode_session(vm_rec)
+    assert encoded.contains("\"mode\":\"vm\"")
+    assert encoded.contains("helper_pids")
+    assert encoded.contains("vm_qmp_sock")
+    let decoded = decode_session(encoded)?
+    assert effective_mode(decoded) == "vm"
+    assert decoded.helper_pids.len() == 3
+    assert decoded.helper_pids[0] == 101
+    assert decoded.helper_pids[2] == 103
+    assert decoded.helper_start_ticks.len() == 3
+    assert decoded.helper_start_ticks[1] == 1002
+    assert decoded.vm_qmp_sock == "/var/state/venesection/sessions/vm-1/vm-qmp.sock"
 }

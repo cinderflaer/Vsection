@@ -40,6 +40,22 @@ pub struct SessionRecord {
     pub proxy_start_ticks: Option<u64>
     @std.Json(omit_empty)
     pub proxy_port: Option<u16>
+    @std.Json(omit_empty)
+    pub mode: str
+    @std.Json(omit_empty)
+    pub helper_pids: Vec<u64>
+    @std.Json(omit_empty)
+    pub helper_start_ticks: Vec<u64>
+    @std.Json(omit_empty)
+    pub vm_qmp_sock: str
+}
+
+pub fn effective_mode(rec: SessionRecord) -> str {
+    if rec.mode.is_empty() {
+        "ns"
+    } else {
+        rec.mode.clone()
+    }
 }
 
 pub fn effective_network_mode(rec: SessionRecord) -> str {
@@ -157,6 +173,14 @@ pub fn session_sock_path(layout: Layout, session_id: str) -> str {
 
 pub fn session_proxy_sock_path(layout: Layout, session_id: str) -> str {
     std.path.join(session_dir(layout, session_id), "proxy.sock")
+}
+
+pub fn session_vm_qmp_sock_path(layout: Layout, session_id: str) -> str {
+    std.path.join(session_dir(layout, session_id), "vm-qmp.sock")
+}
+
+pub fn session_vm_console_log_path(layout: Layout, session_id: str) -> str {
+    std.path.join(session_dir(layout, session_id), "vm-console.log")
 }
 
 pub fn anchor_config_path(layout: Layout, session_id: str) -> str {

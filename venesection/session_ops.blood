@@ -249,6 +249,15 @@ pub fn resolve_config_for_session(
     if opts.user is .Some(u) {
         cfg.user = u.clone()
     }
+    if opts.mode is .Some(m) {
+        conf.validate_backend_mode(m) catch {
+            e => fail cli_err(e.msg)
+        }
+        cfg.mode = m.clone()
+    }
+    if cfg.mode != "ns" && cfg.network_mode == "allowlist" {
+        fail cli_err("network = \"allowlist\" is currently supported only with mode = \"ns\" (selected mode = \"${cfg.mode}\")")
+    }
     if opts.memory_max is .Some(m) {
         cfg.limits.memory_max_bytes = .Some(m)
     }
@@ -390,21 +399,240 @@ priv fn rollback_destroy_session(layout: state.Layout, rec: state.SessionRecord)
     }
 }
 
+priv fn resolve_executable_candidate(path: str) -> Option<str> needs { linux_ns.Linux } {
+    if path.is_empty() {
+        return .None
+    }
+    if linux_ns.is_exec_file(path) {
+        .Some(path.clone())
+    } else {
+        .None
+    }
+}
+
+priv fn find_in_path_or_fallbacks(
+    bin_name: str,
+    extra_fallbacks: Vec<str>,
+) -> Option<str> needs { std.sys.Env, linux_ns.Linux } {
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    if !path_env.is_empty() {
+        let dirs = path_env.split(":")
+        for d in dirs {
+            if d.is_empty() {
+                continue
+            }
+            let cand = std.path.join(d, bin_name)
+            if resolve_executable_candidate(cand) is .Some(found) {
+                return .Some(found)
+            }
+        }
+    }
+    for fb in extra_fallbacks {
+        if resolve_executable_candidate(fb) is .Some(found) {
+            return .Some(found)
+        }
+    }
+    .None
+}
+
+priv struct NspawnPrereqs {
+    pub bin: str
+    pub is_shim: bool
+}
+
+priv fn preflight_nspawn() -> NspawnPrereqs needs { std.sys.Env, linux_ns.Linux } fails { CliError } {
+    if std.sys.Env.var("VENESECTION_NSPAWN_BIN") is .Some(ov) {
+        if !ov.is_empty() {
+            if resolve_executable_candidate(ov) is .Some(found) {
+                return NspawnPrereqs { bin: found, is_shim: true }
+            }
+            fail cli_err("VENESECTION_NSPAWN_BIN='$ov' does not exist or is not executable")
+        }
+    }
+    let found = find_in_path_or_fallbacks(
+        "systemd-nspawn",
+        ["/run/current-system/sw/bin/systemd-nspawn", "/usr/bin/systemd-nspawn"],
+    )
+    let .Some(bin) = found else {
+        fail cli_err("mode = \"nspawn\" requires systemd-nspawn (not found on PATH or standard locations); install systemd or use default mode = \"ns\"")
+    }
+    if linux_ns.current_uid() != 0 {
+        fail cli_err("mode = \"nspawn\" requires root privileges (run with sudo) or use default rootless mode = \"ns\"")
+    }
+    NspawnPrereqs { bin: bin, is_shim: false }
+}
+
+priv struct VmPrereqs {
+    pub arch: linux_ns.LinuxArch
+    pub qemu_bin: str
+    pub virtiofsd_bin: str
+    pub kernel: str
+    pub initrd: str
+    pub is_shim: bool
+}
+
+priv fn preflight_vm(vm_cfg: conf.VmConfig) -> VmPrereqs needs { std.sys.Env, linux_ns.Linux } fails { CliError } {
+    let arch = linux_ns.detect_host_arch() catch {
+        e => fail cli_err("mode = \"vm\" failed to detect host architecture: ${e.msg}")
+    }
+    let is_shim = false
+    let qemu_bin = ""
+    if std.sys.Env.var("VENESECTION_QEMU_BIN") is .Some(ov) {
+        if !ov.is_empty() {
+            if resolve_executable_candidate(ov) is .Some(found) {
+                qemu_bin = found
+                is_shim = true
+            } else {
+                fail cli_err("VENESECTION_QEMU_BIN='$ov' does not exist or is not executable")
+            }
+        }
+    }
+    if qemu_bin.is_empty() {
+        let qname = linux_ns.qemu_bin_name_for_arch(arch)
+        let qfound = find_in_path_or_fallbacks(
+            qname,
+            ["/run/current-system/sw/bin/$qname", "/usr/bin/$qname"],
+        )
+        let .Some(found) = qfound else {
+            fail cli_err("mode = \"vm\" requires $qname (not found on PATH or standard locations); install QEMU or use default mode = \"ns\"")
+        }
+        qemu_bin = found
+    }
+
+    let virtiofsd_bin = ""
+    if std.sys.Env.var("VENESECTION_VIRTIOFSD_BIN") is .Some(ov) {
+        if !ov.is_empty() {
+            if resolve_executable_candidate(ov) is .Some(found) {
+                virtiofsd_bin = found
+            } else {
+                fail cli_err("VENESECTION_VIRTIOFSD_BIN='$ov' does not exist or is not executable")
+            }
+        }
+    }
+    if virtiofsd_bin.is_empty() && !vm_cfg.virtiofsd.is_empty() {
+        if resolve_executable_candidate(vm_cfg.virtiofsd) is .Some(found) {
+            virtiofsd_bin = found
+        } else {
+            fail cli_err("[vm].virtiofsd '${vm_cfg.virtiofsd}' does not exist or is not executable")
+        }
+    }
+    if virtiofsd_bin.is_empty() {
+        let vfound = find_in_path_or_fallbacks(
+            "virtiofsd",
+            [
+                "/run/current-system/sw/bin/virtiofsd",
+                "/usr/libexec/virtiofsd",
+                "/usr/bin/virtiofsd",
+            ],
+        )
+        let .Some(found) = vfound else {
+            fail cli_err("mode = \"vm\" requires virtiofsd (not found on PATH, /usr/libexec/virtiofsd, or [vm].virtiofsd)")
+        }
+        virtiofsd_bin = found
+    }
+
+    let kernel = ""
+    if !vm_cfg.kernel.is_empty() {
+        let kind = linux_ns.stat_path_kind(vm_cfg.kernel) catch { linux_ns.Error { .. } => 0u8 }
+        if kind != 2 {
+            fail cli_err("[vm].kernel '${vm_cfg.kernel}' does not exist")
+        }
+        kernel = vm_cfg.kernel.clone()
+    } else if std.sys.Env.var("VENESECTION_VM_KERNEL") is .Some(ov) {
+        if !ov.is_empty() {
+            let kind = linux_ns.stat_path_kind(ov) catch { linux_ns.Error { .. } => 0u8 }
+            if kind != 2 {
+                fail cli_err("VENESECTION_VM_KERNEL='$ov' does not exist")
+            }
+            kernel = ov
+        }
+    }
+    if kernel.is_empty() {
+        let kcandidates = ["/run/current-system/kernel", "/boot/vmlinuz"]
+        for kc in kcandidates {
+            let kind = linux_ns.stat_path_kind(kc) catch { linux_ns.Error { .. } => 0u8 }
+            if kind == 2 {
+                kernel = kc.clone()
+                break
+            }
+        }
+    }
+    if kernel.is_empty() {
+        fail cli_err("mode = \"vm\" requires a Linux kernel image (set [vm].kernel or VENESECTION_VM_KERNEL)")
+    }
+
+    let initrd = vm_cfg.initrd.clone()
+    if !initrd.is_empty() {
+        let kind = linux_ns.stat_path_kind(initrd) catch { linux_ns.Error { .. } => 0u8 }
+        if kind != 2 {
+            fail cli_err("[vm].initrd '$initrd' does not exist")
+        }
+    }
+
+    if !is_shim && !linux_ns.can_rw_path("/dev/kvm") {
+        fail cli_err("mode = \"vm\" requires read/write access to /dev/kvm (add your user to the kvm group or use mode = \"ns\")")
+    }
+
+    VmPrereqs {
+        arch: arch
+        qemu_bin: qemu_bin
+        virtiofsd_bin: virtiofsd_bin
+        kernel: kernel
+        initrd: initrd
+        is_shim: is_shim
+    }
+}
+
+priv fn host_env_passthrough() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let keys = ["PATH", "HOME", "TERM", "LANG", "XDG_RUNTIME_DIR", "USER", "LOGNAME"]
+    for k in keys {
+        if std.sys.Env.var(k) is .Some(v) {
+            if !v.is_empty() {
+                out.push("$k=$v")
+            }
+        }
+    }
+    out
+}
+
+priv fn stop_helpers_best_effort(pids: Vec<u64>, ticks: Vec<u64>) needs { linux_ns.Linux } {
+    let n = if pids.len() < ticks.len() { pids.len() } else { ticks.len() }
+    for i in 0..n {
+        linux_ns.stop_process_best_effort(pids[i], ticks[i])
+    }
+}
+
 pub fn destroy_session_by_record(
     layout: state.Layout,
     rec: state.SessionRecord,
 ) needs { linux_ns.Linux } fails { CliError } {
-    let sock_path = state.session_sock_path(layout, rec.id)
-    linux_ns.stop_anchor(sock_path, rec.anchor_pid, rec.anchor_start_ticks) catch {
-        e => fail cli_err("failed to stop anchor for '${rec.id}': ${e.msg}")
-    }
-    if rec.proxy_pid is .Some(ppid) {
-        if rec.proxy_start_ticks is .Some(pticks) {
-            linux_ns.stop_proxy(ppid, pticks)
+    let mode = state.effective_mode(rec)
+    if mode == "ns" {
+        let sock_path = state.session_sock_path(layout, rec.id)
+        linux_ns.stop_anchor(sock_path, rec.anchor_pid, rec.anchor_start_ticks) catch {
+            e => fail cli_err("failed to stop anchor for '${rec.id}': ${e.msg}")
         }
-    }
-    if !rec.cgroup_path.is_empty() {
-        linux_ns.remove_cgroup_best_effort(rec.cgroup_path)
+        if rec.proxy_pid is .Some(ppid) {
+            if rec.proxy_start_ticks is .Some(pticks) {
+                linux_ns.stop_proxy(ppid, pticks)
+            }
+        }
+        if !rec.cgroup_path.is_empty() {
+            linux_ns.remove_cgroup_best_effort(rec.cgroup_path)
+        }
+    } else if mode == "nspawn" {
+        linux_ns.stop_process_by_pid_ticks(rec.anchor_pid, rec.anchor_start_ticks) catch {
+            e => fail cli_err("failed to stop nspawn session '${rec.id}': ${e.msg}")
+        }
+    } else if mode == "vm" {
+        if !rec.vm_qmp_sock.is_empty() {
+            linux_ns.send_qmp_quit(rec.vm_qmp_sock)
+        }
+        linux_ns.stop_process_by_pid_ticks(rec.anchor_pid, rec.anchor_start_ticks) catch {
+            e => fail cli_err("failed to stop VM process for '${rec.id}': ${e.msg}")
+        }
+        stop_helpers_best_effort(rec.helper_pids, rec.helper_start_ticks)
     }
     let sdir = state.session_dir(layout, rec.id)
     linux_ns.wipe_dir_safe(sdir) catch {
@@ -590,6 +818,11 @@ pub fn create_session(
     // 2. Resolve project or scratch config + build/reuse rootfs.
     let resolved = resolve_config_for_session(layout, opts, now)?
     let cfg = resolved.cfg
+    if cfg.mode == "nspawn" {
+        let _ = preflight_nspawn()?
+    } else if cfg.mode == "vm" {
+        let _ = preflight_vm(cfg.vm)?
+    }
     let built = ensure_rootfs_built(layout, cfg, now)?
     let rootfs_path = built.store_path
     let env_id = built.env_id
@@ -702,7 +935,226 @@ pub fn create_session(
         .None
     }
 
-    // 8. If network = "allowlist", start the host-side Pure-Blood allowlist proxy BEFORE the anchor
+    // 8. Non-default backends (`nspawn` and `vm`) bypass the rootless anchor entirely.
+    if cfg.mode == "nspawn" {
+        let prereqs = preflight_nspawn() catch {
+            e => {
+                rollback_wipe_dir(sdir)
+                fail e
+            }
+        }
+        let user_spec = conf.parse_user_spec(cfg.user) catch {
+            e => {
+                rollback_wipe_dir(sdir)
+                fail cli_err("invalid system.user '${cfg.user}': ${e.msg}")
+            }
+        }
+        let env_keys: Vec<str> = []
+        let env_vals: Vec<str> = []
+        for ev in cfg.env {
+            env_keys.push(ev.key.clone())
+            env_vals.push(ev.value.clone())
+        }
+        let rec = state.SessionRecord {
+            id: session_id.clone()
+            name: cfg.name.clone()
+            env_id: env_id
+            conf_path: resolved.conf_path
+            rootfs_path: rootfs_path.clone()
+            workdir_guest: cfg.workdir.clone()
+            workdir_host: work_dir.clone()
+            hostname: cfg.hostname.clone()
+            shell: cfg.shell.clone()
+            network: cfg.network
+            gui: cfg.gui
+            anchor_pid: 0
+            anchor_start_ticks: 0
+            created_at: now
+            env_keys: env_keys
+            env_vals: env_vals
+            cache_keys: ensured_caches.keys
+            cgroup_path: ""
+            user: if user_spec.uid == 0 && user_spec.gid == 0 && user_spec.name == "root" { "" } else { cfg.user.clone() }
+            network_mode: if cfg.network_mode == "host" { "" } else { cfg.network_mode.clone() }
+            proxy_pid: .None
+            proxy_start_ticks: .None
+            proxy_port: .None
+            mode: "nspawn"
+            helper_pids: []
+            helper_start_ticks: []
+            vm_qmp_sock: ""
+        }
+        let guest_env = build_guest_env(rec, user_spec)
+        let argv = linux_ns.build_nspawn_argv(linux_ns.NspawnSpec {
+            bin: prereqs.bin.clone()
+            machine_id: session_id.clone()
+            hostname: cfg.hostname.clone()
+            rootfs_path: rootfs_path
+            upper_dir: std.path.join(sdir, "upper")
+            workdir_host: work_dir
+            workdir_guest: cfg.workdir.clone()
+            caches: ensured_caches.mounts
+            mounts: bind_mounts
+            network: cfg.network
+            user_name: user_spec.name.clone()
+            env: guest_env
+            cmd: ["/bin/sh", "-c", "while true; do sleep 3600; done"]
+        })
+        let handle = linux_ns.spawn_daemon_command(prereqs.bin, argv, host_env_passthrough(), .None) catch {
+            e => {
+                rollback_wipe_dir(sdir)
+                fail cli_err("failed to start systemd-nspawn session: ${e.msg}")
+            }
+        }
+        rec.anchor_pid = handle.pid
+        rec.anchor_start_ticks = handle.start_ticks
+        write_str_atomic(state.session_json_path(layout, session_id), state.encode_session(rec)) catch {
+            e => {
+                rollback_destroy_session(layout, rec)
+                fail e
+            }
+        }
+        return rec
+    }
+
+    if cfg.mode == "vm" {
+        let prereqs = preflight_vm(cfg.vm) catch {
+            e => {
+                rollback_wipe_dir(sdir)
+                fail e
+            }
+        }
+        let user_spec = conf.parse_user_spec(cfg.user) catch {
+            e => {
+                rollback_wipe_dir(sdir)
+                fail cli_err("invalid system.user '${cfg.user}': ${e.msg}")
+            }
+        }
+        let shares: Vec<linux_ns.VirtiofsShare> = [
+            linux_ns.VirtiofsShare {
+                tag: "rootfs"
+                sock_path: std.path.join(sdir, "vfs-rootfs.sock")
+                shared_dir: rootfs_path.clone()
+                read_only: false
+            },
+            linux_ns.VirtiofsShare {
+                tag: "work"
+                sock_path: std.path.join(sdir, "vfs-work.sock")
+                shared_dir: work_dir.clone()
+                read_only: false
+            },
+            linux_ns.VirtiofsShare {
+                tag: "nixstore"
+                sock_path: std.path.join(sdir, "vfs-nixstore.sock")
+                shared_dir: "/nix/store"
+                read_only: true
+            },
+        ]
+        for ci in 0..ensured_caches.mounts.len() {
+            let cm = ensured_caches.mounts[ci]
+            shares.push(linux_ns.VirtiofsShare {
+                tag: "cache_$ci"
+                sock_path: std.path.join(sdir, "vfs-cache-$ci.sock")
+                shared_dir: cm.host_path.clone()
+                read_only: cm.read_only
+            })
+        }
+
+        let host_env = host_env_passthrough()
+        let helper_pids: Vec<u64> = []
+        let helper_ticks: Vec<u64> = []
+        for s in shares {
+            let vargv = linux_ns.build_virtiofsd_argv(
+                prereqs.virtiofsd_bin,
+                s.sock_path,
+                s.shared_dir,
+                s.read_only,
+            )
+            let vh = linux_ns.spawn_daemon_command(prereqs.virtiofsd_bin, vargv, host_env, .None) catch {
+                e => {
+                    stop_helpers_best_effort(helper_pids, helper_ticks)
+                    rollback_wipe_dir(sdir)
+                    fail cli_err("failed to start virtiofsd for share '${s.tag}': ${e.msg}")
+                }
+            }
+            helper_pids.push(vh.pid)
+            helper_ticks.push(vh.start_ticks)
+            if !linux_ns.wait_for_file_exists(s.sock_path, 5000) {
+                stop_helpers_best_effort(helper_pids, helper_ticks)
+                rollback_wipe_dir(sdir)
+                fail cli_err("virtiofsd for share '${s.tag}' did not create socket '${s.sock_path}'")
+            }
+        }
+
+        let qmp_sock = state.session_vm_qmp_sock_path(layout, session_id)
+        let console_log = state.session_vm_console_log_path(layout, session_id)
+        let qargv = linux_ns.build_qemu_vm_argv(linux_ns.QemuVmSpec {
+            arch: prereqs.arch
+            bin: prereqs.qemu_bin.clone()
+            vcpus: cfg.vm.vcpus
+            memory_bytes: cfg.vm.memory_bytes
+            kernel: prereqs.kernel
+            initrd: prereqs.initrd
+            hostname: cfg.hostname.clone()
+            workdir_guest: cfg.workdir.clone()
+            network: cfg.network
+            console_log: console_log.clone()
+            qmp_sock: qmp_sock.clone()
+            shares: shares
+        })
+        let qhandle = linux_ns.spawn_daemon_command(prereqs.qemu_bin, qargv, host_env, .Some(console_log)) catch {
+            e => {
+                stop_helpers_best_effort(helper_pids, helper_ticks)
+                rollback_wipe_dir(sdir)
+                fail cli_err("failed to start QEMU microVM: ${e.msg}")
+            }
+        }
+
+        let env_keys: Vec<str> = []
+        let env_vals: Vec<str> = []
+        for ev in cfg.env {
+            env_keys.push(ev.key.clone())
+            env_vals.push(ev.value.clone())
+        }
+        let rec = state.SessionRecord {
+            id: session_id.clone()
+            name: cfg.name.clone()
+            env_id: env_id
+            conf_path: resolved.conf_path
+            rootfs_path: rootfs_path
+            workdir_guest: cfg.workdir.clone()
+            workdir_host: work_dir
+            hostname: cfg.hostname.clone()
+            shell: cfg.shell.clone()
+            network: cfg.network
+            gui: cfg.gui
+            anchor_pid: qhandle.pid
+            anchor_start_ticks: qhandle.start_ticks
+            created_at: now
+            env_keys: env_keys
+            env_vals: env_vals
+            cache_keys: ensured_caches.keys
+            cgroup_path: ""
+            user: if user_spec.uid == 0 && user_spec.gid == 0 && user_spec.name == "root" { "" } else { cfg.user.clone() }
+            network_mode: if cfg.network_mode == "host" { "" } else { cfg.network_mode.clone() }
+            proxy_pid: .None
+            proxy_start_ticks: .None
+            proxy_port: .None
+            mode: "vm"
+            helper_pids: helper_pids
+            helper_start_ticks: helper_ticks
+            vm_qmp_sock: qmp_sock
+        }
+        write_str_atomic(state.session_json_path(layout, session_id), state.encode_session(rec)) catch {
+            e => {
+                rollback_destroy_session(layout, rec)
+                fail e
+            }
+        }
+        return rec
+    }
+
+    // 8b. If network = "allowlist", start the host-side Pure-Blood allowlist proxy BEFORE the anchor
     //    so its Unix socket exists to bind-mount into guest /run/venesection-proxy.sock.
     let proxy_sock_host = ""
     let proxy_pid: Option<u64> = .None
@@ -827,6 +1279,10 @@ pub fn create_session(
         proxy_pid: proxy_pid
         proxy_start_ticks: proxy_start_ticks
         proxy_port: proxy_port
+        mode: ""
+        helper_pids: []
+        helper_start_ticks: []
+        vm_qmp_sock: ""
     }
     write_str_atomic(state.session_json_path(layout, session_id), state.encode_session(rec)) catch {
         e => {
@@ -932,7 +1388,29 @@ pub fn cmd_enter(
     user_opt: Option<str>,
 ) -> u8 needs { std.sys.Env, std.sys.Fs, linux_ns.Linux } fails { CliError } {
     let rec = pick_live_session(layout, session_opt)?
+    let mode = state.effective_mode(rec)
+    if mode == "vm" {
+        let log_path = state.session_vm_console_log_path(layout, rec.id)
+        fail cli_err("interactive enter is not supported directly for mode = \"vm\" without a guest agent/SSH; inspect console log at '$log_path' or control via QMP socket '${rec.vm_qmp_sock}'")
+    }
     let user_spec = resolve_user_spec(rec, user_opt)?
+    if mode == "nspawn" {
+        let prereqs = preflight_nspawn()?
+        if prereqs.is_shim {
+            let argv: Vec<str> = [prereqs.bin.clone(), "--machine=venesection-${linux_ns.sanitize_machine_name(rec.id)}", "--", rec.shell.clone(), "-l"]
+            return linux_ns.spawn_foreground_command(prereqs.bin, argv, host_env_passthrough()) catch {
+                e => fail cli_err("enter failed: ${e.msg}")
+            }
+        }
+        let nsenter = find_in_path_or_fallbacks("nsenter", ["/run/current-system/sw/bin/nsenter", "/usr/bin/nsenter"])
+        let .Some(nsenter_bin) = nsenter else {
+            fail cli_err("entering a mode = \"nspawn\" session requires 'nsenter' on PATH")
+        }
+        let argv: Vec<str> = [nsenter_bin.clone(), "-t", "${rec.anchor_pid}", "-m", "-u", "-i", "-p", "--", rec.shell.clone(), "-l"]
+        return linux_ns.spawn_foreground_command(nsenter_bin, argv, host_env_passthrough()) catch {
+            e => fail cli_err("enter failed: ${e.msg}")
+        }
+    }
     let req = linux_ns.ExecRequest {
         anchor_pid: rec.anchor_pid
         anchor_start_ticks: rec.anchor_start_ticks
@@ -957,8 +1435,47 @@ pub fn cmd_exec(
     opts: ExecOptions,
 ) -> u8 needs { std.sys.Env, std.sys.Fs, linux_ns.Linux } fails { CliError } {
     let rec = pick_live_session(layout, opts.session)?
+    let mode = state.effective_mode(rec)
+    if mode == "vm" {
+        if std.sys.Env.var("VENESECTION_QEMU_BIN") is .Some(ov) {
+            if !ov.is_empty() && resolve_executable_candidate(ov) is .Some(qbin) {
+                let argv: Vec<str> = [qbin.clone(), "-qmp", "unix:${rec.vm_qmp_sock}", "--"]
+                for a in opts.cmd {
+                    argv.push(a.clone())
+                }
+                return linux_ns.spawn_foreground_command(qbin, argv, host_env_passthrough()) catch {
+                    e => fail cli_err("exec failed: ${e.msg}")
+                }
+            }
+        }
+        let log_path = state.session_vm_console_log_path(layout, rec.id)
+        fail cli_err("exec is not supported directly for mode = \"vm\" without a guest agent/SSH; inspect console log at '$log_path' or control via QMP socket '${rec.vm_qmp_sock}'")
+    }
     let user_spec = resolve_user_spec(rec, opts.user)?
     let cwd = if opts.cwd is .Some(d) { d.clone() } else { rec.workdir_guest.clone() }
+    if mode == "nspawn" {
+        let prereqs = preflight_nspawn()?
+        if prereqs.is_shim {
+            let argv: Vec<str> = [prereqs.bin.clone(), "--machine=venesection-${linux_ns.sanitize_machine_name(rec.id)}", "--chdir=$cwd", "--"]
+            for a in opts.cmd {
+                argv.push(a.clone())
+            }
+            return linux_ns.spawn_foreground_command(prereqs.bin, argv, host_env_passthrough()) catch {
+                e => fail cli_err("exec failed: ${e.msg}")
+            }
+        }
+        let nsenter = find_in_path_or_fallbacks("nsenter", ["/run/current-system/sw/bin/nsenter", "/usr/bin/nsenter"])
+        let .Some(nsenter_bin) = nsenter else {
+            fail cli_err("exec in a mode = \"nspawn\" session requires 'nsenter' on PATH")
+        }
+        let argv: Vec<str> = [nsenter_bin.clone(), "-t", "${rec.anchor_pid}", "-m", "-u", "-i", "-p", "--wd=$cwd", "--"]
+        for a in opts.cmd {
+            argv.push(a.clone())
+        }
+        return linux_ns.spawn_foreground_command(nsenter_bin, argv, host_env_passthrough()) catch {
+            e => fail cli_err("exec failed: ${e.msg}")
+        }
+    }
     let prog = opts.cmd[0].clone()
     let prog_args: Vec<str> = []
     for i in 1..opts.cmd.len() {
@@ -1099,6 +1616,7 @@ pub fn cmd_export(
 priv struct SessionLsItem {
     pub id: str
     pub name: str
+    pub mode: str
     pub env_id: str
     pub workdir_host: str
     pub anchor_pid: u64
@@ -1129,6 +1647,7 @@ pub fn cmd_ls(
             items.push(SessionLsItem {
                 id: r.id.clone()
                 name: r.name.clone()
+                mode: state.effective_mode(r)
                 env_id: r.env_id.clone()
                 workdir_host: r.workdir_host.clone()
                 anchor_pid: r.anchor_pid
@@ -1142,9 +1661,10 @@ pub fn cmd_ls(
     } else if loaded.records.is_empty() {
         out = "No sessions.\n"
     } else {
-        out.push("ID\tENV_ID\tSTATUS\tPID\tSIZE\tAGE\tWORKDIR\n")
+        out.push("ID\tMODE\tENV_ID\tSTATUS\tPID\tSIZE\tAGE\tWORKDIR\n")
         for i in 0..loaded.records.len() {
             let r = loaded.records[i]
+            let mode = state.effective_mode(r)
             let st = if loaded.alive[i] { "alive" } else { "stale" }
             let size_s = state.format_bytes(sizes[i])
             let age_s = if now >= r.created_at {
@@ -1153,7 +1673,7 @@ pub fn cmd_ls(
             } else {
                 "0s"
             }
-            out.push("${r.id}\t${r.env_id}\t$st\t${r.anchor_pid}\t$size_s\t$age_s\t${r.workdir_host}\n")
+            out.push("${r.id}\t$mode\t${r.env_id}\t$st\t${r.anchor_pid}\t$size_s\t$age_s\t${r.workdir_host}\n")
         }
     }
     write_stdout(out)?
@@ -1209,6 +1729,141 @@ pub fn cmd_run(
     layout: state.Layout,
     opts: RunOptions,
 ) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, linux_ns.Linux } fails { CliError } {
+    let now = now_unix_secs()
+    let resolved = resolve_config_for_session(layout, opts.up, now)?
+    let cfg = resolved.cfg
+    if cfg.mode == "nspawn" {
+        let prereqs = preflight_nspawn()?
+        let built = ensure_rootfs_built(layout, cfg, now)?
+        let session_id = if opts.up.name is .Some(n) {
+            if !conf.validate_ident(n) {
+                fail cli_err("invalid session name '$n'")
+            }
+            n.clone()
+        } else {
+            generate_session_id(cfg.name, std.time.wall_ns(), std.sys.Process.pid())
+        }
+        let sdir = state.session_dir(layout, session_id)
+        let work_dir = state.session_work_dir(layout, session_id)
+        std.sys.Fs.make_dir_all(work_dir) catch {
+            e => fail cli_err("failed to create session work dir '$work_dir': ${e.kind}")
+        }
+        defer {
+            rollback_wipe_dir(sdir)
+        }
+        std.sys.Fs.make_dir_all(std.path.join(sdir, "upper")) catch {
+            e => fail cli_err("failed to create upper dir: ${e.kind}")
+        }
+        let ensured_caches = ensure_caches_for_session(layout, cfg, now)?
+        let home = std.sys.Env.var("HOME") ?? ""
+        let bind_mounts: Vec<linux_ns.BindMount> = []
+        for m in cfg.mounts {
+            let expanded = expand_tilde(m.host, home)
+            let kind = linux_ns.stat_path_kind(expanded) catch { linux_ns.Error { .. } => 0u8 }
+            if kind == 0 {
+                if m.optional {
+                    continue
+                }
+                fail cli_err("required mount host path '${m.host}' does not exist (set optional = true to ignore)")
+            }
+            let host_abs = std.sys.Fs.resolve(expanded) catch { std.sys.IoError { .. } => expanded }
+            let ro = match m.mode {
+                .Ro => true
+                .Rw => false
+            }
+            bind_mounts.push(linux_ns.BindMount {
+                host_path: host_abs
+                guest_path: m.target.clone()
+                read_only: ro
+            })
+        }
+        if opts.up.clone_url is .Some(url) {
+            clone_into_work(url, work_dir)?
+        }
+        if opts.up.copy_path is .Some(cp_src) {
+            copy_into_work(cp_src, work_dir, home)?
+        }
+        let user_spec = conf.parse_user_spec(cfg.user) catch {
+            e => fail cli_err("invalid system.user '${cfg.user}': ${e.msg}")
+        }
+        let env_keys: Vec<str> = []
+        let env_vals: Vec<str> = []
+        for ev in cfg.env {
+            env_keys.push(ev.key.clone())
+            env_vals.push(ev.value.clone())
+        }
+        let dummy_rec = state.SessionRecord {
+            id: session_id.clone()
+            name: cfg.name.clone()
+            env_id: built.env_id.clone()
+            conf_path: resolved.conf_path
+            rootfs_path: built.store_path.clone()
+            workdir_guest: cfg.workdir.clone()
+            workdir_host: work_dir.clone()
+            hostname: cfg.hostname.clone()
+            shell: cfg.shell.clone()
+            network: cfg.network
+            gui: cfg.gui
+            anchor_pid: 0
+            anchor_start_ticks: 0
+            created_at: now
+            env_keys: env_keys
+            env_vals: env_vals
+            cache_keys: ensured_caches.keys
+            cgroup_path: ""
+            user: cfg.user.clone()
+            network_mode: if cfg.network_mode == "host" { "" } else { cfg.network_mode.clone() }
+            proxy_pid: .None
+            proxy_start_ticks: .None
+            proxy_port: .None
+            mode: "nspawn"
+            helper_pids: []
+            helper_start_ticks: []
+            vm_qmp_sock: ""
+        }
+        let run_cmd: Vec<str> = if opts.cmd.is_empty() {
+            [cfg.shell.clone(), "-l"]
+        } else {
+            opts.cmd.clone()
+        }
+        let argv = linux_ns.build_nspawn_argv(linux_ns.NspawnSpec {
+            bin: prereqs.bin.clone()
+            machine_id: session_id
+            hostname: cfg.hostname.clone()
+            rootfs_path: built.store_path
+            upper_dir: std.path.join(sdir, "upper")
+            workdir_host: work_dir
+            workdir_guest: cfg.workdir.clone()
+            caches: ensured_caches.mounts
+            mounts: bind_mounts
+            network: cfg.network
+            user_name: user_spec.name.clone()
+            env: build_guest_env(dummy_rec, user_spec)
+            cmd: run_cmd
+        })
+        return linux_ns.spawn_foreground_command(prereqs.bin, argv, host_env_passthrough()) catch {
+            e => fail cli_err("nspawn run failed: ${e.msg}")
+        }
+    }
+
+    if cfg.mode == "vm" {
+        let prereqs = preflight_vm(cfg.vm)?
+        if !prereqs.is_shim {
+            fail cli_err("one-shot `venesection run --mode vm` requires a guest agent/SSH; use `venesection up --mode vm` and inspect vm-console.log / QMP socket, or use default mode = \"ns\"")
+        }
+        let rec = create_session(layout, opts.up)?
+        defer {
+            rollback_destroy_session(layout, rec)
+        }
+        let argv: Vec<str> = [prereqs.qemu_bin.clone(), "-qmp", "unix:${rec.vm_qmp_sock}", "--"]
+        for a in opts.cmd {
+            argv.push(a.clone())
+        }
+        return linux_ns.spawn_foreground_command(prereqs.qemu_bin, argv, host_env_passthrough()) catch {
+            e => fail cli_err("vm run failed: ${e.msg}")
+        }
+    }
+
     let rec = create_session(layout, opts.up)?
     defer {
         rollback_destroy_session(layout, rec)
@@ -1670,6 +2325,10 @@ pub fn cmd_reset(
         proxy_pid: new_proxy_pid
         proxy_start_ticks: new_proxy_ticks
         proxy_port: rec.proxy_port
+        mode: rec.mode.clone()
+        helper_pids: rec.helper_pids.clone()
+        helper_start_ticks: rec.helper_start_ticks.clone()
+        vm_qmp_sock: rec.vm_qmp_sock.clone()
     }
     write_str_atomic(state.session_json_path(layout, rec.id), state.encode_session(new_rec)) catch {
         e => {

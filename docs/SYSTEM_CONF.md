@@ -11,6 +11,7 @@ hostname = "myproj"             # optional: defaults to system.name (written to 
 shell = "/bin/bash"             # optional: defaults to "/bin/bash"
 workdir = "/work"               # optional: normalized absolute guest path, default "/work"
 user = "root"                   # optional: default guest user ("root", "nobody", "<name>", "<uid>", "<uid>:<gid>", or "<name>:<uid>:<gid>")
+mode = "ns"                     # optional: backend mode ("ns" default rootless, "nspawn", or "vm")
 network = true                  # optional: true|"host" (host netns), false|"none" (CLONE_NEWNET), or "allowlist" (CLONE_NEWNET + Pure-Blood HTTP/CONNECT proxy)
 gui = false                     # optional: true = Wayland socket + /dev/dri passthrough
 base = "linux-fhs"              # optional: default "linux-fhs"
@@ -63,6 +64,14 @@ max_size = "2G"                 # optional LRU quota (B, K/KiB, M/MiB, G/GiB, T/
 # pids_max = 256                # positive integer >= 1
 # cpu_quota = "150%"            # positive percentage ("50%", "150%", "25.5%") or "<quota_us> <period_us>"
 
+# Optional KVM microVM backend tuning (used only when system.mode = "vm")
+# [vm]
+# vcpus = 2                     # integer in 1..=256 (default: 2)
+# memory = "2G"                 # size >= 128M and <= 1T (default: "2G")
+# kernel = "/boot/bzImage"      # optional absolute path (falls back to VENESECTION_VM_KERNEL, /run/current-system/kernel, /boot/vmlinuz)
+# initrd = "/boot/initrd"       # optional absolute path
+# virtiofsd = "/usr/libexec/virtiofsd" # optional absolute path
+
 # Optional explicit host bind mounts (NONE by default)
 # [[mount]]
 # host = "~/.gitconfig"         # directory, regular file, or Unix domain socket
@@ -74,7 +83,8 @@ max_size = "2G"                 # optional LRU quota (B, K/KiB, M/MiB, G/GiB, T/
 ## Validation & Reproducibility Rules
 
 - **No silent drift:** `build`, `up`, and `run` refuse any `system.conf` lacking a 40-lowercase-hex `[nix].rev`, a `sha256-` `[nix].nar_hash`, or pins on any `[[flake]]` entry. Run `venesection lock` to update pins inline while preserving comments and formatting.
-- **Canonical `env_id`:** 16 lowercase hex chars from BLAKE3 over `(base, nix.rev, nix.nar_hash, sorted devtools, sorted flakes)`. Two projects with the same inputs share one `/nix/store` GC root (`0.98 ms` warm hit) while keeping isolated per-session `/etc/{hosts,passwd,group,profile}`. `[system].user`, `[system].network`, `[network]`, and `[limits]` do **not** affect `env_id`.
+- **Canonical `env_id`:** 16 lowercase hex chars from BLAKE3 over `(base, nix.rev, nix.nar_hash, sorted devtools, sorted flakes)`. Two projects with the same inputs share one `/nix/store` GC root (`0.98 ms` warm hit) while keeping isolated per-session `/etc/{hosts,passwd,group,profile}`. `[system].mode`, `[vm]`, `[system].user`, `[system].network`, `[network]`, and `[limits]` do **not** affect `env_id` — all 3 backends share the exact same pinned `/nix/store` FHS rootfs.
+- **Isolation backend (`[system].mode` + `[vm]`):** Defaults to `"ns"` (rootless Linux namespaces + `overlayfs`, zero external daemons). `"nspawn"` shells out to `systemd-nspawn` (requires root privileges unless overridden with `VENESECTION_NSPAWN_BIN` for testing). `"vm"` launches a KVM microVM via `qemu-system-<arch>` (`q35,accel=kvm` on `x86_64`, `virt,accel=kvm` on `aarch64`) with `virtiofsd` (`vhost-user-fs-pci` + `memory-backend-memfd`) sharing `rootfs`, `work`, `nixstore`, and every configured cache, plus QMP socket (`vm-qmp.sock`) and serial log (`vm-console.log`). `network = "allowlist"` is currently supported only with `mode = "ns"`.
 - **Outbound network modes (`[system].network` + `[network].allow`):** Accepts legacy booleans (`true` = `"host"`, `false` = `"none"`) or explicit strings (`"host"`, `"none"`, `"allowlist"`). In `"allowlist"` mode, `[network].allow` must be non-empty; entries support exact hosts (`github.com`, defaulting to ports `80`/`443`), wildcard subdomains (`*.nixos.org`, matching subdomains only, never bare `nixos.org` or `evilnixos.org`), explicit ports (`registry.npmjs.org:443`), wildcard ports (`api.example.com:*`), and bracketed IPv6 (`[::1]:8443`). The guest runs inside an isolated `CLONE_NEWNET` namespace with only `lo` and a `127.0.0.1:3128` loopback bridge to the host-side pure-Blood HTTP/CONNECT proxy; `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`http_proxy`/`https_proxy` are exported automatically and private/loopback/link-local/metadata IPs are blocked unless explicitly named in `allow` (preventing DNS-rebinding SSRF).
 - **Non-root guest user (`[system].user` / `--user`):** Defaults to `"root"` (zero-overhead fast path). When a non-root user is selected (`uid != 0 || gid != 0`), Venesection ensures `/etc/passwd`, `/etc/group`, and `/home/<name>` exist in the session's ephemeral `overlayfs` `upper/` (using `O_NOFOLLOW`), then creates a nested `CLONE_NEWUSER` mapping `<uid> 0 1` and `<gid> 0 1` so tools that refuse UID 0 (Chromium, Playwright, `makepkg`) see a genuine non-root identity and cannot `mount()` on the rootfs while `/work` and host mounts remain seamlessly read/write. `[setup].on_create` hooks always run as `root` so setup commands retain full `/etc`/`/usr` privileges. `65535` (`overflowuid`) and IDs `> 2147483647` are rejected.
 - **Resource limits (`[limits]`):** When omitted, session creation uses the zero-overhead in-memory `spawn_anchor_direct` path. When set, Venesection enforces limits via direct delegated cgroup v2 (`VENESECTION_CGROUP_ROOT`) or `systemd-run --user --scope` and fails explicitly if neither backend or a requested controller is available.

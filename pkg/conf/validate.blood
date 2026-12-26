@@ -969,3 +969,49 @@ pub fn is_explicit_host_rule(allow: Vec<str>, host: str, port: u16) -> bool {
     }
     false
 }
+
+priv const MIN_VM_MEMORY_BYTES: u64 = 134217728
+priv const MAX_VM_MEMORY_BYTES: u64 = 1099511627776
+
+pub fn validate_backend_mode(mode: str) fails { Error } {
+    if mode == "ns" || mode == "nspawn" || mode == "vm" {
+        return
+    }
+    fail v_err("invalid system.mode '$mode' (expected \"ns\", \"nspawn\", or \"vm\")")
+}
+
+pub fn validate_opt_abs_path(path: str, label: str) fails { Error } {
+    if path.is_empty() {
+        return
+    }
+    if path.byte(0) != '/' {
+        fail v_err("$label must be an absolute path, got '$path'")
+    }
+    if contains_nul(path) || path.contains("\n") || path.contains("\r") {
+        fail v_err("$label contains invalid control characters")
+    }
+    let segs = path.split("/")
+    for seg in segs {
+        if seg == ".." {
+            fail v_err("$label must not contain '..'")
+        }
+    }
+}
+
+pub fn parse_vm_vcpus(raw_val: i64) -> u32 fails { Error } {
+    if raw_val < 1 || raw_val > 256 {
+        fail v_err("vm.vcpus must be in 1..=256, got $raw_val")
+    }
+    raw_val.to_u32()
+}
+
+pub fn parse_vm_memory(raw: str) -> u64 fails { Error } {
+    let bytes = parse_size_bytes(raw, "vm.memory")?
+    if bytes < MIN_VM_MEMORY_BYTES {
+        fail v_err("vm.memory '$raw' is below minimum 128M (134217728 bytes)")
+    }
+    if bytes > MAX_VM_MEMORY_BYTES {
+        fail v_err("vm.memory '$raw' exceeds maximum 1T (1099511627776 bytes)")
+    }
+    bytes
+}

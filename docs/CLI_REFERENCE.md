@@ -13,7 +13,7 @@
 | `venesection path [SESSION]` | — | Print the absolute host path to `<session>/work` |
 | `venesection diff [SESSION] [--work \| --upper \| --all] [--json]` | — | Safely inspect files, directories, symlinks, and overlayfs whiteouts in `work/` (default), `upper/`, or both without following guest symlinks (works on live and stale sessions) |
 | `venesection export [SESSION] <SRC_PATH> <DEST_PATH> [--upper] [--force]` | — | Safely copy a regular file or directory out of `work/` (default) or `upper/` (`--upper`) using `openat(..., O_NOFOLLOW)`. Rejects `..` traversal and symlinks in the source path; skips embedded symlinks/special files during directory export; requires `--force` to overwrite an existing destination |
-| `venesection ls [--json]` | `status` | List active and stale sessions (ID, `env_id`, status, PID, disk size, age, host `work/` path; JSON includes `size_bytes`) |
+| `venesection ls [--json]` | `status` | List active and stale sessions (ID, `mode`, `env_id`, status, PID, disk size, age, host `work/` path; JSON includes `mode` and `size_bytes`) |
 | `venesection down [SESSION \| --all]` | `destroy`, `rm` | Stop session anchor, reap all guest PIDs, and wipe 100% of `<session>` (`work/`, `upper/`, `snapshots/`); configured caches survive |
 | `venesection snapshot [create] [SESSION] <NAME>` | — | Create a symlink-safe CoW snapshot (`btrfs-cow`, `xfs-cow`, or `copy`) of `work/` and `upper/` and record overlayfs whiteouts in `meta.json` |
 | `venesection snapshot ls [SESSION] [--json]` | `list` | List snapshots for a session (name, backend, `work/` & `upper/` byte sizes, whiteout count, timestamp) |
@@ -36,6 +36,7 @@
 | `--with <pkg1,pkg2>` | `up`, `run` | Append extra `nixpkgs` attributes to the session's rootfs closure |
 | `--clone <URL>` | `up`, `run` | `git clone <URL>` directly into disposable `<session>/work` before starting |
 | `--copy <PATH>` | `up`, `run` | Copy local file or directory into disposable `<session>/work` (Btrfs `FICLONE` CoW reflink; host original untouched; preserves symlinks & executable bits) |
+| `--mode <MODE>` | `up`, `run` | Select isolation backend: `ns` (default rootless namespaces), `nspawn` (`systemd-nspawn`, requires root), or `vm` (KVM microVM + `virtiofsd`); overrides `[system].mode` |
 | `--no-net` | `up`, `run` | Isolate network namespace (`CLONE_NEWNET`, loopback-only; alias for `--network none`) |
 | `--network <MODE>` | `up`, `run` | Set network mode: `host`, `none`, or `allowlist` (conflicts with `--no-net` unless `none`) |
 | `--allow-host <HOST[:PORT]>` | `up`, `run` | Allow outbound host/port through the pure-Blood proxy (repeatable or comma-separated; implies `--network allowlist`) |
@@ -61,5 +62,9 @@ When `[SESSION]` is omitted on `enter`, `exec`, `path`, `diff`, `export`, `snaps
 | `VENESECTION_STATE_DIR` | `${XDG_STATE_HOME:-~/.local/state}/venesection` | Root directory for active sessions (`sessions/<id>/`) |
 | `VENESECTION_CACHE_DIR` | `${XDG_CACHE_HOME:-~/.cache}/venesection` | Root directory for `builds/`, `gc-roots/`, and `caches/` |
 | `VENESECTION_CGROUP_ROOT` | *(unset)* | Optional delegated cgroup v2 directory for `[limits]` (uses `systemd-run --user --scope` when unset) |
+| `VENESECTION_NSPAWN_BIN` | *(unset)* | Override `systemd-nspawn` binary path for `mode = "nspawn"` |
+| `VENESECTION_QEMU_BIN` | *(unset)* | Override `qemu-system-<arch>` binary path for `mode = "vm"` (skips `/dev/kvm` check for shim testing) |
+| `VENESECTION_VIRTIOFSD_BIN` | *(unset)* | Override `virtiofsd` binary path for `mode = "vm"` |
+| `VENESECTION_VM_KERNEL` | *(unset)* | Fallback kernel image path for `mode = "vm"` when `[vm].kernel` is unset |
 | `VENESECTION_BIN` | `target/venesection` | Binary path used by live E2E tests in `venesection/e2e_tests.blood` |
 | `XDG_CONFIG_HOME` | `~/.config` | Checked for `<dir>/venesection/default.conf` in zero-config scratch mode |
