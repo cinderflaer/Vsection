@@ -63,6 +63,12 @@ pub enum CacheCommand {
     Clear { confirmed: bool }
 }
 
+pub enum SnapshotCommand {
+    Create { session: Option<str>, name: str }
+    Ls { session: Option<str>, as_json: bool }
+    Rm { session: Option<str>, name: str }
+}
+
 @derive(Copy)
 pub enum DiffScope {
     Work
@@ -98,6 +104,8 @@ pub enum Command {
     Export { opts: ExportOptions }
     Ls { as_json: bool }
     Down { session: Option<str>, all: bool }
+    Snapshot { sub: SnapshotCommand }
+    Reset { session: Option<str>, name: str }
     Run { opts: RunOptions }
     Cache { sub: CacheCommand }
     Anchor { args: AnchorArgs }
@@ -131,6 +139,10 @@ pub fn usage_text() -> str {
     out.push("                                                 Copy file/dir out safely (no symlink follow)\n")
     out.push("  ls [--json]                                    List active and stale sessions (alias: status)\n")
     out.push("  down [SESSION | --all]                         Terminate session and wipe overlay/work (aliases: destroy, rm)\n")
+    out.push("  snapshot [create] [SESSION] <NAME>             Create CoW snapshot of work/ and upper/\n")
+    out.push("  snapshot ls [SESSION] [--json]                 List snapshots for a session\n")
+    out.push("  snapshot rm [SESSION] <NAME>                   Remove a snapshot\n")
+    out.push("  reset [SESSION] <NAME>                         Rollback session to snapshot (restarts anchor)\n")
     out.push("  run [-c FILE] [--with P] [--clone URL]         One-shot: up -> enter/exec -> guaranteed down\n")
     out.push("      [--copy PATH] [--no-net] [--gui] [--user SPEC]\n")
     out.push("      [--memory-max SIZE] [--pids-max N] [--cpu-quota Q] [-- <CMD...>]\n")
@@ -569,6 +581,102 @@ priv fn parse_down(args: Vec<str>) -> Command fails { CliError } {
     .Down { session: session, all: all }
 }
 
+priv fn validate_snapshot_name(name: str) -> str fails { CliError } {
+    if !conf.validate_ident(name) {
+        fail usage_err("invalid snapshot name '$name' (expected 1..64 chars matching [a-zA-Z0-9._-], not starting with '.')")
+    }
+    name.clone()
+}
+
+priv fn parse_snapshot_target(args: Vec<str>, start_idx: u64, usage_msg: str) -> (Option<str>, str) fails { CliError } {
+    let positionals: Vec<str> = []
+    for i in start_idx..args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            fail usage_err(usage_msg)
+        } else if a.starts_with("-") {
+            fail usage_err("unknown flag: $a")
+        } else {
+            positionals.push(a.clone())
+        }
+    }
+    if positionals.len() == 1 {
+        return (.None, validate_snapshot_name(positionals[0])?)
+    }
+    if positionals.len() == 2 {
+        return (.Some(positionals[0].clone()), validate_snapshot_name(positionals[1])?)
+    }
+    fail usage_err(usage_msg)
+}
+
+priv fn parse_snapshot(args: Vec<str>) -> Command fails { CliError } {
+    if args.len() < 2 {
+        fail usage_err("usage: venesection snapshot [create|ls|rm] [SESSION] <NAME>")
+    }
+    let first = args[1]
+    if first == "-h" || first == "--help" {
+        return .Help
+    }
+    if first == "create" {
+        let (session, name) = parse_snapshot_target(
+            args,
+            2,
+            "usage: venesection snapshot create [SESSION] <NAME>",
+        )?
+        return .Snapshot { sub: .Create { session: session, name: name } }
+    }
+    if first == "ls" || first == "list" {
+        let session: Option<str> = .None
+        let as_json = false
+        for i in 2..args.len() {
+            let a = args[i]
+            if a == "--json" {
+                as_json = true
+            } else if a == "-h" || a == "--help" {
+                return .Help
+            } else if a.starts_with("-") {
+                fail usage_err("unknown flag for snapshot ls: $a")
+            } else {
+                if session.is_some() {
+                    fail usage_err("too many arguments for snapshot ls")
+                }
+                session = .Some(a.clone())
+            }
+        }
+        return .Snapshot { sub: .Ls { session: session, as_json: as_json } }
+    }
+    if first == "rm" || first == "remove" {
+        let (session, name) = parse_snapshot_target(
+            args,
+            2,
+            "usage: venesection snapshot rm [SESSION] <NAME>",
+        )?
+        return .Snapshot { sub: .Rm { session: session, name: name } }
+    }
+    // Shorthand: `venesection snapshot [SESSION] <NAME>`
+    let (session, name) = parse_snapshot_target(
+        args,
+        1,
+        "usage: venesection snapshot [SESSION] <NAME>",
+    )?
+    if name == "create" || name == "ls" || name == "rm" || name == "list" || name == "remove" {
+        fail usage_err("snapshot name '$name' is reserved")
+    }
+    .Snapshot { sub: .Create { session: session, name: name } }
+}
+
+priv fn parse_reset(args: Vec<str>) -> Command fails { CliError } {
+    if args.len() == 2 && (args[1] == "-h" || args[1] == "--help") {
+        return .Help
+    }
+    let (session, name) = parse_snapshot_target(
+        args,
+        1,
+        "usage: venesection reset [SESSION] <NAME>",
+    )?
+    .Reset { session: session, name: name }
+}
+
 priv fn parse_cache(args: Vec<str>) -> Command fails { CliError } {
     if args.len() < 2 {
         fail usage_err("cache requires a subcommand: ls, prune, rm, clear")
@@ -687,6 +795,12 @@ pub fn parse_args(args: Vec<str>) -> Command fails { CliError } {
     }
     if cmd == "down" || cmd == "destroy" || cmd == "rm" {
         return parse_down(args)?
+    }
+    if cmd == "snapshot" {
+        return parse_snapshot(args)?
+    }
+    if cmd == "reset" {
+        return parse_reset(args)?
     }
     if cmd == "cache" {
         return parse_cache(args)?
@@ -1024,4 +1138,110 @@ test "cli parse init --template, -t, --list-templates, and invalid template" {
     assert (try parse_args(["init", "--template"])).is_err()
     assert (try parse_args(["init", "--template", "bogus"])).is_err()
     assert (try parse_args(["init", "-t", "haskell"])).is_err()
+}
+
+test "cli parse snapshot and reset subcommands and reject invalid names" {
+    let s1 = parse_args(["snapshot", "snap1"])?
+    match s1 {
+        .Snapshot { sub } => match sub {
+            .Create { session, name } => {
+                assert session.is_none()
+                assert name == "snap1"
+            }
+            _ => assert false
+        }
+        _ => assert false
+    }
+
+    let s2 = parse_args(["snapshot", "sessA", "before-upgrade"])?
+    match s2 {
+        .Snapshot { sub } => match sub {
+            .Create { session, name } => {
+                assert session == .Some("sessA")
+                assert name == "before-upgrade"
+            }
+            _ => assert false
+        }
+        _ => assert false
+    }
+
+    let s3 = parse_args(["snapshot", "create", "sessA", "cp2"])?
+    match s3 {
+        .Snapshot { sub } => match sub {
+            .Create { session, name } => {
+                assert session == .Some("sessA")
+                assert name == "cp2"
+            }
+            _ => assert false
+        }
+        _ => assert false
+    }
+
+    let s4 = parse_args(["snapshot", "ls", "sessA", "--json"])?
+    match s4 {
+        .Snapshot { sub } => match sub {
+            .Ls { session, as_json } => {
+                assert session == .Some("sessA")
+                assert as_json
+            }
+            _ => assert false
+        }
+        _ => assert false
+    }
+
+    let s5 = parse_args(["snapshot", "ls"])?
+    match s5 {
+        .Snapshot { sub } => match sub {
+            .Ls { session, as_json } => {
+                assert session.is_none()
+                assert !as_json
+            }
+            _ => assert false
+        }
+        _ => assert false
+    }
+
+    let s6 = parse_args(["snapshot", "rm", "sessA", "cp2"])?
+    match s6 {
+        .Snapshot { sub } => match sub {
+            .Rm { session, name } => {
+                assert session == .Some("sessA")
+                assert name == "cp2"
+            }
+            _ => assert false
+        }
+        _ => assert false
+    }
+
+    let r1 = parse_args(["reset", "snap1"])?
+    match r1 {
+        .Reset { session, name } => {
+            assert session.is_none()
+            assert name == "snap1"
+        }
+        _ => assert false
+    }
+
+    let r2 = parse_args(["reset", "sessA", "snap1"])?
+    match r2 {
+        .Reset { session, name } => {
+            assert session == .Some("sessA")
+            assert name == "snap1"
+        }
+        _ => assert false
+    }
+
+    // Invalid names & missing args rejected
+    assert (try parse_args(["snapshot"])).is_err()
+    assert (try parse_args(["snapshot", "create"])).is_err()
+    assert (try parse_args(["snapshot", "rm"])).is_err()
+    assert (try parse_args(["snapshot", "../evil"])).is_err()
+    assert (try parse_args(["snapshot", "a/b"])).is_err()
+    assert (try parse_args(["snapshot", ".hidden"])).is_err()
+    assert (try parse_args(["snapshot", "sessA", "ls"])).is_err()
+    assert (try parse_args(["snapshot", "sessA", "create"])).is_err()
+    assert (try parse_args(["snapshot", "sessA", "rm"])).is_err()
+    assert (try parse_args(["reset"])).is_err()
+    assert (try parse_args(["reset", "../evil"])).is_err()
+    assert (try parse_args(["reset", "a", "b", "c"])).is_err()
 }

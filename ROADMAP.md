@@ -2,7 +2,6 @@
 
 What is still missing:
 
-- [ ] Instant Btrfs CoW session snapshots and rollback (`venesection snapshot` / `reset`)
 - [ ] Outbound network allowlist / proxy mode (`network = "host" | "none" | "allowlist"`)
 - [ ] NixOS & Home Manager flake outputs (`packages.default`, `homeManagerModules.default`, periodic `cache prune` timer)
 - [ ] `aarch64-linux` support (syscall numbers, `struct stat` layout, `ld-linux-aarch64.so.1`, Nix system)

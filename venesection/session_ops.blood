@@ -423,6 +423,110 @@ priv fn maybe_auto_prune(layout: state.Layout, now: u64) needs { std.sys.Fs, lin
     }
 }
 
+@derive(std.Json)
+pub struct PersistedAnchorState {
+    pub anchor_config: linux_ns.AnchorConfig
+    pub memory_max_bytes: Option<u64>
+    pub pids_max: Option<u64>
+    pub cpu_quota_us: Option<u64>
+    pub cpu_period_us: Option<u64>
+}
+
+priv fn cgroup_limits_of(p: PersistedAnchorState) -> linux_ns.CgroupLimits {
+    linux_ns.CgroupLimits {
+        memory_max_bytes: p.memory_max_bytes
+        pids_max: p.pids_max
+        cpu_quota_us: p.cpu_quota_us
+        cpu_period_us: p.cpu_period_us
+    }
+}
+
+priv fn has_any_cgroup_limit(l: linux_ns.CgroupLimits) -> bool {
+    l.memory_max_bytes.is_some()
+        || l.pids_max.is_some()
+        || l.cpu_quota_us.is_some()
+}
+
+priv fn start_anchor_with_limits(
+    layout: state.Layout,
+    session_id: str,
+    sdir: str,
+    anchor_cfg: linux_ns.AnchorConfig,
+    cg_limits: linux_ns.CgroupLimits,
+) -> (linux_ns.AnchorHandle, str) needs { std.sys.Env, std.sys.Fs, linux_ns.Linux } fails { CliError } {
+    if !has_any_cgroup_limit(cg_limits) {
+        let h = linux_ns.spawn_anchor_direct(sdir, anchor_cfg) catch {
+            e => fail cli_err("failed to start session anchor: ${e.msg}")
+        }
+        return (h, "")
+    }
+
+    let cg_root_opt = std.sys.Env.var("VENESECTION_CGROUP_ROOT")
+    let use_direct = if cg_root_opt is .Some(r) { !r.is_empty() } else { false }
+    if use_direct {
+        let cg_root = cg_root_opt ?? ""
+        let cg_dir = linux_ns.create_direct_cgroup(cg_root, session_id, cg_limits) catch {
+            e => fail cli_err("failed to create cgroup v2 under '$cg_root': ${e.msg}")
+        }
+        let h = linux_ns.spawn_anchor_direct(sdir, anchor_cfg) catch {
+            e => {
+                linux_ns.remove_cgroup_best_effort(cg_dir)
+                fail cli_err("failed to start session anchor: ${e.msg}")
+            }
+        }
+        linux_ns.write_cgroup_procs(cg_dir, h.pid) catch {
+            e => {
+                rollback_stop_anchor(layout, session_id, h.pid, h.start_ticks)
+                linux_ns.remove_cgroup_best_effort(cg_dir)
+                fail cli_err("failed to move anchor PID ${h.pid} into cgroup '$cg_dir': ${e.msg}")
+            }
+        }
+        let cg_path = linux_ns.read_proc_cgroup_path(h.pid) ?? cg_dir.clone()
+        linux_ns.verify_cgroup_limits(cg_path, cg_limits) catch {
+            e => {
+                rollback_stop_anchor(layout, session_id, h.pid, h.start_ticks)
+                linux_ns.remove_cgroup_best_effort(cg_dir)
+                fail cli_err("cgroup v2 limit verification failed: ${e.msg}")
+            }
+        }
+        return (h, cg_path)
+    }
+
+    let exe_path = std.sys.Fs.resolve("/proc/self/exe") catch {
+        e => fail cli_err("failed to resolve /proc/self/exe for systemd-run: ${e.kind}")
+    }
+    let anchor_cfg_path = std.path.join(sdir, "anchor.json")
+    write_str_atomic(anchor_cfg_path, std.json.encode(anchor_cfg))?
+    let sd_req = linux_ns.SystemdAnchorRequest {
+        exe_path: exe_path
+        session_dir: sdir.clone()
+        cfg_path: anchor_cfg_path.clone()
+        session_id: session_id.clone()
+        limits: cg_limits
+        env: systemd_env_from_host()
+    }
+    let h = linux_ns.spawn_anchor_systemd(sd_req) catch {
+        e => {
+            remove_file_quiet(anchor_cfg_path)
+            fail cli_err("failed to start cgroup-limited session anchor: ${e.msg}")
+        }
+    }
+    remove_file_quiet(anchor_cfg_path)
+    let cg_opt = linux_ns.read_proc_cgroup_path(h.pid)
+    let .Some(cg_dir) = cg_opt else {
+        rollback_stop_anchor(layout, session_id, h.pid, h.start_ticks)
+        fail cli_err("failed to read cgroup v2 path from /proc/${h.pid}/cgroup")
+    }
+    linux_ns.verify_cgroup_limits(cg_dir, cg_limits) catch {
+        e => {
+            rollback_stop_anchor(layout, session_id, h.pid, h.start_ticks)
+            linux_ns.remove_cgroup_best_effort(cg_dir)
+            fail cli_err("cgroup v2 limit verification failed: ${e.msg}")
+        }
+    }
+    (h, cg_dir)
+}
+
 pub fn create_session(
     layout: state.Layout,
     opts: UpOptions,
@@ -573,106 +677,37 @@ pub fn create_session(
         user_home: user_spec.home.clone()
     }
 
-    let cgroup_path = ""
-    let handle = if !cfg.limits.has_any() {
-        linux_ns.spawn_anchor_direct(sdir, anchor_cfg) catch {
-            e => {
-                rollback_wipe_dir(sdir)
-                fail cli_err("failed to start session anchor: ${e.msg}")
-            }
-        }
-    } else {
-        let cg_limits = linux_ns.CgroupLimits {
-            memory_max_bytes: cfg.limits.memory_max_bytes
-            pids_max: cfg.limits.pids_max
-            cpu_quota_us: cfg.limits.cpu_quota_us
-            cpu_period_us: cfg.limits.cpu_period_us
-        }
-        let cg_root_opt = std.sys.Env.var("VENESECTION_CGROUP_ROOT")
-        let use_direct = if cg_root_opt is .Some(r) { !r.is_empty() } else { false }
-        if use_direct {
-            let cg_root = cg_root_opt ?? ""
-            let cg_dir = linux_ns.create_direct_cgroup(cg_root, session_id, cg_limits) catch {
-                e => {
-                    rollback_wipe_dir(sdir)
-                    fail cli_err("failed to create cgroup v2 under '$cg_root': ${e.msg}")
-                }
-            }
-            let h = linux_ns.spawn_anchor_direct(sdir, anchor_cfg) catch {
-                e => {
-                    linux_ns.remove_cgroup_best_effort(cg_dir)
-                    rollback_wipe_dir(sdir)
-                    fail cli_err("failed to start session anchor: ${e.msg}")
-                }
-            }
-            linux_ns.write_cgroup_procs(cg_dir, h.pid) catch {
-                e => {
-                    rollback_stop_anchor(layout, session_id, h.pid, h.start_ticks)
-                    linux_ns.remove_cgroup_best_effort(cg_dir)
-                    rollback_wipe_dir(sdir)
-                    fail cli_err("failed to move anchor PID ${h.pid} into cgroup '$cg_dir': ${e.msg}")
-                }
-            }
-            cgroup_path = linux_ns.read_proc_cgroup_path(h.pid) ?? cg_dir.clone()
-            linux_ns.verify_cgroup_limits(cgroup_path, cg_limits) catch {
-                e => {
-                    rollback_stop_anchor(layout, session_id, h.pid, h.start_ticks)
-                    linux_ns.remove_cgroup_best_effort(cg_dir)
-                    rollback_wipe_dir(sdir)
-                    fail cli_err("cgroup v2 limit verification failed: ${e.msg}")
-                }
-            }
-            h
-        } else {
-            let exe_path = std.sys.Fs.resolve("/proc/self/exe") catch {
-                e => {
-                    rollback_wipe_dir(sdir)
-                    fail cli_err("failed to resolve /proc/self/exe for systemd-run: ${e.kind}")
-                }
-            }
-            let anchor_cfg_path = std.path.join(sdir, "anchor.json")
-            write_str_atomic(anchor_cfg_path, std.json.encode(anchor_cfg)) catch {
-                e => {
-                    rollback_wipe_dir(sdir)
-                    fail e
-                }
-            }
-            let sd_req = linux_ns.SystemdAnchorRequest {
-                exe_path: exe_path
-                session_dir: sdir.clone()
-                cfg_path: anchor_cfg_path.clone()
-                session_id: session_id.clone()
-                limits: cg_limits
-                env: systemd_env_from_host()
-            }
-            let h = linux_ns.spawn_anchor_systemd(sd_req) catch {
-                e => {
-                    remove_file_quiet(anchor_cfg_path)
-                    rollback_wipe_dir(sdir)
-                    fail cli_err("failed to start cgroup-limited session anchor: ${e.msg}")
-                }
-            }
-            remove_file_quiet(anchor_cfg_path)
-            let cg_opt = linux_ns.read_proc_cgroup_path(h.pid)
-            let .Some(cg_dir) = cg_opt else {
-                rollback_stop_anchor(layout, session_id, h.pid, h.start_ticks)
-                rollback_wipe_dir(sdir)
-                fail cli_err("failed to read cgroup v2 path from /proc/${h.pid}/cgroup")
-            }
-            linux_ns.verify_cgroup_limits(cg_dir, cg_limits) catch {
-                e => {
-                    rollback_stop_anchor(layout, session_id, h.pid, h.start_ticks)
-                    linux_ns.remove_cgroup_best_effort(cg_dir)
-                    rollback_wipe_dir(sdir)
-                    fail cli_err("cgroup v2 limit verification failed: ${e.msg}")
-                }
-            }
-            cgroup_path = cg_dir
-            h
+    let cg_limits = linux_ns.CgroupLimits {
+        memory_max_bytes: cfg.limits.memory_max_bytes
+        pids_max: cfg.limits.pids_max
+        cpu_quota_us: cfg.limits.cpu_quota_us
+        cpu_period_us: cfg.limits.cpu_period_us
+    }
+    let persisted_anchor = PersistedAnchorState {
+        anchor_config: anchor_cfg.clone()
+        memory_max_bytes: cfg.limits.memory_max_bytes
+        pids_max: cfg.limits.pids_max
+        cpu_quota_us: cfg.limits.cpu_quota_us
+        cpu_period_us: cfg.limits.cpu_period_us
+    }
+    let (handle, cgroup_path) = start_anchor_with_limits(layout, session_id, sdir, anchor_cfg, cg_limits) catch {
+        e => {
+            rollback_wipe_dir(sdir)
+            fail e
         }
     }
 
-    // 9. Write session.json immediately after anchor readiness.
+    // 9. Write anchor_config.json and session.json immediately after anchor readiness.
+    write_str_atomic(state.anchor_config_path(layout, session_id), std.json.encode(persisted_anchor)) catch {
+        e => {
+            rollback_stop_anchor(layout, session_id, handle.pid, handle.start_ticks)
+            if !cgroup_path.is_empty() {
+                linux_ns.remove_cgroup_best_effort(cgroup_path)
+            }
+            rollback_wipe_dir(sdir)
+            fail e
+        }
+    }
     let env_keys: Vec<str> = []
     let env_vals: Vec<str> = []
     for ev in cfg.env {
@@ -1127,4 +1162,358 @@ pub fn cmd_run(
     linux_ns.join_and_exec(req) catch {
         e => fail cli_err("run failed: ${e.msg}")
     }
+}
+
+priv fn validate_whiteout_rel_path(rel: str) -> bool {
+    if rel.is_empty() || rel.starts_with("/") {
+        return false
+    }
+    for i in 0..rel.len() {
+        if rel.byte(i) == 0u8 {
+            return false
+        }
+    }
+    let parts = rel.split("/")
+    for p in parts {
+        if p == ".." {
+            return false
+        }
+    }
+    true
+}
+
+pub fn cmd_snapshot_create(
+    layout: state.Layout,
+    session_opt: Option<str>,
+    name: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, linux_ns.Linux } fails { CliError } {
+    if !conf.validate_ident(name) {
+        fail usage_err("invalid snapshot name '$name'")
+    }
+    let rec = pick_any_session(layout, session_opt)?
+    let sdir = state.session_dir(layout, rec.id)
+    let snaps_dir = state.snapshots_dir(layout, rec.id)
+    let snap_dir = state.snapshot_dir(layout, rec.id, name)
+
+    if (std.sys.Fs.exists(snap_dir) catch { std.sys.IoError { .. } => false }) {
+        fail cli_err("snapshot '$name' already exists in session '${rec.id}'")
+    }
+
+    std.sys.Fs.make_dir_all(snaps_dir) catch {
+        e => fail cli_err("failed to create snapshots dir '$snaps_dir': ${e.kind}")
+    }
+
+    let magic = linux_ns.detect_fs_magic(sdir) catch {
+        e => fail cli_err("failed to detect filesystem type for '$sdir': ${e.msg}")
+    }
+    let backend = state.fs_backend_name(magic)
+    let now = now_unix_secs()
+    let pid = std.sys.Process.pid()
+    let tmp_dir = std.path.join(snaps_dir, ".tmp-$name-$pid")
+    rollback_wipe_dir(tmp_dir)
+
+    std.sys.Fs.make_dir_all(tmp_dir) catch {
+        e => fail cli_err("failed to create staging snapshot dir '$tmp_dir': ${e.kind}")
+    }
+
+    let work_src = std.path.join(sdir, "work")
+    let upper_src = std.path.join(sdir, "upper")
+    let tmp_work = std.path.join(tmp_dir, "work")
+    let tmp_upper = std.path.join(tmp_dir, "upper")
+
+    linux_ns.copy_tree_snapshot(work_src, tmp_work) catch {
+        e => {
+            rollback_wipe_dir(tmp_dir)
+            fail cli_err("snapshot failed copying work/: ${e.msg}")
+        }
+    }
+    linux_ns.copy_tree_snapshot(upper_src, tmp_upper) catch {
+        e => {
+            rollback_wipe_dir(tmp_dir)
+            fail cli_err("snapshot failed copying upper/: ${e.msg}")
+        }
+    }
+
+    let whiteouts = linux_ns.scan_upper_whiteouts(upper_src) catch {
+        e => {
+            rollback_wipe_dir(tmp_dir)
+            fail cli_err("snapshot failed scanning overlayfs whiteouts: ${e.msg}")
+        }
+    }
+
+    let work_bytes = linux_ns.dir_disk_usage_bytes(tmp_work) catch { linux_ns.Error { .. } => 0u64 }
+    let upper_bytes = linux_ns.dir_disk_usage_bytes(tmp_upper) catch { linux_ns.Error { .. } => 0u64 }
+
+    let meta = state.SnapshotMeta {
+        name: name.clone()
+        session_id: rec.id.clone()
+        created_at: now
+        backend: backend.clone()
+        work_bytes: work_bytes
+        upper_bytes: upper_bytes
+        whiteouts: whiteouts
+    }
+    write_str_atomic(std.path.join(tmp_dir, "meta.json"), state.encode_snapshot_meta(meta)) catch {
+        e => {
+            rollback_wipe_dir(tmp_dir)
+            fail e
+        }
+    }
+
+    linux_ns.rename_path(tmp_dir, snap_dir) catch {
+        e => {
+            rollback_wipe_dir(tmp_dir)
+            fail cli_err("failed to commit snapshot '$name': ${e.msg}")
+        }
+    }
+
+    let ws = state.format_bytes(work_bytes)
+    let us = state.format_bytes(upper_bytes)
+    write_stdout("Snapshot '$name' created for ${rec.id} ($backend, work=$ws, upper=$us)\n")?
+}
+
+pub fn cmd_snapshot_ls(
+    layout: state.Layout,
+    session_opt: Option<str>,
+    as_json: bool,
+) needs { std.sys.Fs, std.sys.Stdio, linux_ns.Linux } fails { CliError } {
+    let rec = pick_any_session(layout, session_opt)?
+    let snaps_dir = state.snapshots_dir(layout, rec.id)
+    let metas: Vec<state.SnapshotMeta> = []
+
+    if (std.sys.Fs.exists(snaps_dir) catch { std.sys.IoError { .. } => false }) {
+        let entries = std.sys.Fs.list(snaps_dir) catch { std.sys.IoError { .. } => [] }
+        for entry in entries {
+            if entry.kind != .Dir || entry.name.starts_with(".") {
+                continue
+            }
+            let meta_path = state.snapshot_meta_path(layout, rec.id, entry.name)
+            let raw_opt: Option<str> = try std.sys.Fs.read_text(meta_path)
+            if raw_opt is .Some(raw) {
+                let dec_res = try state.decode_snapshot_meta(raw)
+                if dec_res is .Ok(m) {
+                    metas.push(m)
+                }
+            }
+        }
+    }
+
+    let out = ""
+    if as_json {
+        out = std.json.encode(metas)
+        out.push("\n")
+    } else if metas.is_empty() {
+        out = "No snapshots.\n"
+    } else {
+        out.push("NAME\tBACKEND\tWORK\tUPPER\tWHITEOUTS\tCREATED\n")
+        for m in metas {
+            let ws = state.format_bytes(m.work_bytes)
+            let us = state.format_bytes(m.upper_bytes)
+            out.push("${m.name}\t${m.backend}\t$ws\t$us\t${m.whiteouts.len()}\t${m.created_at}\n")
+        }
+    }
+    write_stdout(out)?
+}
+
+pub fn cmd_snapshot_rm(
+    layout: state.Layout,
+    session_opt: Option<str>,
+    name: str,
+) needs { std.sys.Fs, std.sys.Stdio, linux_ns.Linux } fails { CliError } {
+    if !conf.validate_ident(name) {
+        fail usage_err("invalid snapshot name '$name'")
+    }
+    let rec = pick_any_session(layout, session_opt)?
+    let snap_dir = state.snapshot_dir(layout, rec.id, name)
+    if !(std.sys.Fs.exists(snap_dir) catch { std.sys.IoError { .. } => false }) {
+        fail cli_err("snapshot '$name' not found in session '${rec.id}'")
+    }
+    linux_ns.wipe_dir_safe(snap_dir) catch {
+        e => fail cli_err("failed to remove snapshot '$name': ${e.msg}")
+    }
+    write_stdout("Removed snapshot '$name' from ${rec.id}\n")?
+}
+
+pub fn cmd_reset(
+    layout: state.Layout,
+    session_opt: Option<str>,
+    name: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, linux_ns.Linux } fails { CliError } {
+    if !conf.validate_ident(name) {
+        fail usage_err("invalid snapshot name '$name'")
+    }
+    let rec = pick_any_session(layout, session_opt)?
+    let sdir = state.session_dir(layout, rec.id)
+    let snap_dir = state.snapshot_dir(layout, rec.id, name)
+    let meta_path = state.snapshot_meta_path(layout, rec.id, name)
+
+    if !(std.sys.Fs.exists(snap_dir) catch { std.sys.IoError { .. } => false }) {
+        fail cli_err("snapshot '$name' not found in session '${rec.id}'")
+    }
+    let meta_raw = std.sys.Fs.read_text(meta_path) catch {
+        std.sys.IoError { kind, .. } => fail cli_err("failed to read snapshot metadata '$meta_path': $kind")
+        std.Malformed { .. } => fail cli_err("snapshot metadata '$meta_path' is not valid UTF-8")
+    }
+    let meta = state.decode_snapshot_meta(meta_raw) catch {
+        e => fail cli_err("invalid snapshot metadata for '$name': ${e.msg}")
+    }
+
+    let anchor_cfg_file = state.anchor_config_path(layout, rec.id)
+    let anchor_raw = std.sys.Fs.read_text(anchor_cfg_file) catch {
+        std.sys.IoError { kind, .. } => fail cli_err("cannot reset session '${rec.id}': missing anchor_config.json ($kind)")
+        std.Malformed { .. } => fail cli_err("anchor_config.json for '${rec.id}' is not valid UTF-8")
+    }
+    let persisted = std.json.decode<PersistedAnchorState>(anchor_raw) catch {
+        std.json.Bad { .. } => fail cli_err("invalid anchor_config.json for '${rec.id}'")
+    }
+
+    // 1. Pre-stage restored work/ and upper/ BEFORE stopping the live anchor so a copy failure
+    //    leaves the running session intact. The snapshot itself is kept immutable and reusable.
+    let pid = std.sys.Process.pid()
+    let restore_work = std.path.join(sdir, ".restore-work-$pid")
+    let restore_upper = std.path.join(sdir, ".restore-upper-$pid")
+    let old_work = std.path.join(sdir, ".old-work-$pid")
+    let old_upper = std.path.join(sdir, ".old-upper-$pid")
+    rollback_wipe_dir(restore_work)
+    rollback_wipe_dir(restore_upper)
+
+    linux_ns.copy_tree_snapshot(std.path.join(snap_dir, "work"), restore_work) catch {
+        e => {
+            rollback_wipe_dir(restore_work)
+            fail cli_err("reset failed staging work/ from snapshot '$name': ${e.msg}")
+        }
+    }
+    linux_ns.copy_tree_snapshot(std.path.join(snap_dir, "upper"), restore_upper) catch {
+        e => {
+            rollback_wipe_dir(restore_work)
+            rollback_wipe_dir(restore_upper)
+            fail cli_err("reset failed staging upper/ from snapshot '$name': ${e.msg}")
+        }
+    }
+
+    // 2. CRITICAL OVERLAYFS INVARIANT: stop the live session anchor FIRST so overlayfs is
+    //    completely unmounted before modifying upper/.
+    let sock_path = state.session_sock_path(layout, rec.id)
+    linux_ns.stop_anchor(sock_path, rec.anchor_pid, rec.anchor_start_ticks) catch {
+        e => {
+            rollback_wipe_dir(restore_work)
+            rollback_wipe_dir(restore_upper)
+            fail cli_err("reset failed to stop anchor for '${rec.id}': ${e.msg}")
+        }
+    }
+    if !rec.cgroup_path.is_empty() {
+        linux_ns.remove_cgroup_best_effort(rec.cgroup_path)
+    }
+
+    // 3. Swap work/ and upper/ cleanly and wipe ovl_work/ so overlayfs starts fresh.
+    let work_dir = std.path.join(sdir, "work")
+    let upper_dir = std.path.join(sdir, "upper")
+    let ovl_work_dir = std.path.join(sdir, "ovl_work")
+
+    rollback_wipe_dir(old_work)
+    rollback_wipe_dir(old_upper)
+
+    if (std.sys.Fs.exists(work_dir) catch { std.sys.IoError { .. } => false }) {
+        linux_ns.rename_path(work_dir, old_work) catch {
+            e => {
+                rollback_wipe_dir(restore_work)
+                rollback_wipe_dir(restore_upper)
+                fail cli_err("reset failed moving old work/: ${e.msg}")
+            }
+        }
+    }
+    linux_ns.rename_path(restore_work, work_dir) catch {
+        e => fail cli_err("reset failed installing restored work/: ${e.msg}")
+    }
+
+    if (std.sys.Fs.exists(upper_dir) catch { std.sys.IoError { .. } => false }) {
+        linux_ns.rename_path(upper_dir, old_upper) catch {
+            e => {
+                rollback_wipe_dir(restore_upper)
+                fail cli_err("reset failed moving old upper/: ${e.msg}")
+            }
+        }
+    }
+    linux_ns.rename_path(restore_upper, upper_dir) catch {
+        e => fail cli_err("reset failed installing restored upper/: ${e.msg}")
+    }
+
+    linux_ns.wipe_dir_safe(ovl_work_dir) catch {
+        e => fail cli_err("reset failed wiping ovl_work/: ${e.msg}")
+    }
+    std.sys.Fs.make_dir_all(ovl_work_dir) catch {
+        e => fail cli_err("reset failed recreating ovl_work/: ${e.kind}")
+    }
+
+    rollback_wipe_dir(old_work)
+    rollback_wipe_dir(old_upper)
+
+    // 4. Restart the session anchor using the persisted AnchorConfig and CgroupLimits.
+    let cg_limits = cgroup_limits_of(persisted)
+    let (handle, new_cg_path) = start_anchor_with_limits(
+        layout,
+        rec.id,
+        sdir,
+        persisted.anchor_config,
+        cg_limits,
+    )?
+
+    let new_rec = state.SessionRecord {
+        id: rec.id.clone()
+        name: rec.name.clone()
+        env_id: rec.env_id.clone()
+        conf_path: rec.conf_path.clone()
+        rootfs_path: rec.rootfs_path.clone()
+        workdir_guest: rec.workdir_guest.clone()
+        workdir_host: rec.workdir_host.clone()
+        hostname: rec.hostname.clone()
+        shell: rec.shell.clone()
+        network: rec.network
+        gui: rec.gui
+        anchor_pid: handle.pid
+        anchor_start_ticks: handle.start_ticks
+        created_at: rec.created_at
+        env_keys: rec.env_keys.clone()
+        env_vals: rec.env_vals.clone()
+        cache_keys: rec.cache_keys.clone()
+        cgroup_path: new_cg_path
+        user: rec.user.clone()
+    }
+    write_str_atomic(state.session_json_path(layout, rec.id), state.encode_session(new_rec))?
+
+    // 5. Replay overlayfs whiteouts inside the restarted guest as root so deleted lower-layer
+    //    files remain deleted (unprivileged host cannot mknod (0,0) char devices).
+    if !meta.whiteouts.is_empty() {
+        let rm_args: Vec<str> = ["-c", "for p in \"$$@\"; do rm -rf -- \"$$p\"; done", "--"]
+        for rel in meta.whiteouts {
+            if validate_whiteout_rel_path(rel) {
+                rm_args.push("/$rel")
+            }
+        }
+        if rm_args.len() > 3 {
+            let root_user = conf.default_root_user()
+            let req = linux_ns.ExecRequest {
+                anchor_pid: new_rec.anchor_pid
+                anchor_start_ticks: new_rec.anchor_start_ticks
+                network: new_rec.network
+                workdir: "/"
+                program: "/bin/sh"
+                args: rm_args
+                env: build_guest_env(new_rec, root_user)
+                cgroup_path: new_rec.cgroup_path.clone()
+                user_name: root_user.name.clone()
+                user_uid: 0
+                user_gid: 0
+                user_home: root_user.home.clone()
+            }
+            let code = linux_ns.join_and_exec(req) catch {
+                e => fail cli_err("reset failed replaying overlayfs whiteouts: ${e.msg}")
+            }
+            if code != 0 {
+                fail cli_err("reset failed replaying overlayfs whiteouts (exit $code)")
+            }
+        }
+    }
+
+    write_stdout("Reset ${rec.id} to snapshot '$name' (${meta.backend}, pid=${new_rec.anchor_pid})\n")?
 }

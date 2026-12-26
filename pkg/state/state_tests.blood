@@ -253,3 +253,48 @@ test "merge_shared_max_size and format_bytes" {
     assert format_bytes(1288490189) == "1.2 GiB"
     assert format_bytes(1024 * 1024 * 1024 * 1024) == "1.0 TiB"
 }
+
+test "snapshot paths, fs_backend_name, and SnapshotMeta JSON round-trip" {
+    let layout = Layout {
+        state_dir: "/var/state/venesection"
+        cache_dir: "/var/cache/venesection"
+    }
+    assert anchor_config_path(layout, "demo-123") == "/var/state/venesection/sessions/demo-123/anchor_config.json"
+    assert snapshots_dir(layout, "demo-123") == "/var/state/venesection/sessions/demo-123/snapshots"
+    assert snapshot_dir(layout, "demo-123", "snap1") == "/var/state/venesection/sessions/demo-123/snapshots/snap1"
+    assert snapshot_meta_path(layout, "demo-123", "snap1") == "/var/state/venesection/sessions/demo-123/snapshots/snap1/meta.json"
+
+    assert fs_backend_name(BTRFS_SUPER_MAGIC) == "btrfs-cow"
+    assert fs_backend_name(0x9123683E) == "btrfs-cow"
+    assert fs_backend_name(XFS_SUPER_MAGIC) == "xfs-cow"
+    assert fs_backend_name(0x58465342) == "xfs-cow"
+    assert fs_backend_name(TMPFS_MAGIC) == "copy"
+    assert fs_backend_name(EXT4_SUPER_MAGIC) == "copy"
+    assert fs_backend_name(0) == "copy"
+
+    let sm = SnapshotMeta {
+        name: "before-migration"
+        session_id: "demo-123"
+        created_at: 1700001234
+        backend: "btrfs-cow"
+        work_bytes: 4096
+        upper_bytes: 8192
+        whiteouts: ["etc/os-release", "usr/share/doc/old"]
+    }
+    let encoded = encode_snapshot_meta(sm)
+    assert encoded.contains("before-migration")
+    assert encoded.contains("btrfs-cow")
+    assert encoded.contains("etc/os-release")
+    let decoded = decode_snapshot_meta(encoded)?
+    assert decoded.name == "before-migration"
+    assert decoded.session_id == "demo-123"
+    assert decoded.created_at == 1700001234
+    assert decoded.backend == "btrfs-cow"
+    assert decoded.work_bytes == 4096
+    assert decoded.upper_bytes == 8192
+    assert decoded.whiteouts.len() == 2
+    assert decoded.whiteouts[0] == "etc/os-release"
+    assert decoded.whiteouts[1] == "usr/share/doc/old"
+
+    assert (try decode_snapshot_meta("not json")).is_err()
+}

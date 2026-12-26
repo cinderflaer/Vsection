@@ -79,6 +79,8 @@ pub const LOCK_UN: i32 = 8
 pub const POLLIN: i16 = 1
 
 pub const STAT_BUF_SIZE: u64 = 144
+pub const STATFS_BUF_SIZE: u64 = 128
+pub const STATFS_TYPE_OFF: u64 = 0
 pub const STAT_DEV_OFF: u64 = 0
 pub const STAT_INO_OFF: u64 = 8
 pub const STAT_MODE_OFF: u64 = 24
@@ -150,6 +152,8 @@ pub shareable extern service Linux {
     fn unlink(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "unlink"
     fn unlinkat(dirfd: i32, path: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "unlinkat"
     fn rmdir(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "rmdir"
+    fn rename(oldpath: std.ffi.CStr, newpath: std.ffi.CStr) -> i32 fails { std.os.Errno } = "rename"
+    fn statfs(path: std.ffi.CStr, @ptr mut buf: [u8]) -> i32 fails { std.os.Errno } = "statfs"
     fn utimensat(dirfd: i32, path: std.ffi.CStr, @ptr times: [u8], flags: i32) -> i32 fails { std.os.Errno } = "utimensat"
     fn dup2(oldfd: i32, newfd: i32) -> i32 fails { std.os.Errno } = "dup2"
     fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32 fails { std.os.Errno } = "fcntl"
@@ -514,6 +518,29 @@ priv fn touch_file(path: str) needs { Linux } fails { Error } {
             e => fail errno_error("touch($path)", e)
         }
         close_quiet(fd)
+    }
+}
+
+/// Detects the Linux filesystem magic (`f_type`) at `path` via `statfs(2)`.
+pub fn detect_fs_magic(path: str) -> i64 needs { Linux } fails { Error } {
+    provide { std.mem.Arena } {
+        let cpath = cstr_or_err(path)?
+        let buf = Vec.filled<u8>(STATFS_BUF_SIZE, 0u8)
+        let _ = Linux.statfs(cpath, mut buf) catch {
+            e => fail errno_error("statfs($path)", e)
+        }
+        read_i64_le(buf, STATFS_TYPE_OFF)
+    }
+}
+
+/// Atomically renames a path within the same filesystem via `rename(2)`.
+pub fn rename_path(old_path: str, new_path: str) needs { Linux } fails { Error } {
+    provide { std.mem.Arena } {
+        let cold = cstr_or_err(old_path)?
+        let cnew = cstr_or_err(new_path)?
+        let _ = Linux.rename(cold, cnew) catch {
+            e => fail errno_error("rename($old_path -> $new_path)", e)
+        }
     }
 }
 

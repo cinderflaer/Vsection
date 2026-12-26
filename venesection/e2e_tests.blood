@@ -1005,5 +1005,154 @@ test "live e2e full suite against release binary" {
         assert go_cfg.devtools.contains("golangci-lint")
         assert go_cfg.caches.len() == 2
         conf.require_locked(go_cfg)?
+
+        // =========================================================================
+        // 10. Instant CoW session snapshots and rollback (`snapshot` / `reset`)
+        // =========================================================================
+        let up_snap = run_bin(bin, ["up", "-c", main_conf.clone(), "--name", "sess_snap"], work_proj, env)
+        assert_cmd_ok("up sess_snap", up_snap)
+
+        let snap_rec_before = state.decode_session(
+            read_file_str(std.path.join(state_dir, "sessions/sess_snap/session.json")),
+        ) catch {
+            state.Error { .. } => {
+                assert false
+                return
+            }
+        }
+        let pid_before = snap_rec_before.anchor_pid
+
+        // Seed v1 state in /work and /etc, and delete a lower-layer file to create a real overlayfs whiteout.
+        let seed_snap = run_bin(
+            bin,
+            [
+                "exec",
+                "sess_snap",
+                "--",
+                "sh",
+                "-c",
+                "set -e; printf 'v1' > /work/state.txt; printf 'etc-v1' > /etc/snap-marker; rm -f /etc/os-release; test ! -e /etc/os-release",
+            ],
+            work_proj,
+            env,
+        )
+        assert_cmd_ok("seed snap v1", seed_snap)
+
+        let snap_create = run_bin(bin, ["snapshot", "sess_snap", "snap1"], work_proj, env)
+        assert_cmd_ok("snapshot create snap1", snap_create)
+
+        // Duplicate snapshot name must fail cleanly.
+        let snap_dup = run_bin(bin, ["snapshot", "create", "sess_snap", "snap1"], work_proj, env)
+        assert exit_code_of(snap_dup) != 0
+        assert snap_dup.stderr.contains("already exists")
+
+        // Verify `snapshot ls --json` metadata.
+        let snap_ls_json = run_bin(bin, ["snapshot", "ls", "sess_snap", "--json"], work_proj, env)
+        assert_cmd_ok("snapshot ls --json", snap_ls_json)
+        let snap_list: Vec<state.SnapshotMeta> = std.json.decode<Vec<state.SnapshotMeta>>(snap_ls_json.stdout.trim()) catch {
+            std.json.Bad { .. } => {
+                assert false
+                []
+            }
+        }
+        assert snap_list.len() == 1
+        assert snap_list[0].name == "snap1"
+        assert snap_list[0].session_id == "sess_snap"
+        assert snap_list[0].backend == "btrfs-cow" || snap_list[0].backend == "xfs-cow" || snap_list[0].backend == "copy"
+        assert snap_list[0].work_bytes >= 2
+        assert snap_list[0].upper_bytes >= 6
+        assert snap_list[0].whiteouts.contains("etc/os-release")
+
+        // Mutate session heavily.
+        let mutate_snap = run_bin(
+            bin,
+            [
+                "exec",
+                "sess_snap",
+                "--",
+                "sh",
+                "-c",
+                "set -e; printf 'v2' > /work/state.txt; printf 'junk' > /work/junk.txt; printf 'etc-v2' > /etc/snap-marker; printf 'extra' > /etc/extra-junk; printf 'recreated' > /etc/os-release",
+            ],
+            work_proj,
+            env,
+        )
+        assert_cmd_ok("mutate snap v2", mutate_snap)
+
+        // Reset to snap1: anchor must restart with a fresh PID, state restored, whiteout replayed.
+        let reset1 = run_bin(bin, ["reset", "sess_snap", "snap1"], work_proj, env)
+        assert_cmd_ok("reset snap1 #1", reset1)
+
+        let snap_rec_after = state.decode_session(
+            read_file_str(std.path.join(state_dir, "sessions/sess_snap/session.json")),
+        ) catch {
+            state.Error { .. } => {
+                assert false
+                return
+            }
+        }
+        assert snap_rec_after.anchor_pid != pid_before
+        assert linux_ns.is_anchor_alive(snap_rec_after.anchor_pid, snap_rec_after.anchor_start_ticks)
+
+        let verify_reset1 = run_bin(
+            bin,
+            [
+                "exec",
+                "sess_snap",
+                "--",
+                "sh",
+                "-c",
+                "set -e; test \"$(cat /work/state.txt)\" = v1; test ! -e /work/junk.txt; test \"$(cat /etc/snap-marker)\" = etc-v1; test ! -e /etc/extra-junk; test ! -e /etc/os-release",
+            ],
+            work_proj,
+            env,
+        )
+        assert_cmd_ok("verify reset #1", verify_reset1)
+
+        // Mutate again and reset a SECOND time to prove snap1 is preserved and reusable.
+        let mutate_again = run_bin(
+            bin,
+            [
+                "exec",
+                "sess_snap",
+                "--",
+                "sh",
+                "-c",
+                "set -e; printf 'v3' > /work/state.txt; printf 'junk3' > /work/junk3.txt; printf 'recreated3' > /etc/os-release",
+            ],
+            work_proj,
+            env,
+        )
+        assert_cmd_ok("mutate snap v3", mutate_again)
+
+        let reset2 = run_bin(bin, ["reset", "sess_snap", "snap1"], work_proj, env)
+        assert_cmd_ok("reset snap1 #2", reset2)
+
+        let verify_reset2 = run_bin(
+            bin,
+            [
+                "exec",
+                "sess_snap",
+                "--",
+                "sh",
+                "-c",
+                "set -e; test \"$(cat /work/state.txt)\" = v1; test ! -e /work/junk3.txt; test \"$(cat /etc/snap-marker)\" = etc-v1; test ! -e /etc/os-release",
+            ],
+            work_proj,
+            env,
+        )
+        assert_cmd_ok("verify reset #2", verify_reset2)
+
+        // Remove snapshot and verify `snapshot ls` is empty.
+        let snap_rm = run_bin(bin, ["snapshot", "rm", "sess_snap", "snap1"], work_proj, env)
+        assert_cmd_ok("snapshot rm snap1", snap_rm)
+        let snap_ls_empty = run_bin(bin, ["snapshot", "ls", "sess_snap"], work_proj, env)
+        assert_cmd_ok("snapshot ls empty", snap_ls_empty)
+        assert snap_ls_empty.stdout.contains("No snapshots.")
+
+        // Tear down cleanly.
+        let down_snap = run_bin(bin, ["down", "sess_snap"], work_proj, env)
+        assert_cmd_ok("down sess_snap", down_snap)
+        assert !(std.sys.Fs.exists(std.path.join(state_dir, "sessions/sess_snap")) catch { std.sys.IoError { .. } => true })
     }
 }

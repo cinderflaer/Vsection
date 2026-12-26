@@ -57,6 +57,32 @@ pub struct GcRootMeta {
     pub last_used_at: u64
 }
 
+@derive(std.Json)
+pub struct SnapshotMeta {
+    pub name: str
+    pub session_id: str
+    pub created_at: u64
+    pub backend: str
+    pub work_bytes: u64
+    pub upper_bytes: u64
+    pub whiteouts: Vec<str>
+}
+
+pub const BTRFS_SUPER_MAGIC: i64 = 0x9123683E
+pub const XFS_SUPER_MAGIC: i64 = 0x58465342
+pub const TMPFS_MAGIC: i64 = 0x01021994
+pub const EXT4_SUPER_MAGIC: i64 = 0xEF53
+
+pub fn fs_backend_name(fs_magic: i64) -> str {
+    if fs_magic == BTRFS_SUPER_MAGIC {
+        "btrfs-cow"
+    } else if fs_magic == XFS_SUPER_MAGIC {
+        "xfs-cow"
+    } else {
+        "copy"
+    }
+}
+
 priv fn non_empty_opt(v: Option<str>) -> Option<str> {
     if v is .Some(s) {
         if !s.is_empty() {
@@ -109,6 +135,22 @@ pub fn session_json_path(layout: Layout, session_id: str) -> str {
 
 pub fn session_sock_path(layout: Layout, session_id: str) -> str {
     std.path.join(session_dir(layout, session_id), "anchor.sock")
+}
+
+pub fn anchor_config_path(layout: Layout, session_id: str) -> str {
+    std.path.join(session_dir(layout, session_id), "anchor_config.json")
+}
+
+pub fn snapshots_dir(layout: Layout, session_id: str) -> str {
+    std.path.join(session_dir(layout, session_id), "snapshots")
+}
+
+pub fn snapshot_dir(layout: Layout, session_id: str, name: str) -> str {
+    std.path.join(snapshots_dir(layout, session_id), name)
+}
+
+pub fn snapshot_meta_path(layout: Layout, session_id: str, name: str) -> str {
+    std.path.join(snapshot_dir(layout, session_id, name), "meta.json")
 }
 
 pub fn build_dir(layout: Layout, env_id: str) -> str {
@@ -368,5 +410,15 @@ pub fn encode_gc_meta(m: GcRootMeta) -> str {
 pub fn decode_gc_meta(text: str) -> GcRootMeta fails { Error } {
     std.json.decode<GcRootMeta>(text) catch {
         std.json.Bad { .. } => fail Error { msg: "invalid gc-root meta json" }
+    }
+}
+
+pub fn encode_snapshot_meta(m: SnapshotMeta) -> str {
+    std.json.encode(m)
+}
+
+pub fn decode_snapshot_meta(text: str) -> SnapshotMeta fails { Error } {
+    std.json.decode<SnapshotMeta>(text) catch {
+        std.json.Bad { .. } => fail Error { msg: "invalid snapshot meta json" }
     }
 }

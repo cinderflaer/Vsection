@@ -84,6 +84,20 @@ priv fn dispatch(cmd: Command) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
             cmd_down(layout, session, all)?
             0
         }
+        .Snapshot { sub } => {
+            let layout = resolve_layout_from_env()?
+            match sub {
+                .Create { session, name } => cmd_snapshot_create(layout, session, name)?
+                .Ls { session, as_json } => cmd_snapshot_ls(layout, session, as_json)?
+                .Rm { session, name } => cmd_snapshot_rm(layout, session, name)?
+            }
+            0
+        }
+        .Reset { session, name } => {
+            let layout = resolve_layout_from_env()?
+            cmd_reset(layout, session, name)?
+            0
+        }
         .Run { opts } => {
             let layout = resolve_layout_from_env()?
             cmd_run(layout, opts)?

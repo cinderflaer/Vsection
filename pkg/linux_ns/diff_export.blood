@@ -334,6 +334,90 @@ pub fn scan_tree_safe(root_dir: str, scope: str) -> Vec<DiffEntry> needs { Linux
     out
 }
 
+/// Returns sorted relative paths of all overlayfs whiteout entries (`S_IFCHR`, `rdev == 0`)
+/// under `upper_dir`, using `O_NOFOLLOW` / `AT_SYMLINK_NOFOLLOW`.
+/// Recovers unreadable (`0000`) directories temporarily after verifying `S_IFDIR` and restores
+/// their original mode before returning.
+priv fn scan_whiteouts_dirfd(
+    dirfd: i32,
+    prefix: str,
+    mut out: Vec<str>,
+) needs { Linux } fails { Error } {
+    let label = if prefix.is_empty() { "upper" } else { "upper/$prefix" }
+    let entries = read_dirfd_raw_entries(dirfd, label)?
+    for entry in entries {
+        let name_res = try std.text.from_utf8_slice(entry.name_bytes.view_of())
+        let .Ok(name) = name_res else {
+            continue
+        }
+        let rel = if prefix.is_empty() { name.clone() } else { "$prefix/$name" }
+        provide { std.mem.Arena } {
+            let cname = cstr_bytes_or_err(entry.name_bytes.view_of())?
+            let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+            let sres = try Linux.fstatat(dirfd, cname, mut st, AT_SYMLINK_NOFOLLOW)
+            if sres is .Err(e) {
+                if e.code == std.os.ENOENT {
+                    continue
+                }
+                fail errno_error("fstatat(upper/$rel)", e)
+            }
+            let mode = read_u32_le(st, STAT_MODE_OFF)
+            let ftype = mode & S_IFMT
+            if ftype == S_IFCHR {
+                let rdev = read_u64_le(st, STAT_RDEV_OFF)
+                if rdev == 0 {
+                    out.push(rel)
+                }
+            } else if ftype == S_IFDIR {
+                let open_res = try open_src_dir_for_copy(dirfd, cname, "upper/$rel", true)
+                match open_res {
+                    .Ok((child_fd, restore_perm)) => {
+                        let rres = try scan_whiteouts_dirfd(child_fd, rel, mut out)
+                        if restore_perm is .Some(orig) {
+                            let _ = Linux.fchmod(child_fd, orig) catch { std.os.Errno { .. } => 0i32 }
+                        }
+                        close_quiet(child_fd)
+                        if rres is .Err(err) {
+                            fail err
+                        }
+                    }
+                    .Err(e) => {
+                        if e.code == std.os.ENOENT || e.code == ELOOP_ERRNO {
+                            continue
+                        }
+                        fail e
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn scan_upper_whiteouts(upper_dir: str) -> Vec<str> needs { Linux } fails { Error } {
+    let out: Vec<str> = []
+    provide { std.mem.Arena } {
+        let croot = cstr_or_err(upper_dir)?
+        let rfd = Linux.open(croot, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+            e => {
+                if e.code == std.os.ENOENT {
+                    return out
+                }
+                if e.code == ELOOP_ERRNO {
+                    fail Error { code: ELOOP_ERRNO, msg: "refusing to scan symlink upper root '$upper_dir'" }
+                }
+                fail errno_error("open($upper_dir)", e)
+            }
+        }
+        let sres = try scan_whiteouts_dirfd(rfd, "", mut out)
+        close_quiet(rfd)
+        if sres is .Err(err) {
+            fail err
+        }
+    }
+    out.sort_by { a, b => cmp_str_lex(a, b) }
+    out
+}
+
 /// Normalizes and validates a guest export source path into safe relative path components.
 /// Rejects empty paths, NUL bytes, and any `..` segment.
 pub fn normalize_export_path(raw: str, is_upper: bool) -> Vec<str> fails { Error } {

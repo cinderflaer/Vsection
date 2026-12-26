@@ -126,12 +126,50 @@ priv struct CopyBatch {
     pub items: Vec<CopyItem>
 }
 
+priv fn open_src_dir_for_copy(
+    parent_fd: i32,
+    cname: std.ffi.CStr,
+    label: str,
+    allow_chmod_recovery: bool,
+) -> (i32, Option<u32>) needs { Linux } fails { Error } {
+    let first = try Linux.openat(parent_fd, cname, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0)
+    match first {
+        .Ok(fd) => (fd, .None)
+        .Err(e) => {
+            if allow_chmod_recovery && e.code == std.os.EACCES {
+                let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+                let _ = Linux.fstatat(parent_fd, cname, mut st, AT_SYMLINK_NOFOLLOW) catch {
+                    se => fail errno_error("fstatat($label)", se)
+                }
+                let mode = read_u32_le(st, STAT_MODE_OFF)
+                if (mode & S_IFMT) != S_IFDIR {
+                    fail Error { code: std.os.ENOTDIR, msg: "not a directory: $label" }
+                }
+                let orig_perm = mode & 0o777
+                let _ = Linux.fchmodat(parent_fd, cname, orig_perm | 0o700, 0) catch {
+                    ce => fail errno_error("fchmodat($label)", ce)
+                }
+                let fd = Linux.openat(parent_fd, cname, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+                    re => {
+                        let _ = Linux.fchmodat(parent_fd, cname, orig_perm, 0) catch { std.os.Errno { .. } => 0i32 }
+                        fail errno_error("openat(src_dir, $label)", re)
+                    }
+                }
+                (fd, .Some(orig_perm))
+            } else {
+                fail errno_error("openat(src_dir, $label)", e)
+            }
+        }
+    }
+}
+
 priv fn copy_entry_at(
     src_fd: i32,
     dst_fd: i32,
     label: str,
     name: str,
     dtype: u8,
+    skip_special: bool,
 ) needs { Linux } fails { Error } {
     provide { std.mem.Arena } {
         let cname = cstr_or_err(name)?
@@ -165,43 +203,61 @@ priv fn copy_entry_at(
         } else if kind == 3 {
             copy_symlink_at(src_fd, dst_fd, cname, "$label/$name")?
         } else if kind == 2 {
-            let _ = Linux.mkdirat(dst_fd, cname, 0o755) catch {
-                e => {
-                    if e.code != std.os.EEXIST {
-                        fail errno_error("mkdirat($label/$name)", e)
+            let (child_src, restore_perm) = open_src_dir_for_copy(
+                src_fd,
+                cname,
+                "$label/$name",
+                skip_special,
+            )?
+            let mk_res = try Linux.mkdirat(dst_fd, cname, 0o755)
+            if mk_res is .Err(e) {
+                if e.code != std.os.EEXIST {
+                    if restore_perm is .Some(orig) {
+                        let _ = Linux.fchmod(child_src, orig) catch { std.os.Errno { .. } => 0i32 }
                     }
-                    0i32
+                    close_quiet(child_src)
+                    fail errno_error("mkdirat($label/$name)", e)
                 }
-            }
-            let child_src = Linux.openat(src_fd, cname, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
-                e => fail errno_error("openat(src_dir, $label/$name)", e)
             }
             let child_dst = Linux.openat(dst_fd, cname, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
                 e => {
+                    if restore_perm is .Some(orig) {
+                        let _ = Linux.fchmod(child_src, orig) catch { std.os.Errno { .. } => 0i32 }
+                    }
                     close_quiet(child_src)
                     fail errno_error("openat(dst_dir, $label/$name)", e)
                 }
             }
-            let cres = try copy_dirfd_recursive(child_src, child_dst, "$label/$name")
+            let cres = try copy_dirfd_recursive(child_src, child_dst, "$label/$name", skip_special)
             close_quiet(child_dst)
+            if restore_perm is .Some(orig) {
+                let _ = Linux.fchmod(child_src, orig) catch { std.os.Errno { .. } => 0i32 }
+            }
             close_quiet(child_src)
             if cres is .Err(err) {
                 fail err
             }
+        } else if skip_special {
+            return
         } else {
             fail Error { code: -1, msg: "unsupported file type for --copy at '$label/$name'" }
         }
     }
 }
 
-priv fn copy_dirfd_recursive(src_fd: i32, dst_fd: i32, label: str) needs { Linux } fails { Error } {
+priv fn copy_dirfd_recursive(
+    src_fd: i32,
+    dst_fd: i32,
+    label: str,
+    skip_special: bool,
+) needs { Linux } fails { Error } {
     let entries = read_dirfd_entries(src_fd, label)?
     for entry in entries {
-        copy_entry_at(src_fd, dst_fd, label, entry.name, entry.dtype)?
+        copy_entry_at(src_fd, dst_fd, label, entry.name, entry.dtype, skip_special)?
     }
 }
 
-priv fn run_copy_batch(batch: CopyBatch) -> Option<Error> needs { Linux } {
+priv fn run_copy_batch(batch: CopyBatch, skip_special: bool) -> Option<Error> needs { Linux } {
     for item in batch.items {
         let res = try copy_entry_at(
             item.src_parent_fd,
@@ -209,6 +265,7 @@ priv fn run_copy_batch(batch: CopyBatch) -> Option<Error> needs { Linux } {
             item.parent_label,
             item.name,
             item.dtype,
+            skip_special,
         )
         if res is .Err(err) {
             return .Some(err)
@@ -217,13 +274,17 @@ priv fn run_copy_batch(batch: CopyBatch) -> Option<Error> needs { Linux } {
     .None
 }
 
-priv fn run_copy_items_parallel(move items: Vec<CopyItem>, dir_count: u64) needs { Linux } fails { Error } {
+priv fn run_copy_items_parallel(
+    move items: Vec<CopyItem>,
+    dir_count: u64,
+    skip_special: bool,
+) needs { Linux } fails { Error } {
     let total = items.len()
     if total == 0 {
         return
     }
     if total < PAR_MIN_ENTRIES && dir_count < PAR_MIN_DIRS {
-        let err = run_copy_batch(CopyBatch { items: move items })
+        let err = run_copy_batch(CopyBatch { items: move items }, skip_special)
         if err is .Some(e) {
             fail e
         }
@@ -251,7 +312,7 @@ priv fn run_copy_items_parallel(move items: Vec<CopyItem>, dir_count: u64) needs
         let fds = Vec.filled<i32>(2, -1)
         let pipe_res = try Linux.pipe(mut fds)
         if pipe_res.is_err() {
-            record_first_err(mut first_err, run_copy_batch(batch))
+            record_first_err(mut first_err, run_copy_batch(batch, skip_special))
             continue
         }
         let fork_res = try Linux.fork()
@@ -259,7 +320,7 @@ priv fn run_copy_items_parallel(move items: Vec<CopyItem>, dir_count: u64) needs
             .Ok(pid) => {
                 if pid == 0 {
                     close_quiet(fds[0])
-                    let child_err = run_copy_batch(batch)
+                    let child_err = run_copy_batch(batch, skip_special)
                     if child_err is .Some(err) {
                         write_worker_err(fds[1], err)
                         close_quiet(fds[1])
@@ -274,13 +335,13 @@ priv fn run_copy_items_parallel(move items: Vec<CopyItem>, dir_count: u64) needs
             .Err(_) => {
                 close_quiet(fds[0])
                 close_quiet(fds[1])
-                record_first_err(mut first_err, run_copy_batch(batch))
+                record_first_err(mut first_err, run_copy_batch(batch, skip_special))
             }
         }
     }
 
     // Run bucket 0 inline while child workers execute concurrently.
-    record_first_err(mut first_err, run_copy_batch(CopyBatch { items: std.mem.take(mut buckets[0]) }))
+    record_first_err(mut first_err, run_copy_batch(CopyBatch { items: std.mem.take(mut buckets[0]) }, skip_special))
 
     // Unconditionally reap EVERY child worker (including after errors).
     reap_workers(workers, mut first_err)
@@ -290,7 +351,12 @@ priv fn run_copy_items_parallel(move items: Vec<CopyItem>, dir_count: u64) needs
     }
 }
 
-priv fn copy_dirfd_root(src_fd: i32, dst_fd: i32, label: str) needs { Linux } fails { Error } {
+priv fn copy_dirfd_root(
+    src_fd: i32,
+    dst_fd: i32,
+    label: str,
+    skip_special: bool,
+) needs { Linux } fails { Error } {
     let entries = read_dirfd_entries(src_fd, label)?
     let l1_dir_count: u64 = 0
     for entry in entries {
@@ -304,6 +370,7 @@ priv fn copy_dirfd_root(src_fd: i32, dst_fd: i32, label: str) needs { Linux } fa
     // excessive fds on flat 10k-dir trees like node_modules/.
     if l1_dir_count >= 1 && l1_dir_count <= PAR_EXPAND_MAX_DIRS {
         let expanded_src_fds: Vec<i32> = []
+        let expanded_restore_perms: Vec<Option<u32>> = []
         let expanded_dst_fds: Vec<i32> = []
         let items: Vec<CopyItem> = []
         let sub_dir_count: u64 = 0
@@ -313,32 +380,41 @@ priv fn copy_dirfd_root(src_fd: i32, dst_fd: i32, label: str) needs { Linux } fa
             let name = entry.name
             let dtype = entry.dtype
             if dtype == DT_DIR {
-                let pair_res: Result<(i32, i32), Error> = try {
+                let pair_res: Result<(i32, Option<u32>, i32), Error> = try {
                     provide { std.mem.Arena } {
                         let cname = cstr_or_err(name)?
-                        let _ = Linux.mkdirat(dst_fd, cname, 0o755) catch {
-                            e => {
-                                if e.code != std.os.EEXIST {
-                                    fail errno_error("mkdirat($label/$name)", e)
+                        let (csrc, rperm) = open_src_dir_for_copy(
+                            src_fd,
+                            cname,
+                            "$label/$name",
+                            skip_special,
+                        )?
+                        let mk_res = try Linux.mkdirat(dst_fd, cname, 0o755)
+                        if mk_res is .Err(e) {
+                            if e.code != std.os.EEXIST {
+                                if rperm is .Some(orig) {
+                                    let _ = Linux.fchmod(csrc, orig) catch { std.os.Errno { .. } => 0i32 }
                                 }
-                                0i32
+                                close_quiet(csrc)
+                                fail errno_error("mkdirat($label/$name)", e)
                             }
-                        }
-                        let csrc = Linux.openat(src_fd, cname, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
-                            e => fail errno_error("openat(src_dir, $label/$name)", e)
                         }
                         let cdst = Linux.openat(dst_fd, cname, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
                             e => {
+                                if rperm is .Some(orig) {
+                                    let _ = Linux.fchmod(csrc, orig) catch { std.os.Errno { .. } => 0i32 }
+                                }
                                 close_quiet(csrc)
                                 fail errno_error("openat(dst_dir, $label/$name)", e)
                             }
                         }
-                        (csrc, cdst)
+                        (csrc, rperm, cdst)
                     }
                 }
                 match pair_res {
-                    .Ok((csrc, cdst)) => {
+                    .Ok((csrc, rperm, cdst)) => {
                         expanded_src_fds.push(csrc)
+                        expanded_restore_perms.push(rperm)
                         expanded_dst_fds.push(cdst)
                         let child_label = "$label/$name"
                         let list_res = try read_dirfd_entries(csrc, child_label)
@@ -382,15 +458,19 @@ priv fn copy_dirfd_root(src_fd: i32, dst_fd: i32, label: str) needs { Linux } fa
         let work_res: Result<(), Error> = if expand_err is .Some(e) {
             .Err(e)
         } else {
-            try run_copy_items_parallel(move items, sub_dir_count)
+            try run_copy_items_parallel(move items, sub_dir_count, skip_special)
         }
 
-        // All workers have been joined before we close any expanded parent fds.
+        // All workers have been joined before we restore perms or close any expanded parent fds.
         for fd in expanded_dst_fds {
             close_quiet(fd)
         }
-        for fd in expanded_src_fds {
-            close_quiet(fd)
+        for i in 0..expanded_src_fds.len() {
+            let sfd = expanded_src_fds[i]
+            if expanded_restore_perms[i] is .Some(orig) {
+                let _ = Linux.fchmod(sfd, orig) catch { std.os.Errno { .. } => 0i32 }
+            }
+            close_quiet(sfd)
         }
         if work_res is .Err(err) {
             fail err
@@ -409,7 +489,7 @@ priv fn copy_dirfd_root(src_fd: i32, dst_fd: i32, label: str) needs { Linux } fa
             dtype: entry.dtype
         })
     }
-    run_copy_items_parallel(move items, l1_dir_count)?
+    run_copy_items_parallel(move items, l1_dir_count, skip_special)?
 }
 
 /// Fast recursive copy using `*at` syscalls, `d_type`, Btrfs/XFS `FICLONE` CoW reflinks,
@@ -496,7 +576,7 @@ pub fn copy_tree_cow(src: str, dst: str) needs { Linux } fails { Error } {
                     fail errno_error("open($dst)", e)
                 }
             }
-            let cres = try copy_dirfd_root(sfd, dfd, src)
+            let cres = try copy_dirfd_root(sfd, dfd, src, false)
             close_quiet(dfd)
             close_quiet(sfd)
             if cres is .Err(err) {
@@ -507,4 +587,60 @@ pub fn copy_tree_cow(src: str, dst: str) needs { Linux } fails { Error } {
     }
 
     fail Error { code: -1, msg: "unsupported file type for --copy at '$src'" }
+}
+
+/// Snapshot-safe recursive CoW copy for session `work/` and `upper/` trees.
+/// Uses `FICLONE` CoW reflinks (0 extra data blocks on Btrfs/XFS) with `copy_file_range` fallback,
+/// never follows symlinks (preserves them via `readlinkat`/`symlinkat`), recovers `0000`/`0555`
+/// directories cleanly while restoring original permissions, and skips special files (such as
+/// overlayfs `(0, 0)` char whiteouts, sockets, and FIFOs) instead of failing.
+pub fn copy_tree_snapshot(src: str, dst: str) needs { Linux } fails { Error } {
+    let exists = false
+    let ftype: u32 = 0
+    provide { std.mem.Arena } {
+        let csrc = cstr_or_err(src)?
+        let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+        let res = try Linux.lstat(csrc, mut st)
+        match res {
+            .Ok(_) => {
+                exists = true
+                ftype = read_u32_le(st, STAT_MODE_OFF) & S_IFMT
+            }
+            .Err(e) => {
+                if e.code == std.os.ENOENT {
+                    exists = false
+                } else {
+                    fail errno_error("lstat($src)", e)
+                }
+            }
+        }
+    }
+
+    mkdir_p(dst, 0o755)?
+    if !exists {
+        return
+    }
+    if ftype != S_IFDIR {
+        fail Error { code: -1, msg: "snapshot source is not a directory: '$src'" }
+    }
+
+    provide { std.mem.Arena } {
+        let csrc = cstr_or_err(src)?
+        let cdst = cstr_or_err(dst)?
+        let sfd = Linux.open(csrc, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+            e => fail errno_error("open($src)", e)
+        }
+        let dfd = Linux.open(cdst, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+            e => {
+                close_quiet(sfd)
+                fail errno_error("open($dst)", e)
+            }
+        }
+        let cres = try copy_dirfd_root(sfd, dfd, src, true)
+        close_quiet(dfd)
+        close_quiet(sfd)
+        if cres is .Err(err) {
+            fail err
+        }
+    }
 }

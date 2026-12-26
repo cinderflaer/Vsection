@@ -49,6 +49,8 @@ Package {
             "unlink"
             "unlinkat"
             "rmdir"
+            "rename"
+            "statfs"
             "utimensat"
             "dup2"
             "fcntl"

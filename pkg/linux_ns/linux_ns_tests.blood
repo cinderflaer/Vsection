@@ -896,3 +896,101 @@ test "evict_dir_lru evicts 0444 file inside 0555 dir and prunes emptied subdir (
         assert stat_path_kind(cache)? == 1
     }
 }
+
+test "detect_fs_magic returns positive magic and rename_path moves atomically" {
+    provide { Linux } {
+        let base = make_test_root("fs-magic")?
+        defer {
+            let _ = try wipe_dir_safe(base)
+        }
+
+        let magic = detect_fs_magic(base)?
+        assert magic > 0
+
+        // /proc is always PROC_SUPER_MAGIC = 0x9fa0
+        let proc_magic = detect_fs_magic("/proc")?
+        assert proc_magic == 0x9fa0
+
+        // Non-existent path fails cleanly
+        assert (try detect_fs_magic("$base/missing")).is_err()
+
+        let a = std.path.join(base, "dir-a")
+        let b = std.path.join(base, "dir-b")
+        mkdir_p(a, 0o755)?
+        write_test_file("$a/hello.txt", "world")?
+        rename_path(a, b)?
+        assert stat_path_kind(a)? == 0
+        assert read_file_fd_text("$b/hello.txt")? == "world"
+    }
+}
+
+test "copy_tree_snapshot skips special files, preserves symlinks safely, and recovers 0000 dirs" {
+    provide { Linux } {
+        let base = make_test_root("snap-copy")?
+        defer {
+            let _ = try wipe_dir_safe(base)
+        }
+
+        let sentinel = std.path.join(base, "host_sentinel")
+        let src = std.path.join(base, "src")
+        let dst = std.path.join(base, "dst")
+        mkdir_p(sentinel, 0o755)?
+        mkdir_p("$src/sub/locked", 0o755)?
+
+        write_test_file("$sentinel/secret.txt", "UNTOUCHED")?
+        write_test_file("$src/ok.txt", "v1")?
+        write_test_file("$src/sub/locked/inner.txt", "secret-inner")?
+        create_symlink(sentinel, "$src/escape_link")?
+        create_symlink("ok.txt", "$src/rel_link")?
+
+        // Create a Unix domain socket inside src (special file S_IFSOCK).
+        let sock_path = std.path.join(src, "ctrl.sock")
+        let sock_fd = Linux.socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0) catch { e => fail errno_error("socket", e) }
+        defer close_quiet(sock_fd)
+        bind_unix_socket(sock_fd, sock_path)?
+
+        // Make locked/ 0000 so snapshot copy must temporarily chmod and restore mode.
+        provide { std.mem.Arena } {
+            let cl = cstr_or_err("$src/sub/locked")?
+            let _ = Linux.chmod(cl, 0o000) catch { e => fail errno_error("chmod(0000)", e) }
+        }
+
+        // Strict copy_tree_cow rejects the socket, while copy_tree_snapshot skips it cleanly.
+        assert (try copy_tree_cow(src, "$base/strict_dst")).is_err()
+        copy_tree_snapshot(src, dst)?
+
+        // Regular files and locked inner file copied.
+        assert read_file_fd_text("$dst/ok.txt")? == "v1"
+        assert read_file_fd_text("$dst/sub/locked/inner.txt")? == "secret-inner"
+        assert read_file_fd_text("$dst/rel_link")? == "v1"
+
+        // Special socket file skipped cleanly.
+        assert stat_path_kind("$dst/ctrl.sock")? == 0
+
+        // Symlink preserved as symlink (never followed or copied into destination).
+        provide { std.mem.Arena } {
+            let cl = cstr_or_err("$dst/escape_link")?
+            let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+            let _ = Linux.lstat(cl, mut st) catch { e => fail errno_error("lstat", e) }
+            assert (read_u32_le(st, STAT_MODE_OFF) & S_IFMT) == S_IFLNK
+        }
+        assert read_file_fd_text("$sentinel/secret.txt")? == "UNTOUCHED"
+
+        // Source 0000 dir permission restored cleanly.
+        provide { std.mem.Arena } {
+            let cl = cstr_or_err("$src/sub/locked")?
+            let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+            let _ = Linux.lstat(cl, mut st) catch { e => fail errno_error("lstat(src locked)", e) }
+            assert (read_u32_le(st, STAT_MODE_OFF) & 0o777) == 0o000
+        }
+
+        // Missing source creates empty destination dir.
+        let empty_dst = std.path.join(base, "empty_dst")
+        copy_tree_snapshot("$base/does-not-exist", empty_dst)?
+        assert stat_path_kind(empty_dst)? == 1
+
+        // scan_upper_whiteouts returns empty on dir with no whiteouts and handles missing dir.
+        assert scan_upper_whiteouts(src)?.is_empty()
+        assert scan_upper_whiteouts("$base/does-not-exist")?.is_empty()
+    }
+}
