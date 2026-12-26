@@ -166,6 +166,7 @@ test "live rootless namespace anchor, overlayfs, pivot_root, setns, and shutdown
             user_uid: 0
             user_gid: 0
             user_home: "/root"
+            replay_whiteouts: []
         }
 
         // Launch run_anchor_main in a forked child with a readiness pipe
@@ -312,6 +313,7 @@ test "run_anchor_main writes ERR to ready_fd on early failure" {
             user_uid: 0
             user_gid: 0
             user_home: "/root"
+            replay_whiteouts: []
         }
         let res = try run_anchor_main(long_dir, cfg, fds[1])
         assert res.is_err()

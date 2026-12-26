@@ -1022,7 +1022,7 @@ test "live e2e full suite against release binary" {
         }
         let pid_before = snap_rec_before.anchor_pid
 
-        // Seed v1 state in /work and /etc, and delete a lower-layer file to create a real overlayfs whiteout.
+        // Seed v1 state in /work and /etc (including custom /etc/hosts entry), and delete a lower-layer file to create a real overlayfs whiteout.
         let seed_snap = run_bin(
             bin,
             [
@@ -1031,7 +1031,7 @@ test "live e2e full suite against release binary" {
                 "--",
                 "sh",
                 "-c",
-                "set -e; printf 'v1' > /work/state.txt; printf 'etc-v1' > /etc/snap-marker; rm -f /etc/os-release; test ! -e /etc/os-release",
+                "set -e; printf 'v1' > /work/state.txt; printf 'etc-v1' > /etc/snap-marker; printf '10.0.0.42 custom-snap-host\n' >> /etc/hosts; rm -f /etc/os-release; test ! -e /etc/os-release",
             ],
             work_proj,
             env,
@@ -1102,7 +1102,7 @@ test "live e2e full suite against release binary" {
                 "--",
                 "sh",
                 "-c",
-                "set -e; test \"$(cat /work/state.txt)\" = v1; test ! -e /work/junk.txt; test \"$(cat /etc/snap-marker)\" = etc-v1; test ! -e /etc/extra-junk; test ! -e /etc/os-release",
+                "set -e; test \"$(cat /work/state.txt)\" = v1; test ! -e /work/junk.txt; test \"$(cat /etc/snap-marker)\" = etc-v1; grep -q '10.0.0.42 custom-snap-host' /etc/hosts; test ! -e /etc/extra-junk; test ! -e /etc/os-release",
             ],
             work_proj,
             env,
@@ -1136,7 +1136,7 @@ test "live e2e full suite against release binary" {
                 "--",
                 "sh",
                 "-c",
-                "set -e; test \"$(cat /work/state.txt)\" = v1; test ! -e /work/junk3.txt; test \"$(cat /etc/snap-marker)\" = etc-v1; test ! -e /etc/os-release",
+                "set -e; test \"$(cat /work/state.txt)\" = v1; test ! -e /work/junk3.txt; test \"$(cat /etc/snap-marker)\" = etc-v1; grep -q '10.0.0.42 custom-snap-host' /etc/hosts; test ! -e /etc/os-release",
             ],
             work_proj,
             env,

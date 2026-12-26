@@ -675,6 +675,7 @@ pub fn create_session(
         user_uid: user_spec.uid
         user_gid: user_spec.gid
         user_home: user_spec.home.clone()
+        replay_whiteouts: []
     }
 
     let cg_limits = linux_ns.CgroupLimits {
@@ -1175,11 +1176,41 @@ priv fn validate_whiteout_rel_path(rel: str) -> bool {
     }
     let parts = rel.split("/")
     for p in parts {
-        if p == ".." {
+        if p.is_empty() || p == "." || p == ".." {
             return false
         }
     }
     true
+}
+
+priv fn cmp_str_order(a: str, b: str) -> Ordering {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_len {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb {
+            return .Less
+        } else if ba > bb {
+            return .Greater
+        }
+    }
+    if a.len() < b.len() {
+        .Less
+    } else if a.len() > b.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn cmp_snapshot_meta(a: state.SnapshotMeta, b: state.SnapshotMeta) -> Ordering {
+    if a.created_at < b.created_at {
+        return .Less
+    }
+    if a.created_at > b.created_at {
+        return .Greater
+    }
+    cmp_str_order(a.name, b.name)
 }
 
 pub fn cmd_snapshot_create(
@@ -1298,6 +1329,8 @@ pub fn cmd_snapshot_ls(
         }
     }
 
+    metas.sort_by { a, b => cmp_snapshot_meta(a, b) }
+
     let out = ""
     if as_json {
         out = std.json.encode(metas)
@@ -1405,7 +1438,7 @@ pub fn cmd_reset(
         linux_ns.remove_cgroup_best_effort(rec.cgroup_path)
     }
 
-    // 3. Swap work/ and upper/ cleanly and wipe ovl_work/ so overlayfs starts fresh.
+    // 3. Swap work/ and upper/ with rollback tracking and wipe ovl_work/ so overlayfs starts fresh.
     let work_dir = std.path.join(sdir, "work")
     let upper_dir = std.path.join(sdir, "upper")
     let ovl_work_dir = std.path.join(sdir, "ovl_work")
@@ -1413,48 +1446,83 @@ pub fn cmd_reset(
     rollback_wipe_dir(old_work)
     rollback_wipe_dir(old_upper)
 
-    if (std.sys.Fs.exists(work_dir) catch { std.sys.IoError { .. } => false }) {
-        linux_ns.rename_path(work_dir, old_work) catch {
-            e => {
-                rollback_wipe_dir(restore_work)
-                rollback_wipe_dir(restore_upper)
-                fail cli_err("reset failed moving old work/: ${e.msg}")
+    let moved_work = false
+    let installed_work = false
+    let moved_upper = false
+    let installed_upper = false
+
+    let swap_res: Result<(), CliError> = try {
+        if (std.sys.Fs.exists(work_dir) catch { std.sys.IoError { .. } => false }) {
+            linux_ns.rename_path(work_dir, old_work) catch {
+                e => fail cli_err("reset failed moving old work/: ${e.msg}")
             }
+            moved_work = true
+        }
+        linux_ns.rename_path(restore_work, work_dir) catch {
+            e => fail cli_err("reset failed installing restored work/: ${e.msg}")
+        }
+        installed_work = true
+
+        if (std.sys.Fs.exists(upper_dir) catch { std.sys.IoError { .. } => false }) {
+            linux_ns.rename_path(upper_dir, old_upper) catch {
+                e => fail cli_err("reset failed moving old upper/: ${e.msg}")
+            }
+            moved_upper = true
+        }
+        linux_ns.rename_path(restore_upper, upper_dir) catch {
+            e => fail cli_err("reset failed installing restored upper/: ${e.msg}")
+        }
+        installed_upper = true
+
+        linux_ns.wipe_dir_safe(ovl_work_dir) catch {
+            e => fail cli_err("reset failed wiping ovl_work/: ${e.msg}")
+        }
+        std.sys.Fs.make_dir_all(ovl_work_dir) catch {
+            e => fail cli_err("reset failed recreating ovl_work/: ${e.kind}")
         }
     }
-    linux_ns.rename_path(restore_work, work_dir) catch {
-        e => fail cli_err("reset failed installing restored work/: ${e.msg}")
-    }
 
-    if (std.sys.Fs.exists(upper_dir) catch { std.sys.IoError { .. } => false }) {
-        linux_ns.rename_path(upper_dir, old_upper) catch {
-            e => {
-                rollback_wipe_dir(restore_upper)
-                fail cli_err("reset failed moving old upper/: ${e.msg}")
-            }
+    if swap_res is .Err(err) {
+        if installed_upper {
+            let _ = try linux_ns.rename_path(upper_dir, restore_upper)
         }
-    }
-    linux_ns.rename_path(restore_upper, upper_dir) catch {
-        e => fail cli_err("reset failed installing restored upper/: ${e.msg}")
+        if moved_upper {
+            let _ = try linux_ns.rename_path(old_upper, upper_dir)
+        }
+        if installed_work {
+            let _ = try linux_ns.rename_path(work_dir, restore_work)
+        }
+        if moved_work {
+            let _ = try linux_ns.rename_path(old_work, work_dir)
+        }
+        rollback_wipe_dir(restore_work)
+        rollback_wipe_dir(restore_upper)
+        fail err
     }
 
-    linux_ns.wipe_dir_safe(ovl_work_dir) catch {
-        e => fail cli_err("reset failed wiping ovl_work/: ${e.msg}")
-    }
-    std.sys.Fs.make_dir_all(ovl_work_dir) catch {
-        e => fail cli_err("reset failed recreating ovl_work/: ${e.kind}")
-    }
-
+    // Both live dirs and clean ovl_work/ are now in place; wipe previous dirs.
     rollback_wipe_dir(old_work)
     rollback_wipe_dir(old_upper)
 
     // 4. Restart the session anchor using the persisted AnchorConfig and CgroupLimits.
+    //    Pass validated whiteouts transiently so anchor_pid1_setup replays them on `merged`
+    //    with O_NOFOLLOW BEFORE bind-mounting /work, caches, host mounts, /dev, or /proc.
+    let valid_whiteouts: Vec<str> = []
+    for rel in meta.whiteouts {
+        if !validate_whiteout_rel_path(rel) {
+            fail cli_err("invalid whiteout path in snapshot '$name': '$rel'")
+        }
+        valid_whiteouts.push(rel.clone())
+    }
+    let reset_anchor_cfg = persisted.anchor_config
+    reset_anchor_cfg.replay_whiteouts = valid_whiteouts
+
     let cg_limits = cgroup_limits_of(persisted)
     let (handle, new_cg_path) = start_anchor_with_limits(
         layout,
         rec.id,
         sdir,
-        persisted.anchor_config,
+        reset_anchor_cfg,
         cg_limits,
     )?
 
@@ -1480,40 +1548,6 @@ pub fn cmd_reset(
         user: rec.user.clone()
     }
     write_str_atomic(state.session_json_path(layout, rec.id), state.encode_session(new_rec))?
-
-    // 5. Replay overlayfs whiteouts inside the restarted guest as root so deleted lower-layer
-    //    files remain deleted (unprivileged host cannot mknod (0,0) char devices).
-    if !meta.whiteouts.is_empty() {
-        let rm_args: Vec<str> = ["-c", "for p in \"$$@\"; do rm -rf -- \"$$p\"; done", "--"]
-        for rel in meta.whiteouts {
-            if validate_whiteout_rel_path(rel) {
-                rm_args.push("/$rel")
-            }
-        }
-        if rm_args.len() > 3 {
-            let root_user = conf.default_root_user()
-            let req = linux_ns.ExecRequest {
-                anchor_pid: new_rec.anchor_pid
-                anchor_start_ticks: new_rec.anchor_start_ticks
-                network: new_rec.network
-                workdir: "/"
-                program: "/bin/sh"
-                args: rm_args
-                env: build_guest_env(new_rec, root_user)
-                cgroup_path: new_rec.cgroup_path.clone()
-                user_name: root_user.name.clone()
-                user_uid: 0
-                user_gid: 0
-                user_home: root_user.home.clone()
-            }
-            let code = linux_ns.join_and_exec(req) catch {
-                e => fail cli_err("reset failed replaying overlayfs whiteouts: ${e.msg}")
-            }
-            if code != 0 {
-                fail cli_err("reset failed replaying overlayfs whiteouts (exit $code)")
-            }
-        }
-    }
 
     write_stdout("Reset ${rec.id} to snapshot '$name' (${meta.backend}, pid=${new_rec.anchor_pid})\n")?
 }

@@ -320,6 +320,26 @@ priv fn write_file_create(path: str, content: str, mode: u32) needs { Linux } fa
     }
 }
 
+priv fn write_file_create_excl(path: str, content: str, mode: u32) needs { Linux } fails { Error } {
+    provide { std.mem.Arena } {
+        let cpath = cstr_or_err(path)?
+        let fd_res = try Linux.open(cpath, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, mode)
+        match fd_res {
+            .Ok(fd) => {
+                defer close_quiet(fd)
+                let bytes = std.bytes.of_str(content)
+                write_all_fd(fd, bytes)?
+            }
+            .Err(e) => {
+                if e.code == std.os.EEXIST {
+                    return
+                }
+                fail errno_error("open($path)", e)
+            }
+        }
+    }
+}
+
 priv fn write_file_raw(path: str, content: str) needs { Linux } fails { Error } {
     provide { std.mem.Arena } {
         let cpath = cstr_or_err(path)?

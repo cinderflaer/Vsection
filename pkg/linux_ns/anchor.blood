@@ -265,22 +265,22 @@ priv fn seed_upper_dirs(upper: str, cfg: AnchorConfig) needs { Linux } fails { E
         group_txt.push("$uname:x:${cfg.user_gid}:\n")
     }
 
-    write_file_create(
+    write_file_create_excl(
         std.path.join(upper, "etc/hosts"),
         "127.0.0.1 localhost $host\n::1 localhost $host\n",
         0o644,
     )?
-    write_file_create(
+    write_file_create_excl(
         std.path.join(upper, "etc/passwd"),
         passwd_txt,
         0o644,
     )?
-    write_file_create(
+    write_file_create_excl(
         std.path.join(upper, "etc/group"),
         group_txt,
         0o644,
     )?
-    write_file_create(
+    write_file_create_excl(
         std.path.join(upper, "etc/profile"),
         "export PATH=\"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"\nexport HOME=\"$${HOME:-/root}\"\nexport USER=\"$${USER:-root}\"\nexport SSL_CERT_FILE=\"/etc/ssl/certs/ca-certificates.crt\"\nexport PS1=\"$${USER}@$host:\\w# \"\n",
         0o644,
@@ -308,6 +308,126 @@ priv fn seed_upper_dirs(upper: str, cfg: AnchorConfig) needs { Linux } fails { E
     }
 }
 
+const EISDIR_ERRNO: i32 = 21
+
+/// Validates a relative overlayfs whiteout path into safe non-empty segments.
+/// Rejects empty paths, leading/trailing `/`, `//`, `.`, `..`, and NUL bytes.
+priv fn validate_whiteout_segments(rel: str) -> Vec<str> fails { Error } {
+    if rel.is_empty() || rel.starts_with("/") {
+        fail Error { code: -1, msg: "invalid whiteout path: '$rel'" }
+    }
+    for i in 0..rel.len() {
+        if rel.byte(i) == 0u8 {
+            fail Error { code: -1, msg: "whiteout path contains NUL byte" }
+        }
+    }
+    let parts = rel.split("/")
+    let out: Vec<str> = []
+    for p in parts {
+        if p.is_empty() || p == "." || p == ".." {
+            fail Error { code: -1, msg: "invalid segment in whiteout path: '$rel'" }
+        }
+        out.push(p.clone())
+    }
+    if out.is_empty() {
+        fail Error { code: -1, msg: "empty whiteout path" }
+    }
+    out
+}
+
+/// Replays recorded overlayfs whiteouts on `merged` BEFORE mounting `/work`, caches,
+/// host mounts, `/dev`, `/proc`, or `/sys`. Walks every parent component with
+/// `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` and calls `unlinkat` (falling back to
+/// `AT_REMOVEDIR` on `EISDIR`, never recursive `rm -rf`).
+priv fn replay_overlay_whiteouts(merged: str, whiteouts: [str]) needs { Linux } fails { Error } {
+    if whiteouts.is_empty() {
+        return
+    }
+    provide { std.mem.Arena } {
+        let cmerged = cstr_or_err(merged)?
+        let root_fd = Linux.open(cmerged, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+            e => fail errno_error("open($merged)", e)
+        }
+        defer close_quiet(root_fd)
+
+        for rel in whiteouts {
+            let segs = validate_whiteout_segments(rel)?
+            let cur_fd = root_fd
+            let owns_cur = false
+            let missing_parent = false
+            let last_idx = segs.len() - 1
+            for i in 0..last_idx {
+                let seg = segs[i]
+                let cseg = cstr_or_err(seg) catch {
+                    err => {
+                        if owns_cur {
+                            close_quiet(cur_fd)
+                        }
+                        fail err
+                    }
+                }
+                let next_res = try Linux.openat(cur_fd, cseg, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0)
+                match next_res {
+                    .Ok(nfd) => {
+                        if owns_cur {
+                            close_quiet(cur_fd)
+                        }
+                        cur_fd = nfd
+                        owns_cur = true
+                    }
+                    .Err(e) => {
+                        if owns_cur {
+                            close_quiet(cur_fd)
+                        }
+                        if e.code == std.os.ENOENT || e.code == std.os.ENOTDIR {
+                            missing_parent = true
+                            break
+                        }
+                        if e.code == ELOOP_ERRNO {
+                            fail Error { code: ELOOP_ERRNO, msg: "refusing symlink ancestor '$seg' while replaying whiteout '$rel'" }
+                        }
+                        fail errno_error("openat(whiteout parent $seg)", e)
+                    }
+                }
+            }
+            if missing_parent {
+                continue
+            }
+            let leaf = segs[last_idx]
+            let cleaf = cstr_or_err(leaf) catch {
+                err => {
+                    if owns_cur {
+                        close_quiet(cur_fd)
+                    }
+                    fail err
+                }
+            }
+            let ures = try Linux.unlinkat(cur_fd, cleaf, 0)
+            if ures is .Err(e) {
+                if e.code == EISDIR_ERRNO {
+                    let dres = try Linux.unlinkat(cur_fd, cleaf, AT_REMOVEDIR)
+                    if dres is .Err(de) {
+                        if de.code != std.os.ENOENT {
+                            if owns_cur {
+                                close_quiet(cur_fd)
+                            }
+                            fail errno_error("unlinkat(AT_REMOVEDIR, whiteout $rel)", de)
+                        }
+                    }
+                } else if e.code != std.os.ENOENT {
+                    if owns_cur {
+                        close_quiet(cur_fd)
+                    }
+                    fail errno_error("unlinkat(whiteout $rel)", e)
+                }
+            }
+            if owns_cur {
+                close_quiet(cur_fd)
+            }
+        }
+    }
+}
+
 priv fn anchor_pid1_setup(session_dir: str, cfg: AnchorConfig) needs { Linux } fails { Error } {
     // 1. Hostname + private mount propagation
     let hbytes = std.bytes.of_str(cfg.hostname)
@@ -330,6 +450,10 @@ priv fn anchor_pid1_setup(session_dir: str, cfg: AnchorConfig) needs { Linux } f
     let rootfs = cfg.rootfs_path
     let ovl_opts = "userxattr,lowerdir=$rootfs,upperdir=$upper,workdir=$ovl_work"
     mount_fs("overlay", merged, "overlay", 0, .Some(ovl_opts))?
+
+    // 2b. Replay recorded overlayfs whiteouts (on snapshot reset) BEFORE bind-mounting
+    //     /work, caches, host mounts, /dev, /proc, or /sys.
+    replay_overlay_whiteouts(merged, cfg.replay_whiteouts)?
 
     // 3. tmpfs on /tmp and /run BEFORE work/cache/user/gui mounts (already seeded in upper/)
     let tmp_dir = std.path.join(merged, "tmp")
