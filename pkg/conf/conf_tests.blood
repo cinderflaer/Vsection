@@ -1,0 +1,372 @@
+namespace conf
+
+priv const VALID_REV: str = "0123456789abcdef0123456789abcdef01234567"
+priv const VALID_REV_2: str = "fedcba9876543210fedcba9876543210fedcba98"
+priv const VALID_HASH: str = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+priv const VALID_HASH_2: str = "sha256-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+
+priv fn sample_full_toml() -> str {
+    """
+    [system]
+    name = "demo-app"
+    hostname = "demo-box"
+    shell = "/bin/zsh"
+    workdir = "/workspace"
+    network = false
+    gui = true
+    base = "linux-fhs"
+
+    [nix]
+    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
+    rev = "0123456789abcdef0123456789abcdef01234567"
+    nar_hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+
+    [env]
+    LANG = "C.UTF-8"
+    RUST_BACKTRACE = "1"
+
+    [packages]
+    devtools = ["git", "ripgrep", "fd", "jq"]
+
+    [[flake]]
+    name = "mytool"
+    url = "github:owner/repo"
+    attr = "packages.x86_64-linux.default"
+    rev = "fedcba9876543210fedcba9876543210fedcba98"
+    nar_hash = "sha256-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+    follows_nixpkgs = false
+
+    [setup]
+    on_create = ["git status", "echo ready"]
+
+    [[cache]]
+    name = "cargo"
+    target = "/root/.cargo"
+    ttl = "14d"
+    scope = "shared"
+
+    [[cache]]
+    name = "target"
+    target = "/tmp/custom"
+    ttl = "forever"
+    scope = "project"
+
+    [[mount]]
+    host = "~/.gitconfig"
+    target = "/root/.gitconfig"
+    mode = "ro"
+    optional = false
+
+    [[mount]]
+    host = "/tmp/sock"
+    target = "/run/venesection-wayland"
+    mode = "rw"
+    optional = true
+    """
+}
+
+test "parse full valid system.conf" {
+    let cfg = parse(sample_full_toml())?
+    assert cfg.name == "demo-app"
+    assert cfg.hostname == "demo-box"
+    assert cfg.shell == "/bin/zsh"
+    assert cfg.workdir == "/workspace"
+    assert !cfg.network
+    assert cfg.gui
+    assert cfg.base == "linux-fhs"
+    assert cfg.nix.nixpkgs == "github:NixOS/nixpkgs/nixos-unstable"
+    assert cfg.nix.rev == VALID_REV
+    assert cfg.nix.nar_hash == VALID_HASH
+    assert cfg.env.len() == 2
+    assert cfg.env[0].key == "LANG"
+    assert cfg.env[0].value == "C.UTF-8"
+    assert cfg.devtools.len() == 4
+    assert cfg.flakes.len() == 1
+    assert cfg.flakes[0].name == "mytool"
+    assert !cfg.flakes[0].follows_nixpkgs
+    assert cfg.on_create.len() == 2
+    assert cfg.caches.len() == 2
+    assert cfg.caches[0].ttl == .Seconds(14 * 86400)
+    assert cfg.caches[0].scope == .Shared
+    assert cfg.caches[1].ttl == .Forever
+    assert cfg.caches[1].scope == .Project
+    assert cfg.mounts.len() == 2
+    assert cfg.mounts[0].mode == .Ro
+    assert !cfg.mounts[0].optional
+    assert cfg.mounts[1].mode == .Rw
+    assert cfg.mounts[1].optional
+    require_locked(cfg)?
+}
+
+test "parse defaults" {
+    let src = """
+    [system]
+    name = "minimal"
+
+    [nix]
+    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
+
+    [[flake]]
+    name = "ext"
+    url = "github:acme/ext"
+    attr = "packages.x86_64-linux.default"
+
+    [[mount]]
+    host = "/tmp/a"
+    target = "/root/.a"
+    """
+    let cfg = parse(src)?
+    assert cfg.name == "minimal"
+    assert cfg.hostname == "minimal"
+    assert cfg.shell == "/bin/bash"
+    assert cfg.workdir == "/work"
+    assert cfg.network
+    assert !cfg.gui
+    assert cfg.base == "linux-fhs"
+    assert cfg.nix.rev == ""
+    assert cfg.nix.nar_hash == ""
+    assert cfg.flakes[0].follows_nixpkgs
+    assert cfg.mounts[0].mode == .Ro
+    assert !cfg.mounts[0].optional
+}
+
+test "duration ttl parsing, formatting, and bridge helpers" {
+    assert parse_duration_ttl("30s")? == .Seconds(30)
+    assert parse_duration_ttl("15m")? == .Seconds(900)
+    assert parse_duration_ttl("24h")? == .Seconds(86400)
+    assert parse_duration_ttl("14d")? == .Seconds(14 * 86400)
+    assert parse_duration_ttl("2w")? == .Seconds(2 * 604800)
+    assert parse_duration_ttl("forever")? == .Forever
+
+    assert format_ttl(.Seconds(30)) == "30s"
+    assert format_ttl(.Seconds(900)) == "15m"
+    assert format_ttl(.Seconds(7200)) == "2h"
+    assert format_ttl(.Seconds(14 * 86400)) == "2w"
+    assert format_ttl(.Seconds(3 * 86400)) == "3d"
+    assert format_ttl(.Forever) == "forever"
+
+    assert ttl_to_secs(.Seconds(900)) == 900
+    assert ttl_to_secs(.Forever) == -1
+    assert scope_str(.Shared) == "shared"
+    assert scope_str(.Project) == "project"
+
+    let bad = ["0", "0s", "-5d", "", "abc", "10x", "s", "10d ", " 10d"]
+    for s in bad {
+        let res = try parse_duration_ttl(s)
+        assert res.is_err()
+    }
+}
+
+test "validate_ident rules" {
+    assert validate_ident("demo")
+    assert validate_ident("a.b_c-1")
+    assert !validate_ident("")
+    assert !validate_ident(".hidden")
+    assert !validate_ident("bad/name")
+    assert !validate_ident("bad name")
+    let long = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert long.len() == 65
+    assert !validate_ident(long)
+}
+
+test "review focus 2: guest target validation and reserved roots" {
+    let rejected = [
+        "/",
+        "/proc",
+        "/dev",
+        "/sys",
+        "/nix",
+        "/nix/store",
+        "/tmp",
+        "/run",
+        "/proc/self",
+        "/dev/null",
+        "/sys/fs",
+        "/nix/store/foo",
+        "/work/../etc",
+        "/root/./a",
+        "/root//a",
+        "/root/a/",
+        "work",
+        "",
+    ]
+    for p in rejected {
+        let res = try validate_guest_target(p, false)
+        assert res.is_err()
+    }
+
+    // /work is allowed only when allow_workdir is true
+    let work_no = try validate_guest_target("/work", false)
+    assert work_no.is_err()
+    validate_guest_target("/work", true)?
+
+    // Valid subpaths under /root, /run, /tmp
+    validate_guest_target("/root/.cargo", false)?
+    validate_guest_target("/run/venesection-wayland", false)?
+    validate_guest_target("/tmp/custom", false)?
+}
+
+test "review focus 2: duplicate and overlapping targets rejected in parse" {
+    let dup_cache = """
+    [system]
+    name = "dup"
+    [nix]
+    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
+    [[cache]]
+    name = "a"
+    target = "/root/.cargo"
+    ttl = "7d"
+    scope = "shared"
+    [[cache]]
+    name = "b"
+    target = "/root/.cargo/registry"
+    ttl = "7d"
+    scope = "shared"
+    """
+    assert (try parse(dup_cache)).is_err()
+
+    let clash_workdir = """
+    [system]
+    name = "clash"
+    workdir = "/work"
+    [nix]
+    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
+    [[mount]]
+    host = "/tmp/x"
+    target = "/work/sub"
+    """
+    assert (try parse(clash_workdir)).is_err()
+
+    let bad_reserved = """
+    [system]
+    name = "bad"
+    [nix]
+    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
+    [[cache]]
+    name = "store"
+    target = "/nix/store"
+    ttl = "1d"
+    scope = "project"
+    """
+    assert (try parse(bad_reserved)).is_err()
+}
+
+test "review focus 5: require_locked rejects unpinned and apply_locks preserves comments" {
+    let unpinned = """
+    # Top user comment
+    [system]
+    name = "locktest"
+
+    [nix]
+    # Keep this nix comment
+    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
+
+    [[flake]]
+    # Keep this flake comment
+    name = "tool"
+    url = "github:owner/tool"
+    attr = "packages.x86_64-linux.default"
+    """
+    let parsed_unpinned = parse(unpinned)?
+    assert (try require_locked(parsed_unpinned)).is_err()
+
+    let upd = LockUpdate {
+        nixpkgs_rev: VALID_REV,
+        nixpkgs_nar_hash: VALID_HASH,
+        flake_pins: [
+            FlakePinUpdate { index: 0, rev: VALID_REV_2, nar_hash: VALID_HASH_2 },
+        ],
+    }
+    let locked_toml = apply_locks(unpinned, upd)?
+    assert locked_toml.contains("# Top user comment")
+    assert locked_toml.contains("# Keep this nix comment")
+    assert locked_toml.contains("# Keep this flake comment")
+
+    let parsed_locked = parse(locked_toml)?
+    assert parsed_locked.nix.rev == VALID_REV
+    assert parsed_locked.nix.nar_hash == VALID_HASH
+    assert parsed_locked.flakes[0].rev == VALID_REV_2
+    assert parsed_locked.flakes[0].nar_hash == VALID_HASH_2
+    require_locked(parsed_locked)?
+
+    // Re-lock already-pinned values while preserving comments
+    let upd2 = LockUpdate {
+        nixpkgs_rev: VALID_REV_2,
+        nixpkgs_nar_hash: VALID_HASH_2,
+        flake_pins: [
+            FlakePinUpdate { index: 0, rev: VALID_REV, nar_hash: VALID_HASH },
+        ],
+    }
+    let relocked = apply_locks(locked_toml, upd2)?
+    assert relocked.contains("# Top user comment")
+    assert relocked.contains("# Keep this nix comment")
+    assert relocked.contains("# Keep this flake comment")
+    let parsed_relocked = parse(relocked)?
+    assert parsed_relocked.nix.rev == VALID_REV_2
+    assert parsed_relocked.flakes[0].rev == VALID_REV
+    require_locked(parsed_relocked)?
+}
+
+test "parse rejects nix injection in devtools and flake attr" {
+    let bad_devtool = """
+    [system]
+    name = "inj"
+    [nix]
+    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
+    [packages]
+    devtools = ["git; rm -rf /"]
+    """
+    assert (try parse(bad_devtool)).is_err()
+
+    let bad_attr = """
+    [system]
+    name = "inj2"
+    [nix]
+    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
+    [[flake]]
+    name = "t"
+    url = "github:owner/repo"
+    attr = "packages.$${builtins.exec}"
+    """
+    assert (try parse(bad_attr)).is_err()
+}
+
+test "require_locked rejects bad rev and bad nar_hash" {
+    let base_cfg = scratch_config(VALID_REV, VALID_HASH, [], true, false)
+    require_locked(base_cfg)?
+
+    let upper_rev = scratch_config("0123456789ABCDEF0123456789abcdef01234567", VALID_HASH, [], true, false)
+    assert (try require_locked(upper_rev)).is_err()
+
+    let short_rev = scratch_config("0123456789abcdef", VALID_HASH, [], true, false)
+    assert (try require_locked(short_rev)).is_err()
+
+    let bad_hash = scratch_config(VALID_REV, "md5-1234", [], true, false)
+    assert (try require_locked(bad_hash)).is_err()
+}
+
+test "compute_env_id determinism and sensitivity" {
+    let a = scratch_config(VALID_REV, VALID_HASH, ["ripgrep", "fd"], true, false)
+    let b = scratch_config(VALID_REV, VALID_HASH, ["fd", "ripgrep"], true, false)
+    let id_a = compute_env_id(a)
+    let id_b = compute_env_id(b)
+    assert id_a.len() == 16
+    assert std.enc.is_lower_hex(id_a)
+    assert id_a == id_b
+
+    let diff_rev = scratch_config(VALID_REV_2, VALID_HASH, ["fd", "ripgrep"], true, false)
+    assert compute_env_id(diff_rev) != id_a
+
+    let diff_pkg = scratch_config(VALID_REV, VALID_HASH, ["fd", "ripgrep", "bat"], true, false)
+    assert compute_env_id(diff_pkg) != id_a
+}
+
+test "render_default_toml and scratch_config round-trip" {
+    let rendered = render_default_toml("myproj", VALID_REV, VALID_HASH, ["git", "jq", "ripgrep"])
+    let cfg = parse(rendered)?
+    assert cfg.name == "myproj"
+    assert cfg.nix.rev == VALID_REV
+    assert cfg.nix.nar_hash == VALID_HASH
+    assert cfg.devtools.len() == 3
+    require_locked(cfg)?
+}

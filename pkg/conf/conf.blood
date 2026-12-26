@@ -1,7 +1,559 @@
 namespace conf
 
+@derive(Copy, std.Eq, std.Show)
+pub enum MountMode {
+    Ro,
+    Rw,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum CacheScope {
+    Shared,
+    Project,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum CacheTtl {
+    Seconds(u64),
+    Forever,
+}
+
+@derive(std.Eq, std.Show)
+pub struct NixPin {
+    pub nixpkgs: str
+    pub rev: str
+    pub nar_hash: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct FlakePkg {
+    pub name: str
+    pub url: str
+    pub attr: str
+    pub rev: str
+    pub nar_hash: str
+    pub follows_nixpkgs: bool
+}
+
+@derive(std.Eq, std.Show)
+pub struct CacheSpec {
+    pub name: str
+    pub target: str
+    pub ttl: CacheTtl
+    pub scope: CacheScope
+}
+
+@derive(std.Eq, std.Show)
+pub struct MountSpec {
+    pub host: str
+    pub target: str
+    pub mode: MountMode
+    pub optional: bool
+}
+
+@derive(std.Eq, std.Show)
+pub struct EnvEntry {
+    pub key: str
+    pub value: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct SystemConf {
+    pub name: str
+    pub hostname: str
+    pub shell: str
+    pub workdir: str
+    pub network: bool
+    pub gui: bool
+    pub base: str
+    pub nix: NixPin
+    pub env: Vec<EnvEntry>
+    pub devtools: Vec<str>
+    pub flakes: Vec<FlakePkg>
+    pub on_create: Vec<str>
+    pub caches: Vec<CacheSpec>
+    pub mounts: Vec<MountSpec>
+}
+
+@derive(std.Eq, std.Show)
 pub struct Error {
     pub line: u64
     pub col: u64
     pub msg: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct FlakePinUpdate {
+    pub index: u64
+    pub rev: str
+    pub nar_hash: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct LockUpdate {
+    pub nixpkgs_rev: str
+    pub nixpkgs_nar_hash: str
+    pub flake_pins: Vec<FlakePinUpdate>
+}
+
+pub fn ttl_to_secs(ttl: CacheTtl) -> i64 {
+    match ttl {
+        .Seconds(n) => n.to_i64(),
+        .Forever => -1,
+    }
+}
+
+pub fn scope_str(scope: CacheScope) -> str {
+    match scope {
+        .Shared => "shared",
+        .Project => "project",
+    }
+}
+
+priv fn err(msg: str) -> Error {
+    Error { line: 0, col: 0, msg: msg.clone() }
+}
+
+priv fn table_entries(v: toml.Value, section: str) -> Vec<toml.Entry> fails { Error } {
+    match v {
+        .Table { entries } => entries.clone(),
+        _ => fail err("expected table for [$section]"),
+    }
+}
+
+priv fn req_str(tbl: toml.Value, section: str, key: str) -> str fails { Error } {
+    let .Some(val) = tbl.get(key) else {
+        fail err("missing required key '$section.$key'")
+    }
+    match val {
+        .Str { v } => v,
+        _ => fail err("expected string for '$section.$key'"),
+    }
+}
+
+priv fn opt_str(tbl: toml.Value, section: str, key: str, fallback: str) -> str fails { Error } {
+    let .Some(val) = tbl.get(key) else { return fallback.clone() }
+    match val {
+        .Str { v } => v,
+        _ => fail err("expected string for '$section.$key'"),
+    }
+}
+
+priv fn opt_bool(tbl: toml.Value, section: str, key: str, fallback: bool) -> bool fails { Error } {
+    let .Some(val) = tbl.get(key) else { return fallback }
+    match val {
+        .Bool { v } => v,
+        _ => fail err("expected boolean for '$section.$key'"),
+    }
+}
+
+priv fn opt_str_list(tbl: toml.Value, section: str, key: str) -> Vec<str> fails { Error } {
+    let .Some(val) = tbl.get(key) else { return [] }
+    let .Array { items } = val else {
+        fail err("expected array of strings for '$section.$key'")
+    }
+    let out: Vec<str> = []
+    for item in items {
+        let .Str { v } = item else {
+            fail err("expected string element in '$section.$key'")
+        }
+        out.push(v.clone())
+    }
+    out
+}
+
+priv fn check_allowed_keys(tbl: toml.Value, section: str, allowed: [str]) fails { Error } {
+    let entries = table_entries(tbl, section)?
+    for e in entries {
+        let ok = for a in allowed {
+            if e.key == a {
+                break true
+            }
+        } else {
+            false
+        }
+        if !ok {
+            fail err("unknown key '${e.key}' in [$section]")
+        }
+    }
+}
+
+pub fn parse(text: str) -> SystemConf fails { Error } {
+    let root = toml.parse(text) catch {
+        toml.Error { line, col, msg, .. } => fail Error { line, col, msg }
+    }
+    check_allowed_keys(
+        root,
+        "root",
+        ["system", "nix", "env", "packages", "flake", "setup", "cache", "mount"],
+    )?
+
+    // [system]
+    let .Some(sys_tbl) = root.get("system") else {
+        fail err("missing required [system] section")
+    }
+    check_allowed_keys(
+        sys_tbl,
+        "system",
+        ["name", "hostname", "shell", "workdir", "network", "gui", "base"],
+    )?
+    let name = req_str(sys_tbl, "system", "name")?
+    if !validate_ident(name) {
+        fail err("invalid system.name '$name': must match [a-zA-Z0-9._-]{1,64} and not start with '.'")
+    }
+    let hostname = opt_str(sys_tbl, "system", "hostname", name)?
+    if !validate_ident(hostname) {
+        fail err("invalid system.hostname '$hostname'")
+    }
+    let shell = opt_str(sys_tbl, "system", "shell", "/bin/bash")?
+    validate_shell_path(shell)?
+    let workdir = opt_str(sys_tbl, "system", "workdir", "/work")?
+    validate_guest_target(workdir, true)?
+    let network = opt_bool(sys_tbl, "system", "network", true)?
+    let gui = opt_bool(sys_tbl, "system", "gui", false)?
+    let base = opt_str(sys_tbl, "system", "base", "linux-fhs")?
+    if base != "linux-fhs" {
+        fail err("unsupported system.base '$base' (expected 'linux-fhs')")
+    }
+
+    // [nix]
+    let .Some(nix_tbl) = root.get("nix") else {
+        fail err("missing required [nix] section")
+    }
+    check_allowed_keys(nix_tbl, "nix", ["nixpkgs", "rev", "nar_hash"])?
+    let nixpkgs = req_str(nix_tbl, "nix", "nixpkgs")?
+    if nixpkgs.is_empty() {
+        fail err("nix.nixpkgs must not be empty")
+    }
+    let rev = opt_str(nix_tbl, "nix", "rev", "")?
+    let nar_hash = opt_str(nix_tbl, "nix", "nar_hash", "")?
+    let nix = NixPin { nixpkgs, rev, nar_hash }
+
+    // [env]
+    let env: Vec<EnvEntry> = []
+    if root.get("env") is .Some(env_tbl) {
+        let entries = table_entries(env_tbl, "env")?
+        for e in entries {
+            validate_env_key(e.key)?
+            let .Str { v } = e.value else {
+                fail err("expected string value for env.${e.key}")
+            }
+            if contains_nul(v) {
+                fail err("env.${e.key} value must not contain NUL bytes")
+            }
+            env.push(EnvEntry { key: e.key.clone(), value: v.clone() })
+        }
+    }
+
+    // [packages]
+    let devtools: Vec<str> = []
+    if root.get("packages") is .Some(pkg_tbl) {
+        check_allowed_keys(pkg_tbl, "packages", ["devtools"])?
+        let raw_pkgs = opt_str_list(pkg_tbl, "packages", "devtools")?
+        for p in raw_pkgs {
+            validate_nix_attr(p, "packages.devtools")?
+            devtools.push(p.clone())
+        }
+    }
+
+    // [[flake]]
+    let flakes: Vec<FlakePkg> = []
+    let flake_names: Set<str> = Set.new()
+    if root.get("flake") is .Some(fl_val) {
+        let .Array { items } = fl_val else {
+            fail err("expected array of tables for [[flake]]")
+        }
+        for item in items {
+            check_allowed_keys(
+                item,
+                "flake",
+                ["name", "url", "attr", "rev", "nar_hash", "follows_nixpkgs"],
+            )?
+            let fname = req_str(item, "flake", "name")?
+            if !validate_ident(fname) || fname == "nixpkgs" || fname == "self" {
+                fail err("invalid flake.name '$fname'")
+            }
+            if !flake_names.insert(fname.clone()) {
+                fail err("duplicate flake.name '$fname'")
+            }
+            let url = req_str(item, "flake", "url")?
+            if url.is_empty() {
+                fail err("flake '$fname' url must not be empty")
+            }
+            let attr = req_str(item, "flake", "attr")?
+            validate_nix_attr(attr, "flake.attr")?
+            let frev = opt_str(item, "flake", "rev", "")?
+            let fhash = opt_str(item, "flake", "nar_hash", "")?
+            let follows = opt_bool(item, "flake", "follows_nixpkgs", true)?
+            flakes.push(FlakePkg {
+                name: fname,
+                url,
+                attr,
+                rev: frev,
+                nar_hash: fhash,
+                follows_nixpkgs: follows,
+            })
+        }
+    }
+
+    // [setup]
+    let on_create: Vec<str> = []
+    if root.get("setup") is .Some(setup_tbl) {
+        check_allowed_keys(setup_tbl, "setup", ["on_create"])?
+        let cmds = opt_str_list(setup_tbl, "setup", "on_create")?
+        for c in cmds {
+            if contains_nul(c) {
+                fail err("setup.on_create command must not contain NUL bytes")
+            }
+            on_create.push(c.clone())
+        }
+    }
+
+    // [[cache]]
+    let caches: Vec<CacheSpec> = []
+    let seen_caches: Set<str> = Set.new()
+    if root.get("cache") is .Some(cache_val) {
+        let .Array { items } = cache_val else {
+            fail err("expected array of tables for [[cache]]")
+        }
+        for item in items {
+            check_allowed_keys(item, "cache", ["name", "target", "ttl", "scope"])?
+            let cname = req_str(item, "cache", "name")?
+            if !validate_ident(cname) {
+                fail err("invalid cache.name '$cname'")
+            }
+            let target = req_str(item, "cache", "target")?
+            validate_guest_target(target, false)?
+            let ttl_raw = req_str(item, "cache", "ttl")?
+            let ttl = parse_duration_ttl(ttl_raw)?
+            let scope_raw = opt_str(item, "cache", "scope", "project")?
+            let scope = if scope_raw == "shared" {
+                CacheScope.Shared
+            } else if scope_raw == "project" {
+                CacheScope.Project
+            } else {
+                fail err("invalid cache.scope '$scope_raw' (expected 'shared' or 'project')")
+            }
+            let dedup_key = "${scope_raw}/${cname}"
+            if !seen_caches.insert(dedup_key) {
+                fail err("duplicate cache '${scope_raw}/${cname}'")
+            }
+            caches.push(CacheSpec { name: cname, target, ttl, scope })
+        }
+    }
+
+    // [[mount]]
+    let mounts: Vec<MountSpec> = []
+    if root.get("mount") is .Some(mount_val) {
+        let .Array { items } = mount_val else {
+            fail err("expected array of tables for [[mount]]")
+        }
+        for item in items {
+            check_allowed_keys(item, "mount", ["host", "target", "mode", "optional"])?
+            let host = req_str(item, "mount", "host")?
+            if host.is_empty() || contains_nul(host) {
+                fail err("invalid mount.host path")
+            }
+            let target = req_str(item, "mount", "target")?
+            validate_guest_target(target, false)?
+            let mode_raw = opt_str(item, "mount", "mode", "ro")?
+            let mode = if mode_raw == "ro" {
+                MountMode.Ro
+            } else if mode_raw == "rw" {
+                MountMode.Rw
+            } else {
+                fail err("invalid mount.mode '$mode_raw' (expected 'ro' or 'rw')")
+            }
+            let optional = opt_bool(item, "mount", "optional", false)?
+            mounts.push(MountSpec { host, target, mode, optional })
+        }
+    }
+
+    // Verify no duplicate or overlapping guest mount targets across workdir, caches, mounts
+    let all_targets: Vec<str> = [workdir.clone()]
+    for c in caches {
+        all_targets.push(c.target.clone())
+    }
+    for m in mounts {
+        all_targets.push(m.target.clone())
+    }
+    check_target_overlaps(all_targets)?
+
+    SystemConf {
+        name,
+        hostname,
+        shell,
+        workdir,
+        network,
+        gui,
+        base,
+        nix,
+        env,
+        devtools,
+        flakes,
+        on_create,
+        caches,
+        mounts,
+    }
+}
+
+priv fn cmp_str(a: str, b: str) -> Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn cmp_flake(a: FlakePkg, b: FlakePkg) -> Ordering {
+    let c1 = cmp_str(a.name, b.name)
+    if c1 != .Equal { return c1 }
+    let c2 = cmp_str(a.url, b.url)
+    if c2 != .Equal { return c2 }
+    let c3 = cmp_str(a.attr, b.attr)
+    if c3 != .Equal { return c3 }
+    let c4 = cmp_str(a.rev, b.rev)
+    if c4 != .Equal { return c4 }
+    let c5 = cmp_str(a.nar_hash, b.nar_hash)
+    if c5 != .Equal { return c5 }
+    if a.follows_nixpkgs == b.follows_nixpkgs {
+        .Equal
+    } else if !a.follows_nixpkgs {
+        .Less
+    } else {
+        .Greater
+    }
+}
+
+priv fn push_len_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u64_le(s.len())
+    b.push_str(s)
+    b.push_byte(0)
+}
+
+pub fn compute_env_id(config: SystemConf) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("venesection-env-v1")
+    buf.push_byte(0)
+    push_len_str(mut buf, config.base)
+    push_len_str(mut buf, config.nix.rev)
+    push_len_str(mut buf, config.nix.nar_hash)
+
+    let pkgs: Vec<str> = []
+    for p in config.devtools {
+        if !pkgs.contains(p) {
+            pkgs.push(p.clone())
+        }
+    }
+    pkgs.sort()
+    buf.push_u64_le(pkgs.len())
+    for p in pkgs {
+        push_len_str(mut buf, p)
+    }
+
+    let fls: Vec<FlakePkg> = []
+    for f in config.flakes {
+        fls.push(FlakePkg {
+            name: f.name.clone(),
+            url: f.url.clone(),
+            attr: f.attr.clone(),
+            rev: f.rev.clone(),
+            nar_hash: f.nar_hash.clone(),
+            follows_nixpkgs: f.follows_nixpkgs,
+        })
+    }
+    fls.sort_by { a, b => cmp_flake(a, b) }
+    buf.push_u64_le(fls.len())
+    for f in fls {
+        push_len_str(mut buf, f.name)
+        push_len_str(mut buf, f.url)
+        push_len_str(mut buf, f.attr)
+        push_len_str(mut buf, f.rev)
+        push_len_str(mut buf, f.nar_hash)
+        buf.push_byte(if f.follows_nixpkgs { 1 } else { 0 })
+    }
+
+    let digest = std.hash.blake3(buf.view_of())
+    let hex_full = std.enc.hex_32(digest)
+    hex_full[0..16].clone()
+}
+
+pub fn scratch_config(
+    rev: str,
+    nar_hash: str,
+    extra_devtools: Vec<str>,
+    network: bool,
+    gui: bool,
+) -> SystemConf {
+    let devtools: Vec<str> = ["git", "curl", "jq"]
+    for p in extra_devtools {
+        if !devtools.contains(p) {
+            devtools.push(p.clone())
+        }
+    }
+    SystemConf {
+        name: "scratch",
+        hostname: "scratch",
+        shell: "/bin/bash",
+        workdir: "/work",
+        network,
+        gui,
+        base: "linux-fhs",
+        nix: NixPin {
+            nixpkgs: "github:NixOS/nixpkgs/nixos-unstable",
+            rev: rev.clone(),
+            nar_hash: nar_hash.clone(),
+        },
+        env: [],
+        devtools,
+        flakes: [],
+        on_create: [],
+        caches: [],
+        mounts: [],
+    }
+}
+
+pub fn render_default_toml(name: str, rev: str, nar_hash: str, devtools: Vec<str>) -> str {
+    let out = ""
+    out.push("# Venesection reproducible workspace configuration\n")
+    out.push("[system]\n")
+    out.push("name = ")
+    out.push(toml.format_toml_string(name))
+    out.push("\n")
+    out.push("hostname = ")
+    out.push(toml.format_toml_string(name))
+    out.push("\n")
+    out.push("shell = \"/bin/bash\"\n")
+    out.push("workdir = \"/work\"\n")
+    out.push("network = true\n")
+    out.push("gui = false\n")
+    out.push("base = \"linux-fhs\"\n\n")
+
+    out.push("[nix]\n")
+    out.push("nixpkgs = \"github:NixOS/nixpkgs/nixos-unstable\"\n")
+    out.push("rev = ")
+    out.push(toml.format_toml_string(rev))
+    out.push("\n")
+    out.push("nar_hash = ")
+    out.push(toml.format_toml_string(nar_hash))
+    out.push("\n\n")
+
+    out.push("[env]\n")
+    out.push("LANG = \"C.UTF-8\"\n\n")
+
+    out.push("[packages]\n")
+    out.push("devtools = [")
+    for i in 0..devtools.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(toml.format_toml_string(devtools[i]))
+    }
+    out.push("]\n\n")
+
+    out.push("[setup]\n")
+    out.push("on_create = []\n")
+    out
 }

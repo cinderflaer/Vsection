@@ -1,5 +1,539 @@
 namespace nixgen
 
-pub struct GenError {
+@derive(std.Eq, std.Show)
+pub struct GeneratedFlake {
+    pub env_id: str
+    pub flake_nix: str
+    pub flake_lock: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct Error {
     pub msg: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct FlakeRef {
+    pub owner: str
+    pub repo: str
+    pub ref_name: Option<str>
+}
+
+priv fn err(msg: str) -> Error {
+    Error { msg: msg.clone() }
+}
+
+priv fn is_valid_ref_part(s: str, allow_slash: bool) -> bool {
+    if s.is_empty() || s.len() > 200 {
+        return false
+    }
+    if s == "." || s == ".." || s.starts_with("/") || s.ends_with("/") || s.contains("//") {
+        return false
+    }
+    if s.contains("..") {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '_'
+            || b == '-'
+            || (allow_slash && b == '/')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn parse_github_ref(url: str) -> FlakeRef fails { Error } {
+    if !url.starts_with("github:") {
+        fail err("unsupported flake url '$url' (expected 'github:owner/repo[/ref]')")
+    }
+    let rest = url[7..url.len()]
+    let slash1 = rest.find("/") catch {
+        NotFound => fail err("invalid github flake url '$url': missing '/repo'")
+    }
+    let owner = rest[0..slash1]
+    if !is_valid_ref_part(owner, false) {
+        fail err("invalid github owner in '$url'")
+    }
+    let after_owner = rest[(slash1 + 1)..rest.len()]
+    let slash2 = try after_owner.find("/")
+    match slash2 {
+        .Err(_) => {
+            if !is_valid_ref_part(after_owner, false) {
+                fail err("invalid github repo in '$url'")
+            }
+            FlakeRef {
+                owner: owner.clone(),
+                repo: after_owner.clone(),
+                ref_name: .None,
+            }
+        }
+        .Ok(pos) => {
+            let repo = after_owner[0..pos]
+            let ref_part = after_owner[(pos + 1)..after_owner.len()]
+            if !is_valid_ref_part(repo, false) {
+                fail err("invalid github repo in '$url'")
+            }
+            if !is_valid_ref_part(ref_part, true) {
+                fail err("invalid github ref in '$url'")
+            }
+            FlakeRef {
+                owner: owner.clone(),
+                repo: repo.clone(),
+                ref_name: .Some(ref_part.clone()),
+            }
+        }
+    }
+}
+
+pub fn flake_meta_args(url: str) -> Vec<str> {
+    ["flake", "metadata", "--json", "--no-write-lock-file", url.clone()]
+}
+
+priv fn validate_nix_attr_path(attr: str, ctx: str) fails { Error } {
+    if attr.is_empty() || attr.len() > 256 {
+        fail err("invalid Nix attribute '$attr' in $ctx")
+    }
+    if attr.byte(0) == '.' || attr.byte(attr.len() - 1) == '.' {
+        fail err("invalid Nix attribute '$attr' in $ctx")
+    }
+    let prev_dot = false
+    for i in 0..attr.len() {
+        let b = attr.byte(i)
+        if b == '.' {
+            if prev_dot {
+                fail err("invalid Nix attribute '$attr' in $ctx")
+            }
+            prev_dot = true
+            continue
+        }
+        prev_dot = false
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+            || b == '+'
+        if !ok {
+            fail err("unsafe character in Nix attribute '$attr' in $ctx")
+        }
+    }
+}
+
+priv fn validate_safe_path(p: str, field: str) fails { Error } {
+    if p.is_empty() || p.byte(0) != '/' || p.contains("..") {
+        fail err("$field must be a normalized absolute path")
+    }
+    for i in 0..p.len() {
+        let b = p.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '/'
+            || b == '.'
+            || b == '_'
+            || b == '-'
+        if !ok {
+            fail err("unsafe character in $field '$p'")
+        }
+    }
+}
+
+priv fn push_json_str(mut out: str, s: str) {
+    out.push(std.json.encode(s))
+}
+
+priv fn cmp_flake_by_name(a: conf.FlakePkg, b: conf.FlakePkg) -> Ordering {
+    if a.name < b.name {
+        .Less
+    } else if a.name > b.name {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn emit_flake_nix(
+    config: conf.SystemConf,
+    env_id: str,
+    sorted_devtools: Vec<str>,
+    sorted_flakes: Vec<conf.FlakePkg>,
+) -> str {
+    let out = ""
+    out.push("{\n")
+    out.push("  description = \"Venesection reproducible FHS rootfs (")
+    out.push(env_id)
+    out.push(")\";\n\n")
+
+    out.push("  inputs = {\n")
+    out.push("    nixpkgs.url = ")
+    push_json_str(mut out, config.nix.nixpkgs)
+    out.push(";\n")
+    for f in sorted_flakes {
+        out.push("    ")
+        out.push(f.name)
+        out.push(".url = ")
+        push_json_str(mut out, f.url)
+        out.push(";\n")
+        if f.follows_nixpkgs {
+            out.push("    ")
+            out.push(f.name)
+            out.push(".inputs.nixpkgs.follows = \"nixpkgs\";\n")
+        }
+    }
+    out.push("  };\n\n")
+
+    out.push("  outputs = { self, nixpkgs")
+    for f in sorted_flakes {
+        out.push(", ")
+        out.push(f.name)
+    }
+    out.push(" }:\n")
+    out.push("    let\n")
+    out.push("      system = \"x86_64-linux\";\n")
+    out.push("      pkgs = import nixpkgs { inherit system; };\n")
+    out.push("      basePkgs = [\n")
+    out.push("        pkgs.bashInteractive\n")
+    out.push("        pkgs.coreutils\n")
+    out.push("        pkgs.findutils\n")
+    out.push("        pkgs.gnugrep\n")
+    out.push("        pkgs.gnused\n")
+    out.push("        pkgs.gawk\n")
+    out.push("        pkgs.diffutils\n")
+    out.push("        pkgs.which\n")
+    out.push("        pkgs.less\n")
+    out.push("        pkgs.cacert\n")
+    out.push("        pkgs.tzdata\n")
+    out.push("        pkgs.glibc\n")
+    out.push("        pkgs.stdenv.cc.cc.lib\n")
+    out.push("      ];\n")
+
+    out.push("      devPkgs = [\n")
+    for p in sorted_devtools {
+        out.push("        pkgs.")
+        out.push(p)
+        out.push("\n")
+    }
+    out.push("      ];\n")
+
+    out.push("      flakePkgs = [\n")
+    for f in sorted_flakes {
+        out.push("        ")
+        out.push(f.name)
+        out.push(".")
+        out.push(f.attr)
+        out.push("\n")
+    }
+    out.push("      ];\n")
+
+    out.push("      joined = pkgs.symlinkJoin {\n")
+    out.push("        name = \"venesection-env-")
+    out.push(env_id)
+    out.push("\";\n")
+    out.push("        paths = basePkgs ++ devPkgs ++ flakePkgs;\n")
+    out.push("      };\n")
+
+    out.push("      rootfs = pkgs.runCommand \"venesection-rootfs-")
+    out.push(env_id)
+    out.push("\" {} ''\n")
+    out.push("        mkdir -p $$out/bin $$out/usr/bin $$out/sbin $$out/usr/sbin\n")
+    out.push("        mkdir -p $$out/lib $$out/lib64 $$out/usr/lib $$out/usr/lib64\n")
+    out.push("        mkdir -p $$out/etc $$out/etc/ssl/certs\n")
+    out.push("        mkdir -p $$out/proc $$out/dev $$out/sys $$out/tmp $$out/var $$out/run $$out/root $$out/nix/store\n")
+    out.push("        mkdir -p \"$$out")
+    out.push(config.workdir)
+    out.push("\"\n")
+    out.push("        if [ -d $${joined}/bin ]; then\n")
+    out.push("          cp -as $${joined}/bin/. $$out/bin/\n")
+    out.push("          cp -as $${joined}/bin/. $$out/usr/bin/\n")
+    out.push("        fi\n")
+    out.push("        if [ -d $${joined}/sbin ]; then\n")
+    out.push("          cp -as $${joined}/sbin/. $$out/sbin/\n")
+    out.push("          cp -as $${joined}/sbin/. $$out/usr/sbin/\n")
+    out.push("        fi\n")
+    out.push("        if [ -d $${joined}/lib ]; then\n")
+    out.push("          cp -as $${joined}/lib/. $$out/lib/\n")
+    out.push("          cp -as $${joined}/lib/. $$out/usr/lib/\n")
+    out.push("        fi\n")
+    out.push("        ln -sf $${pkgs.bashInteractive}/bin/bash $$out/bin/sh\n")
+    out.push("        ln -sf $${pkgs.coreutils}/bin/env $$out/usr/bin/env\n")
+    out.push("        ln -sf $${pkgs.glibc}/lib/ld-linux-x86-64.so.2 $$out/lib64/ld-linux-x86-64.so.2\n")
+    out.push("        ln -sf $${pkgs.glibc}/lib/ld-linux-x86-64.so.2 $$out/usr/lib64/ld-linux-x86-64.so.2\n")
+    out.push("        ln -sf $${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt $$out/etc/ssl/certs/ca-certificates.crt\n")
+
+    out.push("        cat > $$out/etc/passwd <<'EOF'\n")
+    out.push("root:x:0:0:root:/root:")
+    out.push(config.shell)
+    out.push("\n")
+    out.push("nobody:x:65534:65534:nobody:/nonexistent:/bin/sh\n")
+    out.push("EOF\n")
+
+    out.push("        cat > $$out/etc/group <<'EOF'\n")
+    out.push("root:x:0:\n")
+    out.push("nogroup:x:65534:\n")
+    out.push("EOF\n")
+
+    out.push("        cat > $$out/etc/os-release <<'EOF'\n")
+    out.push("NAME=\"Venesection Linux\"\n")
+    out.push("ID=venesection\n")
+    out.push("VERSION_ID=\"1\"\n")
+    out.push("PRETTY_NAME=\"Venesection Linux (linux-fhs)\"\n")
+    out.push("EOF\n")
+
+    out.push("        cat > $$out/etc/nsswitch.conf <<'EOF'\n")
+    out.push("passwd: files\n")
+    out.push("group: files\n")
+    out.push("hosts: files dns\n")
+    out.push("EOF\n")
+
+    out.push("        cat > $$out/etc/hosts <<'EOF'\n")
+    out.push("127.0.0.1 localhost ")
+    out.push(config.hostname)
+    out.push("\n")
+    out.push("::1 localhost ")
+    out.push(config.hostname)
+    out.push("\n")
+    out.push("EOF\n")
+
+    out.push("        cat > $$out/etc/profile <<EOF\n")
+    out.push("export PATH=\"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"\n")
+    out.push("export HOME=\"/root\"\n")
+    out.push("export USER=\"root\"\n")
+    out.push("export SSL_CERT_FILE=\"/etc/ssl/certs/ca-certificates.crt\"\n")
+    out.push("export TZDIR=\"$${pkgs.tzdata}/share/zoneinfo\"\n")
+    out.push("export PS1=\"root@")
+    out.push(config.hostname)
+    out.push(":\\\\w# \"\n")
+    out.push("EOF\n")
+    out.push("      '';\n")
+    out.push("    in\n")
+    out.push("    {\n")
+    out.push("      packages.$${system} = {\n")
+    out.push("        inherit rootfs;\n")
+    out.push("        default = rootfs;\n")
+    out.push("      };\n")
+    out.push("    };\n")
+    out.push("}\n")
+    out
+}
+
+priv fn push_github_lock_node(
+    mut out: str,
+    node_name: str,
+    gh: FlakeRef,
+    rev: str,
+    nar_hash: str,
+    follows_nixpkgs: bool,
+) {
+    out.push("    ")
+    push_json_str(mut out, node_name)
+    out.push(": {\n")
+    if follows_nixpkgs {
+        out.push("      \"inputs\": {\n")
+        out.push("        \"nixpkgs\": [\n")
+        out.push("          \"nixpkgs\"\n")
+        out.push("        ]\n")
+        out.push("      },\n")
+    }
+    out.push("      \"locked\": {\n")
+    out.push("        \"narHash\": ")
+    push_json_str(mut out, nar_hash)
+    out.push(",\n")
+    out.push("        \"owner\": ")
+    push_json_str(mut out, gh.owner)
+    out.push(",\n")
+    out.push("        \"repo\": ")
+    push_json_str(mut out, gh.repo)
+    out.push(",\n")
+    out.push("        \"rev\": ")
+    push_json_str(mut out, rev)
+    out.push(",\n")
+    out.push("        \"type\": \"github\"\n")
+    out.push("      },\n")
+    out.push("      \"original\": {\n")
+    out.push("        \"owner\": ")
+    push_json_str(mut out, gh.owner)
+    out.push(",\n")
+    if gh.ref_name is .Some(r) {
+        out.push("        \"ref\": ")
+        push_json_str(mut out, r)
+        out.push(",\n")
+    }
+    out.push("        \"repo\": ")
+    push_json_str(mut out, gh.repo)
+    out.push(",\n")
+    out.push("        \"type\": \"github\"\n")
+    out.push("      }\n")
+    out.push("    }")
+}
+
+priv fn emit_flake_lock(
+    np_ref: FlakeRef,
+    nix: conf.NixPin,
+    sorted_flakes: Vec<conf.FlakePkg>,
+    flake_refs: Vec<FlakeRef>,
+) -> str {
+    let out = ""
+    out.push("{\n")
+    out.push("  \"nodes\": {\n")
+
+    push_github_lock_node(mut out, "nixpkgs", np_ref, nix.rev, nix.nar_hash, false)
+    out.push(",\n")
+
+    for i in 0..sorted_flakes.len() {
+        let f = sorted_flakes[i]
+        let fref = flake_refs[i]
+        push_github_lock_node(mut out, f.name, fref, f.rev, f.nar_hash, f.follows_nixpkgs)
+        out.push(",\n")
+    }
+
+    out.push("    \"root\": {\n")
+    out.push("      \"inputs\": {\n")
+    out.push("        \"nixpkgs\": \"nixpkgs\"")
+    for f in sorted_flakes {
+        out.push(",\n        ")
+        push_json_str(mut out, f.name)
+        out.push(": ")
+        push_json_str(mut out, f.name)
+    }
+    out.push("\n      }\n")
+    out.push("    }\n")
+    out.push("  },\n")
+    out.push("  \"root\": \"root\",\n")
+    out.push("  \"version\": 7\n")
+    out.push("}\n")
+    out
+}
+
+pub fn generate(config: conf.SystemConf) -> GeneratedFlake fails { Error } {
+    conf.require_locked(config) catch {
+        conf.Error { msg, .. } => fail Error { msg }
+    }
+    if config.base != "linux-fhs" {
+        fail err("unsupported base '${config.base}'")
+    }
+    if !conf.validate_ident(config.hostname) {
+        fail err("invalid hostname '${config.hostname}'")
+    }
+    validate_safe_path(config.shell, "shell")?
+    validate_safe_path(config.workdir, "workdir")?
+
+    let np_ref = parse_github_ref(config.nix.nixpkgs)?
+
+    let sorted_devtools: Vec<str> = []
+    for p in config.devtools {
+        validate_nix_attr_path(p, "devtools")?
+        if !sorted_devtools.contains(p) {
+            sorted_devtools.push(p.clone())
+        }
+    }
+    sorted_devtools.sort()
+
+    let sorted_flakes: Vec<conf.FlakePkg> = []
+    for f in config.flakes {
+        if !conf.validate_ident(f.name) || f.name == "nixpkgs" || f.name == "self" {
+            fail err("invalid flake name '${f.name}'")
+        }
+        validate_nix_attr_path(f.attr, "flake.attr")?
+        sorted_flakes.push(conf.FlakePkg {
+            name: f.name.clone(),
+            url: f.url.clone(),
+            attr: f.attr.clone(),
+            rev: f.rev.clone(),
+            nar_hash: f.nar_hash.clone(),
+            follows_nixpkgs: f.follows_nixpkgs,
+        })
+    }
+    sorted_flakes.sort_by { a, b => cmp_flake_by_name(a, b) }
+
+    let flake_refs: Vec<FlakeRef> = []
+    for f in sorted_flakes {
+        flake_refs.push(parse_github_ref(f.url)?)
+    }
+
+    let env_id = conf.compute_env_id(config)
+    let flake_nix = emit_flake_nix(config, env_id, sorted_devtools, sorted_flakes)
+    let flake_lock = emit_flake_lock(np_ref, config.nix, sorted_flakes, flake_refs)
+
+    GeneratedFlake { env_id, flake_nix, flake_lock }
+}
+
+priv fn extract_pin_from_node(node: std.json.Cursor) -> conf.NixPin fails { Error } {
+    let locked = node.field("locked") catch {
+        std.json.Bad { .. } => fail err("missing 'locked' object in Nix lock JSON")
+    }
+    let owner = locked.field("owner") catch {
+        std.json.Bad { .. } => fail err("missing 'locked.owner' in Nix lock JSON")
+    }
+    let owner_s = owner.as_str() catch {
+        std.json.Bad { .. } => fail err("'locked.owner' must be a string")
+    }
+    let repo = locked.field("repo") catch {
+        std.json.Bad { .. } => fail err("missing 'locked.repo' in Nix lock JSON")
+    }
+    let repo_s = repo.as_str() catch {
+        std.json.Bad { .. } => fail err("'locked.repo' must be a string")
+    }
+    let rev = locked.field("rev") catch {
+        std.json.Bad { .. } => fail err("missing 'locked.rev' in Nix lock JSON")
+    }
+    let rev_s = rev.as_str() catch {
+        std.json.Bad { .. } => fail err("'locked.rev' must be a string")
+    }
+    let nar_hash = locked.field("narHash") catch {
+        std.json.Bad { .. } => fail err("missing 'locked.narHash' in Nix lock JSON")
+    }
+    let nar_hash_s = nar_hash.as_str() catch {
+        std.json.Bad { .. } => fail err("'locked.narHash' must be a string")
+    }
+
+    let ref_opt: Option<str> = match (node.get_field("original") catch { std.json.Bad { .. } => .None }) {
+        .Some(orig) => orig.opt_str("ref") catch { std.json.Bad { .. } => .None },
+        .None => .None,
+    }
+
+    let nixpkgs = match ref_opt {
+        .Some(r) => "github:${owner_s}/${repo_s}/${r}",
+        .None => "github:${owner_s}/${repo_s}",
+    }
+
+    if rev_s.len() != 40 || !std.enc.is_lower_hex(rev_s) {
+        fail err("invalid nixpkgs rev '$rev_s' in Nix lock JSON")
+    }
+    if !nar_hash_s.starts_with("sha256-") || nar_hash_s.len() <= 7 {
+        fail err("invalid nixpkgs narHash '$nar_hash_s' in Nix lock JSON")
+    }
+
+    conf.NixPin {
+        nixpkgs,
+        rev: rev_s,
+        nar_hash: nar_hash_s,
+    }
+}
+
+pub fn parse_host_nixpkgs_lock(flake_lock_json: str) -> conf.NixPin fails { Error } {
+    let raw = std.bytes.of_str(flake_lock_json)
+    let root = std.json.Cursor.new(raw.view_of())
+
+    // Case 1: /etc/nixos/flake.lock (nodes.nixpkgs.locked)
+    let nodes_opt = root.get_field("nodes") catch {
+        std.json.Bad { .. } => fail err("invalid JSON in Nix lock file")
+    }
+    if nodes_opt is .Some(nodes) {
+        let np_opt = nodes.get_field("nixpkgs") catch {
+            std.json.Bad { .. } => fail err("invalid 'nodes' object in flake.lock")
+        }
+        if np_opt is .Some(np_node) {
+            return extract_pin_from_node(np_node)?
+        }
+    }
+
+    // Case 2: `nix flake metadata --json` (top-level locked)
+    extract_pin_from_node(root)?
 }

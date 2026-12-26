@@ -1,0 +1,180 @@
+namespace nixgen
+
+priv const REV_A: str = "0123456789abcdef0123456789abcdef01234567"
+priv const REV_B: str = "fedcba9876543210fedcba9876543210fedcba98"
+priv const HASH_A: str = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+priv const HASH_B: str = "sha256-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+
+test "parse_github_ref parses valid refs and rejects invalid ones" {
+    let r1 = parse_github_ref("github:NixOS/nixpkgs/nixos-unstable")?
+    assert r1.owner == "NixOS"
+    assert r1.repo == "nixpkgs"
+    assert r1.ref_name == .Some("nixos-unstable")
+
+    let r2 = parse_github_ref("github:owner/repo")?
+    assert r2.owner == "owner"
+    assert r2.repo == "repo"
+    assert r2.ref_name == .None
+
+    let r3 = parse_github_ref("github:org/proj/feat/sub-branch")?
+    assert r3.owner == "org"
+    assert r3.repo == "proj"
+    assert r3.ref_name == .Some("feat/sub-branch")
+
+    let bad = [
+        "",
+        "https://github.com/NixOS/nixpkgs",
+        "github:",
+        "github:onlyowner",
+        "github:/repo",
+        "github:owner/",
+        "github:owner/repo/",
+        "github:owner/repo/bad ref",
+        "github:owner/../repo",
+    ]
+    for u in bad {
+        assert (try parse_github_ref(u)).is_err()
+    }
+}
+
+test "flake_meta_args returns exact nix command arguments" {
+    let args = flake_meta_args("github:NixOS/nixpkgs/nixos-unstable")
+    assert args.len() == 5
+    assert args[0] == "flake"
+    assert args[1] == "metadata"
+    assert args[2] == "--json"
+    assert args[3] == "--no-write-lock-file"
+    assert args[4] == "github:NixOS/nixpkgs/nixos-unstable"
+}
+
+test "generate produces deterministic flake.nix and pinned flake.lock" {
+    let src = """
+    [system]
+    name = "devbox"
+    hostname = "devbox-host"
+    shell = "/bin/bash"
+    workdir = "/workspace"
+    base = "linux-fhs"
+
+    [nix]
+    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
+    rev = "0123456789abcdef0123456789abcdef01234567"
+    nar_hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+
+    [packages]
+    devtools = ["ripgrep", "jq", "git"]
+
+    [[flake]]
+    name = "mytool"
+    url = "github:acme/mytool"
+    attr = "packages.x86_64-linux.default"
+    rev = "fedcba9876543210fedcba9876543210fedcba98"
+    nar_hash = "sha256-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+    follows_nixpkgs = true
+    """
+    let cfg = conf.parse(src)?
+    let out1 = generate(cfg)?
+    let out2 = generate(cfg)?
+
+    assert out1.env_id == conf.compute_env_id(cfg)
+    assert out1.flake_nix == out2.flake_nix
+    assert out1.flake_lock == out2.flake_lock
+
+    // flake.nix checks: FHS layout, devtools, flake input with follows, custom workdir
+    assert out1.flake_nix.contains("nixpkgs.url = \"github:NixOS/nixpkgs/nixos-unstable\"")
+    assert out1.flake_nix.contains("mytool.url = \"github:acme/mytool\"")
+    assert out1.flake_nix.contains("mytool.inputs.nixpkgs.follows = \"nixpkgs\"")
+    assert out1.flake_nix.contains("pkgs.ripgrep")
+    assert out1.flake_nix.contains("pkgs.jq")
+    assert out1.flake_nix.contains("pkgs.git")
+    assert out1.flake_nix.contains("mytool.packages.x86_64-linux.default")
+    assert out1.flake_nix.contains("/etc/passwd")
+    assert out1.flake_nix.contains("/etc/os-release")
+    assert out1.flake_nix.contains("/etc/ssl/certs/ca-certificates.crt")
+    assert out1.flake_nix.contains("/etc/profile")
+    assert out1.flake_nix.contains("lib64")
+    assert out1.flake_nix.contains("/workspace")
+
+    // flake.lock checks: valid JSON, pinned rev and narHash, version 7
+    assert out1.flake_lock.contains(REV_A)
+    assert out1.flake_lock.contains(HASH_A)
+    assert out1.flake_lock.contains(REV_B)
+    assert out1.flake_lock.contains(HASH_B)
+    let cur = std.json.Cursor.new(std.bytes.of_str(out1.flake_lock).view_of())
+    assert cur.field("version")?.as_u64()? == 7
+    let nodes = cur.field("nodes")?
+    let np_locked = nodes.field("nixpkgs")?.field("locked")?
+    assert np_locked.field("rev")?.as_str()? == REV_A
+    assert np_locked.field("narHash")?.as_str()? == HASH_A
+    let mt_locked = nodes.field("mytool")?.field("locked")?
+    assert mt_locked.field("rev")?.as_str()? == REV_B
+    assert mt_locked.field("narHash")?.as_str()? == HASH_B
+}
+
+test "generate rejects unpinned config and nix injection" {
+    let unpinned = conf.scratch_config("", "", [], true, false)
+    assert (try generate(unpinned)).is_err()
+
+    let injected = conf.scratch_config(REV_A, HASH_A, ["git; echo pwned"], true, false)
+    assert (try generate(injected)).is_err()
+}
+
+test "parse_host_nixpkgs_lock handles /etc/nixos/flake.lock and nix flake metadata json" {
+    let flake_lock = """
+    {
+      "nodes": {
+        "nixpkgs": {
+          "locked": {
+            "lastModified": 1700000000,
+            "narHash": "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "owner": "NixOS",
+            "repo": "nixpkgs",
+            "rev": "0123456789abcdef0123456789abcdef01234567",
+            "type": "github"
+          },
+          "original": {
+            "owner": "NixOS",
+            "ref": "nixos-unstable",
+            "repo": "nixpkgs",
+            "type": "github"
+          }
+        },
+        "root": {
+          "inputs": {
+            "nixpkgs": "nixpkgs"
+          }
+        }
+      },
+      "root": "root",
+      "version": 7
+    }
+    """
+    let pin1 = parse_host_nixpkgs_lock(flake_lock)?
+    assert pin1.nixpkgs == "github:NixOS/nixpkgs/nixos-unstable"
+    assert pin1.rev == REV_A
+    assert pin1.nar_hash == HASH_A
+
+    let meta_json = """
+    {
+      "locked": {
+        "narHash": "sha256-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "fedcba9876543210fedcba9876543210fedcba98",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    }
+    """
+    let pin2 = parse_host_nixpkgs_lock(meta_json)?
+    assert pin2.nixpkgs == "github:NixOS/nixpkgs"
+    assert pin2.rev == REV_B
+    assert pin2.nar_hash == HASH_B
+
+    assert (try parse_host_nixpkgs_lock("{}")).is_err()
+    assert (try parse_host_nixpkgs_lock("not json")).is_err()
+}

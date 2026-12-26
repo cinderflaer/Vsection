@@ -1,0 +1,48 @@
+namespace conf
+
+pub fn apply_locks(text: str, upd: LockUpdate) -> str fails { Error } {
+    if !is_valid_rev(upd.nixpkgs_rev) {
+        fail Error { line: 0, col: 0, msg: "invalid nixpkgs_rev '${upd.nixpkgs_rev}'" }
+    }
+    if !is_valid_nar_hash(upd.nixpkgs_nar_hash) {
+        fail Error { line: 0, col: 0, msg: "invalid nixpkgs_nar_hash '${upd.nixpkgs_nar_hash}'" }
+    }
+
+    let ops: Vec<toml.EditOp> = [
+        toml.EditOp.Set {
+            path: "nix.rev",
+            raw_value: upd.nixpkgs_rev.clone(),
+            as_string: true,
+        },
+        toml.EditOp.Set {
+            path: "nix.nar_hash",
+            raw_value: upd.nixpkgs_nar_hash.clone(),
+            as_string: true,
+        },
+    ]
+
+    for fp in upd.flake_pins {
+        if !is_valid_rev(fp.rev) {
+            fail Error { line: 0, col: 0, msg: "invalid flake rev '${fp.rev}' at index ${fp.index}" }
+        }
+        if !is_valid_nar_hash(fp.nar_hash) {
+            fail Error { line: 0, col: 0, msg: "invalid flake nar_hash '${fp.nar_hash}' at index ${fp.index}" }
+        }
+        ops.push(toml.EditOp.Set {
+            path: "flake[${fp.index}].rev",
+            raw_value: fp.rev.clone(),
+            as_string: true,
+        })
+        ops.push(toml.EditOp.Set {
+            path: "flake[${fp.index}].nar_hash",
+            raw_value: fp.nar_hash.clone(),
+            as_string: true,
+        })
+    }
+
+    toml.edit(text, ops) catch {
+        toml.EditError.Parse { error } => fail Error { line: error.line, col: error.col, msg: error.msg },
+        toml.EditError.NotFound { path } => fail Error { line: 0, col: 0, msg: "lock target not found in TOML: $path" },
+        toml.EditError.Conflict { path, msg } => fail Error { line: 0, col: 0, msg: "lock edit conflict at $path: $msg" },
+    }
+}
