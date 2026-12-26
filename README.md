@@ -9,7 +9,7 @@
 
 Venesection is a reproducible, rootless, disposable Linux FHS workspace runner written in **100% Pure Blood (`v0.0.24`)** with **zero Nix requirement**. Instead of letting coding agents or ad-hoc experiments pile up caches, stray packages, and scratch folders on your host machine, Venesection resolves a simple app list in `system.conf`, fetches Ed25519-verified binary packages directly from `cache.nixos.org` via its own pure-Blood `pkg/store` client, exposes `<session>/work/` directly to host agents and MCP servers with zero UID friction, gives you `uid 0` (`root`) inside, and wipes 100% of the session on teardown while preserving configured persistent caches on their TTLs. The repository holds only `.blood` source files (`5` packages, `35` source/test `.blood` files, `41` total `.blood` files, `0` `.c`/`.h` files, `0` `std.Unsafe`).
 
-> **Status:** Initial `v0.0.1` release (`93/93` unit & live rootless E2E tests, self-hosting inside its own zero-Nix [`/system.conf`](/system.conf), GitHub Actions CI matrix in [`/.github/workflows/ci.yml`](/.github/workflows/ci.yml) and release pipeline in [`/.github/workflows/release.yml`](/.github/workflows/release.yml)).
+> **Status:** `v0.0.2` release (`95/95` unit & live rootless E2E tests, self-hosting inside its own zero-Nix [`/system.conf`](/system.conf), GitHub Actions CI matrix in [`/.github/workflows/ci.yml`](/.github/workflows/ci.yml) and release pipeline in [`/.github/workflows/release.yml`](/.github/workflows/release.yml)).
 
 ## Quick Start
 
@@ -88,7 +88,7 @@ venesection cache ls
 
 ### Build & Install
 
-Prebuilt SHA-256-verified tarballs for `x86_64-linux` and `aarch64-linux` are published on [GitHub Releases](https://github.com/cinderflaer/venesection/releases) for `v0.0.1` (see [`/docs/GETTING_STARTED.md`](/docs/GETTING_STARTED.md#install-prebuilt-release-binary-v001) for the copy-paste install snippet).
+Prebuilt SHA-256-verified tarballs for `x86_64-linux` and `aarch64-linux` are published on [GitHub Releases](https://github.com/cinderflaer/venesection/releases) for `v0.0.2` (see [`/docs/GETTING_STARTED.md`](/docs/GETTING_STARTED.md#install-prebuilt-release-binary-v002) for the copy-paste install snippet).
 
 ```sh
 # Or build from source on any Linux distro (requires Blood 0.0.24, clang, lld, curl)
@@ -179,7 +179,7 @@ Verified end-to-end across Linux distributions (`Ubuntu 24.04.5 LTS`, `Debian 13
 - [`/docs/CLI_REFERENCE.md`](/docs/CLI_REFERENCE.md) - Complete CLI subcommands (`add`, `remove`, `search`, `update`, `lock`, `build --frozen`, `--worktree`, `mcp`), aliases, flags, and environment variables
 - [`/docs/SYSTEM_CONF.md`](/docs/SYSTEM_CONF.md) - Flat app-list `system.conf` schema, friendly aliases & `@version` tags, auto-managed `system.lock`, `allow_hosts`, `[limits]`, `[vm]`, `[[cache]]`, and `[[mount]]`
 - [`/docs/BENCHMARKS.md`](/docs/BENCHMARKS.md) - Verified `v0.0.1` benchmarks, memory/binary footprint, and reproducible methodology
-- [`/CHANGELOG.md`](/CHANGELOG.md) - Release notes for `v0.0.1`
+- [`/CHANGELOG.md`](/CHANGELOG.md) - Release notes for `v0.0.2` and `v0.0.1`
 - [`/ROADMAP.md`](/ROADMAP.md) - List of what is still missing
 - [`/AGENTS.md`](/AGENTS.md) - Repository map and verification gates for coding agents
 - [`/LICENSE`](/LICENSE) - MIT License

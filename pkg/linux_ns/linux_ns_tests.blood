@@ -1524,3 +1524,25 @@ test "systemd_user_service_prefix and needs_systemd_user_scope_bridge" {
         "/sys/fs/cgroup/../user@1001.service/app.slice/a",
     )
 }
+
+test "canonicalize_existing_path resolves symlinked directory and nested child" {
+    provide { std.sys.Host, Linux } {
+        let tmp = std.r#test.TempDir.with_prefix("venesection-canon-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let real_dir = std.path.join(tmp.path(), "real_state")
+        let nested_dir = std.path.join(real_dir, "sessions/demo")
+        let sym_dir = std.path.join(tmp.path(), "sym_state")
+        std.sys.Fs.make_dir_all(nested_dir)?
+        create_symlink(real_dir, sym_dir)?
+
+        let expected_root = canonicalize_existing_path(real_dir)?
+        let resolved_root = canonicalize_existing_path(sym_dir)?
+        assert resolved_root == expected_root
+
+        let expected_nested = canonicalize_existing_path(nested_dir)?
+        let resolved_nested = canonicalize_existing_path(std.path.join(sym_dir, "sessions/demo"))?
+        assert resolved_nested == expected_nested
+        assert !resolved_nested.contains("sym_state")
+    }
+}

@@ -1829,3 +1829,36 @@ test "e2e zero-nix remote cache.nixos.org fetch with VENESECTION_NO_HOST_STORE=1
         assert out.stdout.trim() == "42"
     }
 }
+
+test "E2E symlinked VENESECTION_STATE_DIR and VENESECTION_CACHE_DIR resolve cleanly in mountinfo" {
+    assert version_text().starts_with("venesection ")
+    provide { std.sys.Host, linux_ns.Linux } {
+        let .Some(bin) = find_release_binary() else { return }
+        let tmp = std.r#test.TempDir.with_prefix("venesection-e2e-symlink-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let base = tmp.path()
+        let real_state = std.path.join(base, "real_state")
+        let real_cache = std.path.join(base, "real_cache")
+        let home_dir = std.path.join(base, "home")
+        let sym_state = std.path.join(base, "sym_state")
+        let sym_cache = std.path.join(base, "sym_cache")
+        std.sys.Fs.make_dir_all(real_state)?
+        std.sys.Fs.make_dir_all(real_cache)?
+        std.sys.Fs.make_dir_all(home_dir)?
+
+        provide { std.mem.Arena } {
+            let cs = std.ffi.CStr.from_str(real_state) catch { std.Malformed { .. } => { assert false; return } }
+            let ls = std.ffi.CStr.from_str(sym_state) catch { std.Malformed { .. } => { assert false; return } }
+            let cc = std.ffi.CStr.from_str(real_cache) catch { std.Malformed { .. } => { assert false; return } }
+            let lc = std.ffi.CStr.from_str(sym_cache) catch { std.Malformed { .. } => { assert false; return } }
+            let _ = linux_ns.Linux.symlink(cs, ls) catch { std.os.Errno { .. } => { assert false; 0i32 } }
+            let _ = linux_ns.Linux.symlink(cc, lc) catch { std.os.Errno { .. } => { assert false; 0i32 } }
+        }
+
+        let env = build_test_env(sym_state, sym_cache, home_dir)
+        let out = run_bin(bin, ["run", "--with", "jq", "--", "sh", "-c", "id -u && jq -n 2+2"], base, env)
+        assert_cmd_ok("run --with jq via symlinked state/cache dirs", out)
+        assert out.stdout == "0\n4\n"
+    }
+}

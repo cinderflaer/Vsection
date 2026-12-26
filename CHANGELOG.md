@@ -4,6 +4,18 @@ All notable changes to Venesection are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.2] - 2026-12-26
+
+Bugfix and release-tooling patch for Venesection.
+
+### Fixed
+
+- **Symlinked `HOME` / `VENESECTION_STATE_DIR` / mountpoint lookups (`pkg/linux_ns`):** Updated `query_mount_flags` (`/proc/self/mountinfo` scan) to resolve mount targets via kernel `open(O_PATH | O_CLOEXEC)` + `readlinkat("/proc/self/fd/<fd>")` (with `std.path.normalize` fallback). Fixes `mountpoint not found in /proc/self/mountinfo` when `HOME`, `~/.local/state`, `VENESECTION_STATE_DIR`, or any ancestor directory is a symlink (such as `/home -> /var/home` on Fedora Silverblue/Bazzite/OSTree).
+
+### Changed
+
+- **Automated GitHub Release notes (`.github/workflows/release.yml`):** Release publishing now checks out the repository, extracts the matching version section from `CHANGELOG.md`, and appends a copy-paste `## Install` snippet plus fenced `## SHA256SUMS` block (falling back to `--generate-notes` when no matching section exists).
+
 ## [0.0.1] - 2026-12-26
 
 Initial Pure-Blood (`v0.0.24`), zero-Nix release of Venesection.

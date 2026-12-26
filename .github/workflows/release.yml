@@ -94,7 +94,7 @@ jobs:
           set -euo pipefail
           tag="${GITHUB_REF_NAME:-dev}"
           if [[ "$tag" != v* ]]; then
-            tag="v0.0.1"
+            tag="v0.0.2"
           fi
           archive="venesection-${tag}-linux-${ARCH}.tar.gz"
           mkdir -p dist/pkg
@@ -126,28 +126,85 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
 
-      - name: Merge SHA256SUMS.txt and publish release
+      - name: Merge SHA256SUMS.txt, extract release notes, and publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          ver="${tag#v}"
+          repo_root="${PWD}"
           cd dist
           cat *.tar.gz.sha256 | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
-          tag="${GITHUB_REF_NAME}"
+
+          notes_file="release-notes.md"
+          extracted="$(awk -v ver="$ver" '
+            $0 ~ "^## \\[" ver "\\]" { found=1; next }
+            found && $0 ~ "^## \\[" { exit }
+            found { print }
+          ' "${repo_root}/CHANGELOG.md" || true)"
+
+          has_notes=0
+          if [[ -n "$(printf '%s' "$extracted" | tr -d '[:space:]')" ]]; then
+            has_notes=1
+            {
+              printf '%s\n' "$extracted"
+              cat <<EOF
+
+## Install
+
+\`\`\`sh
+ver=${tag}
+arch=\$(uname -m)
+archive="venesection-\${ver}-linux-\${arch}.tar.gz"
+base="https://github.com/cinderflaer/venesection/releases/download/\${ver}"
+curl -fsSL "\${base}/\${archive}" -o "/tmp/\${archive}"
+curl -fsSL "\${base}/SHA256SUMS.txt" -o /tmp/SHA256SUMS.txt
+(cd /tmp && grep "  \${archive}\$" SHA256SUMS.txt | sha256sum -c -)
+mkdir -p ~/.local/bin
+tar -xzf "/tmp/\${archive}" -C ~/.local/bin --strip-components=0 venesection
+rm -f "/tmp/\${archive}" /tmp/SHA256SUMS.txt
+venesection --version
+\`\`\`
+
+## SHA256SUMS
+
+\`\`\`text
+$(cat SHA256SUMS.txt)
+\`\`\`
+EOF
+            } > "$notes_file"
+          fi
+
           if gh release view "$tag" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "$tag" --repo "${GITHUB_REPOSITORY}" *.tar.gz SHA256SUMS.txt --clobber
+            if [[ "$has_notes" -eq 1 ]]; then
+              gh release edit "$tag" --repo "${GITHUB_REPOSITORY}" --notes-file "$notes_file"
+            fi
           else
-            gh release create "$tag" \
-              --repo "${GITHUB_REPOSITORY}" \
-              *.tar.gz \
-              SHA256SUMS.txt \
-              --title "$tag" \
-              --generate-notes
+            if [[ "$has_notes" -eq 1 ]]; then
+              gh release create "$tag" \
+                --repo "${GITHUB_REPOSITORY}" \
+                *.tar.gz \
+                SHA256SUMS.txt \
+                --title "$tag" \
+                --notes-file "$notes_file"
+            else
+              gh release create "$tag" \
+                --repo "${GITHUB_REPOSITORY}" \
+                *.tar.gz \
+                SHA256SUMS.txt \
+                --title "$tag" \
+                --generate-notes
+            fi
           fi

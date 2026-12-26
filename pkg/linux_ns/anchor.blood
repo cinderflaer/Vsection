@@ -54,9 +54,48 @@ priv fn parse_mount_opts_flags(opts: str) -> u64 {
     flags
 }
 
+/// Resolves `path` (including all symlinked ancestors) to the kernel's canonical `d_path()`
+/// via `open(O_PATH | O_CLOEXEC)` + `readlinkat("/proc/self/fd/<fd>")`.
+/// Matches the exact mountpoint string recorded by the kernel in `/proc/self/mountinfo`.
+priv fn canonicalize_existing_path(path: str) -> str needs { Linux } fails { Error } {
+    let fd = provide { std.mem.Arena } {
+        let cpath = cstr_or_err(path)?
+        Linux.open(cpath, O_PATH | O_CLOEXEC, 0) catch {
+            e => fail errno_error("open(O_PATH, $path)", e)
+        }
+    }
+    defer close_quiet(fd)
+
+    let proc_link = "/proc/self/fd/$fd"
+    let buf_len: u64 = 4096
+    while buf_len <= 65536 {
+        let buf = Vec.filled<u8>(buf_len, 0u8)
+        let n_sz = provide { std.mem.Arena } {
+            let clink = cstr_or_err(proc_link)?
+            Linux.readlinkat(AT_FDCWD, clink, mut buf, std.ffi.CSize.from_u64(buf_len)) catch {
+                e => fail errno_error("readlinkat($proc_link)", e)
+            }
+        }
+        let n = n_sz.to_i64()
+        if n < 0 {
+            fail Error { code: -1, msg: "readlinkat returned negative length for $proc_link" }
+        }
+        let n_u = n.to_u64()
+        if n_u < buf_len {
+            return std.text.from_utf8_slice(buf[0..n_u]) catch {
+                std.Malformed { .. } => fail Error { code: -1, msg: "non-UTF-8 canonical path for $path" }
+            }
+        }
+        buf_len = buf_len * 2
+    }
+    fail Error { code: -1, msg: "canonical path exceeds 65536 bytes for $path" }
+}
+
 /// Scans `/proc/self/mountinfo` in-place by byte offsets without splitting non-matching lines.
 priv fn query_mount_flags(dst: str) -> u64 needs { Linux } fails { Error } {
-    let target = std.path.normalize(dst)
+    let target = canonicalize_existing_path(dst) catch {
+        Error { .. } => std.path.normalize(dst)
+    }
     let text = read_file_fd_text_max("/proc/self/mountinfo", 1048576)?
     let total = text.len()
     let found = false

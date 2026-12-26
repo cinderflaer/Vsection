@@ -126,7 +126,7 @@ pub enum Command {
 }
 
 pub fn version_text() -> str {
-    "venesection 0.0.1\n"
+    "venesection 0.0.2\n"
 }
 
 pub fn usage_text() -> str {
