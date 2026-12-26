@@ -106,13 +106,30 @@ priv fn path_basename(p: str) -> str {
     parts[parts.len() - 1].clone()
 }
 
-priv fn copy_tree_recursive(src: str, dst: str) needs { std.sys.Fs } fails { CliError } {
+priv fn copy_tree_recursive(src: str, dst: str) needs { std.sys.Fs, linux_ns.Linux } fails { CliError } {
     let st = std.sys.Fs.lstat(src) catch {
         e => fail cli_err("failed to stat '$src': ${e.kind}")
     }
     if st.kind == .File {
         let _ = std.sys.Fs.copy_file(src, dst) catch {
             e => fail cli_err("failed to copy '$src' -> '$dst': ${e.kind}")
+        }
+        return
+    }
+    if st.kind == .Symlink {
+        let link_target = std.sys.Fs.read_link(src) catch {
+            e => fail cli_err("failed to read symlink '$src': ${e.kind}")
+        }
+        provide { std.mem.Arena } {
+            let ctgt = std.ffi.CStr.from_str(link_target) catch {
+                std.Malformed { .. } => fail cli_err("symlink target contains NUL byte: '$src'")
+            }
+            let cdst = std.ffi.CStr.from_str(dst) catch {
+                std.Malformed { .. } => fail cli_err("symlink destination contains NUL byte: '$dst'")
+            }
+            let _ = linux_ns.Linux.symlink(ctgt, cdst) catch {
+                e => fail cli_err("failed to preserve symlink '$src' -> '$dst': errno ${e.code}")
+            }
         }
         return
     }
@@ -128,10 +145,12 @@ priv fn copy_tree_recursive(src: str, dst: str) needs { std.sys.Fs } fails { Cli
             let child_dst = std.path.join(dst, entry.name)
             copy_tree_recursive(child_src, child_dst)?
         }
+        return
     }
+    fail cli_err("unsupported file type for --copy at '$src'")
 }
 
-priv fn copy_into_work(src_raw: str, work_dir: str, home: str) needs { std.sys.Fs } fails { CliError } {
+priv fn copy_into_work(src_raw: str, work_dir: str, home: str) needs { std.sys.Fs, linux_ns.Linux } fails { CliError } {
     let expanded = expand_tilde(src_raw, home)
     let resolved = std.sys.Fs.resolve(expanded) catch {
         e => fail cli_err("--copy path '$src_raw' not found: ${e.kind}")
@@ -489,6 +508,7 @@ pub fn create_session(
         workdir_host: work_dir.clone()
         workdir_guest: cfg.workdir.clone()
         hostname: cfg.hostname.clone()
+        shell: cfg.shell.clone()
         network: cfg.network
         gui: cfg.gui
         wayland_host_sock: wayland_sock

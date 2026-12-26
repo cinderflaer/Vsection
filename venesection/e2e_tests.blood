@@ -542,6 +542,81 @@ test "live e2e full suite against release binary" {
         assert exit_code_of(down_stale) == 0
         assert !(std.sys.Fs.exists(std.path.join(state_dir, "sessions/sess_kill")) catch { std.sys.IoError { .. } => true })
 
+        // =========================================================================
+        // 6. Release-gate regressions: B1 (/dev/shm RO mount), M1 (shared env_id + distinct /etc), M2 (bad flake name)
+        // =========================================================================
+        // 6a. B1: /dev/shm mode="ro" mount MUST fail guest write with EROFS and leave host file untouched
+        let shm_file = "/dev/shm/venesection-e2e-ro-${std.sys.Process.pid()}-${std.time.wall_ns()}.txt"
+        write_file_str(shm_file, "host-ro-immutable")
+        defer {
+            remove_if_present(shm_file)
+        }
+        let ro_conf = std.path.join(work_proj, "ro-shm.conf")
+        let ro_toml = conf_text.clone()
+        ro_toml.push("\n[[mount]]\nhost = \"$shm_file\"\ntarget = \"/root/ro-file.txt\"\nmode = \"ro\"\n")
+        write_file_str(ro_conf, ro_toml)
+
+        let up_ro = run_bin(bin, ["up", "-c", ro_conf.clone(), "--name", "sess_ro"], work_proj, env)
+        assert exit_code_of(up_ro) == 0
+        let try_ro_write = run_bin(
+            bin,
+            ["exec", "sess_ro", "--", "sh", "-c", "echo pwned > /root/ro-file.txt"],
+            work_proj,
+            env,
+        )
+        assert exit_code_of(try_ro_write) != 0
+        assert read_file_str(shm_file) == "host-ro-immutable"
+        let down_ro = run_bin(bin, ["down", "sess_ro"], work_proj, env)
+        assert exit_code_of(down_ro) == 0
+
+        // 6b. M1: Two projects with different hostname/shell/workdir share env_id yet get distinct /etc/{hosts,passwd,profile}
+        let conf_a = std.path.join(work_proj, "proj-a.conf")
+        let conf_b = std.path.join(work_proj, "proj-b.conf")
+        let toml_a = conf_text
+            .replace("hostname = \"e2etest\"", "hostname = \"alpha-box\"")
+            .replace("name = \"e2etest\"", "name = \"proja\"")
+            .replace("shell = \"/bin/bash\"", "shell = \"/bin/bash\"")
+            .replace("workdir = \"/work\"", "workdir = \"/work\"")
+        let toml_b = conf_text
+            .replace("hostname = \"e2etest\"", "hostname = \"beta-box\"")
+            .replace("name = \"e2etest\"", "name = \"projb\"")
+            .replace("shell = \"/bin/bash\"", "shell = \"/bin/sh\"")
+            .replace("workdir = \"/work\"", "workdir = \"/workspace\"")
+        write_file_str(conf_a, toml_a)
+        write_file_str(conf_b, toml_b)
+
+        let ba = run_bin(bin, ["build", "-c", conf_a.clone()], work_proj, env)
+        let bb = run_bin(bin, ["build", "-c", conf_b.clone()], work_proj, env)
+        assert exit_code_of(ba) == 0
+        assert exit_code_of(bb) == 0
+        assert ba.stdout == bb.stdout
+
+        let up_a = run_bin(bin, ["up", "-c", conf_a.clone(), "--name", "m1_a"], work_proj, env)
+        let up_b = run_bin(bin, ["up", "-c", conf_b.clone(), "--name", "m1_b"], work_proj, env)
+        assert exit_code_of(up_a) == 0
+        assert exit_code_of(up_b) == 0
+
+        let ex_a = run_bin(bin, ["exec", "m1_a", "--", "sh", "-c", "cat /etc/hosts /etc/passwd /etc/profile; pwd"], work_proj, env)
+        let ex_b = run_bin(bin, ["exec", "m1_b", "--", "sh", "-c", "cat /etc/hosts /etc/passwd /etc/profile; pwd"], work_proj, env)
+        assert exit_code_of(ex_a) == 0
+        assert exit_code_of(ex_b) == 0
+        assert ex_a.stdout.contains("alpha-box")
+        assert ex_a.stdout.contains("root:/bin/bash")
+        assert ex_a.stdout.contains("/work\n")
+        assert ex_b.stdout.contains("beta-box")
+        assert ex_b.stdout.contains("root:/bin/sh")
+        assert ex_b.stdout.contains("/workspace\n")
+        let _ = run_bin(bin, ["down", "m1_a"], work_proj, env)
+        let _ = run_bin(bin, ["down", "m1_b"], work_proj, env)
+
+        // 6c. M2: Invalid flake name `foo.bar` rejected pre-Nix
+        let bad_flake_conf = std.path.join(work_proj, "bad-flake.conf")
+        let bad_flake_toml = conf_text.clone()
+        bad_flake_toml.push("\n[[flake]]\nname = \"foo.bar\"\nurl = \"github:owner/repo\"\nattr = \"packages.x86_64-linux.default\"\nrev = \"0123456789abcdef0123456789abcdef01234567\"\nnar_hash = \"sha256-abc=\"\n")
+        write_file_str(bad_flake_conf, bad_flake_toml)
+        let bad_flake_build = run_bin(bin, ["build", "-c", bad_flake_conf.clone()], work_proj, env)
+        assert exit_code_of(bad_flake_build) != 0
+
         // Report informational warm timings (no wall-clock assertions!)
         let timing_msg = "E2E TIMINGS (ms): warm_build=$warm_build_ms warm_up=$warm_up_ms warm_exec=$warm_exec_ms warm_down=$warm_down_ms warm_run=$warm_run_ms\n"
         let wres = try write_stdout(timing_msg)

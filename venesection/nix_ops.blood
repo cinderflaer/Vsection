@@ -83,6 +83,37 @@ pub fn resolve_flake_pin(url: str) -> conf.NixPin needs { std.sys.Process } fail
     }
 }
 
+priv fn is_valid_nix_attr_path(attr: str) -> bool {
+    if attr.is_empty() || attr.len() > 256 {
+        return false
+    }
+    if attr.byte(0) == '.' || attr.byte(attr.len() - 1) == '.' {
+        return false
+    }
+    let prev_dot = false
+    for i in 0..attr.len() {
+        let b = attr.byte(i)
+        if b == '.' {
+            if prev_dot {
+                return false
+            }
+            prev_dot = true
+            continue
+        }
+        prev_dot = false
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+            || b == '+'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
 pub fn cmd_init(opts: InitOptions) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CliError } {
     let exists = std.sys.Fs.exists(opts.path) catch {
         e => fail cli_err("failed to stat '${opts.path}': ${e.kind}")
@@ -100,12 +131,17 @@ pub fn cmd_init(opts: InitOptions) needs { std.sys.Fs, std.sys.Process, std.sys.
         fail cli_err("invalid system name '$name' (expected [a-zA-Z0-9._-]{1,64}, not starting with '.')")
     }
 
-    let pin = discover_host_nixpkgs()?
     let pkgs: Vec<str> = if opts.packages.is_empty() {
         ["git", "ripgrep", "fd", "curl", "jq"]
     } else {
+        for p in opts.packages {
+            if !is_valid_nix_attr_path(p) {
+                fail cli_err("invalid Nix package attribute '$p' in --packages")
+            }
+        }
         opts.packages
     }
+    let pin = discover_host_nixpkgs()?
     let rendered = conf.render_default_toml(name, pin.rev, pin.nar_hash, pkgs)
     write_str_atomic(opts.path, rendered)?
 
