@@ -824,3 +824,194 @@ test "render_template_toml rejects unknown template and unsafe extra devtools" {
     let bad_extra = try render_template_toml("rust", "app", VALID_REV, VALID_HASH, ["git; rm -rf /"])
     assert bad_extra.is_err()
 }
+
+test "parse [system].network legacy bool and string modes with [network].allow" {
+    let legacy_true = """
+    [system]
+    name = "n1"
+    network = true
+    [nix]
+    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
+    rev = "$VALID_REV"
+    nar_hash = "$VALID_HASH"
+    """
+    let c1 = parse(legacy_true)?
+    assert c1.network
+    assert c1.network_mode == "host"
+    assert c1.network_allow.is_empty()
+
+    let legacy_false = """
+    [system]
+    name = "n2"
+    network = false
+    [nix]
+    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
+    rev = "$VALID_REV"
+    nar_hash = "$VALID_HASH"
+    """
+    let c2 = parse(legacy_false)?
+    assert !c2.network
+    assert c2.network_mode == "none"
+
+    let mode_host = """
+    [system]
+    name = "n3"
+    network = "host"
+    [nix]
+    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
+    rev = "$VALID_REV"
+    nar_hash = "$VALID_HASH"
+    """
+    let c3 = parse(mode_host)?
+    assert c3.network
+    assert c3.network_mode == "host"
+
+    let mode_none = """
+    [system]
+    name = "n4"
+    network = "none"
+    [nix]
+    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
+    rev = "$VALID_REV"
+    nar_hash = "$VALID_HASH"
+    """
+    let c4 = parse(mode_none)?
+    assert !c4.network
+    assert c4.network_mode == "none"
+
+    let mode_allow = """
+    [system]
+    name = "n5"
+    network = "allowlist"
+    [nix]
+    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
+    rev = "$VALID_REV"
+    nar_hash = "$VALID_HASH"
+    [network]
+    allow = ["github.com", "*.nixos.org", "registry.npmjs.org:443", "127.0.0.1:18080", "api.example.com:*", "[::1]:8443"]
+    """
+    let c5 = parse(mode_allow)?
+    assert !c5.network
+    assert c5.network_mode == "allowlist"
+    assert c5.network_allow.len() == 6
+
+    // env_id MUST be invariant to network mode and allowlist rules
+    assert compute_env_id(c1) == compute_env_id(c2)
+    assert compute_env_id(c1) == compute_env_id(c3)
+    assert compute_env_id(c1) == compute_env_id(c4)
+    assert compute_env_id(c1) == compute_env_id(c5)
+}
+
+test "parse rejects invalid network modes, empty allowlist, and malformed allow entries" {
+    let bad_mode = """
+    [system]
+    name = "bad1"
+    network = "bridged"
+    [nix]
+    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
+    """
+    assert (try parse(bad_mode)).is_err()
+
+    let bad_type = """
+    [system]
+    name = "bad2"
+    network = 1
+    [nix]
+    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
+    """
+    assert (try parse(bad_type)).is_err()
+
+    let empty_allow = """
+    [system]
+    name = "bad3"
+    network = "allowlist"
+    [nix]
+    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
+    """
+    assert (try parse(empty_allow)).is_err()
+
+    let empty_allow_arr = """
+    [system]
+    name = "bad4"
+    network = "allowlist"
+    [nix]
+    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
+    [network]
+    allow = []
+    """
+    assert (try parse(empty_allow_arr)).is_err()
+
+    let bad_entries = [
+        "",
+        "   ",
+        "github.com/path",
+        "github.com:0",
+        "github.com:65536",
+        "github.com:abc",
+        "foo.*.bar",
+        "*.bar:0",
+        "*",
+        "https://github.com",
+        "bad host",
+        "github.com\nX-Injected: 1",
+        "[::1",
+        "[::1]:99999",
+    ]
+    for bad in bad_entries {
+        assert (try validate_allow_entry(bad)).is_err()
+    }
+}
+
+test "host_matches_allowlist exact, wildcard, port, case-insensitivity, and negative cases" {
+    let allow: Vec<str> = [
+        "github.com",
+        "*.nixos.org",
+        "registry.npmjs.org:443",
+        "api.example.com:*",
+        "127.0.0.1:18080",
+        "[::1]:8443",
+    ]
+
+    // Exact match on default 80/443
+    assert host_matches_allowlist(allow, "github.com", 80)
+    assert host_matches_allowlist(allow, "github.com", 443)
+    assert !host_matches_allowlist(allow, "github.com", 8443)
+    assert !host_matches_allowlist(allow, "github.com", 0)
+    // Case-insensitive & trailing dot
+    assert host_matches_allowlist(allow, "GitHub.COM.", 443)
+    // Exact does not match subdomain
+    assert !host_matches_allowlist(allow, "api.github.com", 443)
+
+    // Wildcard subdomain matching
+    assert host_matches_allowlist(allow, "cache.nixos.org", 443)
+    assert host_matches_allowlist(allow, "a.b.nixos.org", 80)
+    assert host_matches_allowlist(allow, "CACHE.NIXOS.ORG.", 443)
+    assert !host_matches_allowlist(allow, "cache.nixos.org", 8080)
+    // Negative cases: bare domain and suffix spoofing MUST NOT match!
+    assert !host_matches_allowlist(allow, "nixos.org", 443)
+    assert !host_matches_allowlist(allow, "evilnixos.org", 443)
+    assert !host_matches_allowlist(allow, ".nixos.org", 443)
+
+    // Explicit port only
+    assert host_matches_allowlist(allow, "registry.npmjs.org", 443)
+    assert !host_matches_allowlist(allow, "registry.npmjs.org", 80)
+    assert !host_matches_allowlist(allow, "registry.npmjs.org", 8443)
+
+    // Wildcard port
+    assert host_matches_allowlist(allow, "api.example.com", 1)
+    assert host_matches_allowlist(allow, "api.example.com", 8080)
+    assert host_matches_allowlist(allow, "api.example.com", 65535)
+    assert !host_matches_allowlist(allow, "api.example.com", 0)
+
+    // IPv4 / IPv6 literals
+    assert host_matches_allowlist(allow, "127.0.0.1", 18080)
+    assert !host_matches_allowlist(allow, "127.0.0.1", 18081)
+    assert host_matches_allowlist(allow, "[::1]", 8443)
+    assert host_matches_allowlist(allow, "::1", 8443)
+    assert !host_matches_allowlist(allow, "::1", 443)
+
+    // Explicit rule check rejects wildcard matches
+    assert is_explicit_host_rule(allow, "127.0.0.1", 18080)
+    assert is_explicit_host_rule(allow, "github.com", 443)
+    assert !is_explicit_host_rule(allow, "cache.nixos.org", 443)
+}

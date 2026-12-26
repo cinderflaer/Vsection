@@ -165,6 +165,8 @@ test "generate rejects unpinned config, bad flake name, and nix injection" {
             workdir: "/work",
             user: "root",
             network: true,
+            network_mode: "host",
+            network_allow: [],
             gui: false,
             base: "linux-fhs",
             nix: conf.NixPin {

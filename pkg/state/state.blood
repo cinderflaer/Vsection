@@ -32,6 +32,24 @@ pub struct SessionRecord {
     pub cgroup_path: str
     @std.Json(omit_empty)
     pub user: str
+    @std.Json(omit_empty)
+    pub network_mode: str
+    @std.Json(omit_empty)
+    pub proxy_pid: Option<u64>
+    @std.Json(omit_empty)
+    pub proxy_start_ticks: Option<u64>
+    @std.Json(omit_empty)
+    pub proxy_port: Option<u16>
+}
+
+pub fn effective_network_mode(rec: SessionRecord) -> str {
+    if !rec.network_mode.is_empty() {
+        rec.network_mode.clone()
+    } else if rec.network {
+        "host"
+    } else {
+        "none"
+    }
 }
 
 @derive(std.Json)
@@ -135,6 +153,10 @@ pub fn session_json_path(layout: Layout, session_id: str) -> str {
 
 pub fn session_sock_path(layout: Layout, session_id: str) -> str {
     std.path.join(session_dir(layout, session_id), "anchor.sock")
+}
+
+pub fn session_proxy_sock_path(layout: Layout, session_id: str) -> str {
+    std.path.join(session_dir(layout, session_id), "proxy.sock")
 }
 
 pub fn anchor_config_path(layout: Layout, session_id: str) -> str {

@@ -110,6 +110,8 @@ pub struct SystemConf {
     pub workdir: str
     pub user: str
     pub network: bool
+    pub network_mode: str
+    pub network_allow: Vec<str>
     pub gui: bool
     pub base: str
     pub nix: NixPin
@@ -232,7 +234,7 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
     check_allowed_keys(
         root,
         "root",
-        ["system", "nix", "env", "packages", "flake", "setup", "cache", "mount", "limits"],
+        ["system", "nix", "env", "packages", "flake", "setup", "cache", "mount", "limits", "network"],
     )?
 
     // [system]
@@ -258,7 +260,25 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
     validate_guest_target(workdir, true)?
     let user = opt_str(sys_tbl, "system", "user", "root")?
     let _ = parse_user_spec(user)?
-    let network = opt_bool(sys_tbl, "system", "network", true)?
+    let (network, network_mode) = if sys_tbl.get("network") is .Some(net_val) {
+        match net_val {
+            .Bool { v } => (v, if v { "host" } else { "none" }),
+            .Str { v } => {
+                if v == "host" {
+                    (true, "host")
+                } else if v == "none" {
+                    (false, "none")
+                } else if v == "allowlist" {
+                    (false, "allowlist")
+                } else {
+                    fail err("invalid system.network '$v' (expected true, false, \"host\", \"none\", or \"allowlist\")")
+                }
+            }
+            _ => fail err("expected boolean or string (\"host\"|\"none\"|\"allowlist\") for 'system.network'"),
+        }
+    } else {
+        (true, "host")
+    }
     let gui = opt_bool(sys_tbl, "system", "gui", false)?
     let base = opt_str(sys_tbl, "system", "base", "linux-fhs")?
     if base != "linux-fhs" {
@@ -459,6 +479,20 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
         }
     }
 
+    // [network]
+    let network_allow: Vec<str> = []
+    if root.get("network") is .Some(net_tbl) {
+        check_allowed_keys(net_tbl, "network", ["allow"])?
+        let raw_allow = opt_str_list(net_tbl, "network", "allow")?
+        for entry in raw_allow {
+            validate_allow_entry(entry)?
+            network_allow.push(entry.clone())
+        }
+    }
+    if network_mode == "allowlist" && network_allow.is_empty() {
+        fail err("[network].allow must be non-empty when system.network = \"allowlist\"")
+    }
+
     // Verify no duplicate or overlapping guest mount targets across workdir, caches, mounts
     let all_targets: Vec<str> = [workdir.clone()]
     for c in caches {
@@ -476,6 +510,8 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
         workdir,
         user,
         network,
+        network_mode,
+        network_allow,
         gui,
         base,
         nix,
@@ -592,6 +628,8 @@ pub fn scratch_config(
         workdir: "/work",
         user: "root",
         network,
+        network_mode: if network { "host" } else { "none" },
+        network_allow: [],
         gui,
         base: "linux-fhs",
         nix: NixPin {

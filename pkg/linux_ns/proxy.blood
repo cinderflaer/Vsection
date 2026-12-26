@@ -1,0 +1,1370 @@
+namespace linux_ns
+
+pub const PROXY_MAX_HEADER_BYTES: u64 = 8192
+priv const PROXY_RELAY_BUF_SIZE: u64 = 16384
+priv const DNS_TIMEOUT_MS: i32 = 3000
+
+pub struct ParsedProxyRequest {
+    pub method: str
+    pub is_connect: bool
+    pub host: str
+    pub port: u16
+    pub origin_path: str
+    pub http_version: str
+    pub header_end: u64
+}
+
+priv fn proxy_err(msg: str) -> Error {
+    Error { code: -1, msg: msg.clone() }
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+priv fn strip_dot_and_brackets(host: str) -> str {
+    let trimmed = host.trim()
+    let unwrapped = if trimmed.starts_with("[") && trimmed.ends_with("]") && trimmed.len() >= 2 {
+        trimmed[1..(trimmed.len() - 1)].clone()
+    } else {
+        trimmed
+    }
+    let lower = ascii_lower_str(unwrapped)
+    if lower.len() > 1 && lower.byte(lower.len() - 1) == '.' {
+        lower[0..(lower.len() - 1)].clone()
+    } else {
+        lower
+    }
+}
+
+priv fn is_ascii_digit_u8(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_digits_str(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        if !is_ascii_digit_u8(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_ctl_or_space(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 32 || b == 127 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_port_u16(raw: str) -> u16 fails { Error } {
+    if !is_ascii_digits_str(raw) {
+        fail proxy_err("invalid port '$raw'")
+    }
+    let n = std.num.parse_u64(raw) catch {
+        _ => fail proxy_err("port overflow '$raw'")
+    }
+    if n == 0 || n > 65535 {
+        fail proxy_err("port out of range '$raw'")
+    }
+    n.to_u16()
+}
+
+pub fn parse_ipv4_literal(s: str) -> Option<Vec<u8>> {
+    let parts = s.split(".")
+    if parts.len() != 4 {
+        return .None
+    }
+    let out: Vec<u8> = []
+    for p in parts {
+        if p.is_empty() || p.len() > 3 || !is_ascii_digits_str(p) {
+            return .None
+        }
+        if p.len() > 1 && p.byte(0) == '0' {
+            return .None
+        }
+        let n = std.num.parse_u64(p) catch {
+            std.Malformed { .. } => return .None
+            std.Overflow { .. } => return .None
+        }
+        if n > 255 {
+            return .None
+        }
+        out.push(n.to_u8())
+    }
+    .Some(out)
+}
+
+priv fn hex_val(b: u8) -> i32 {
+    if b >= '0' && b <= '9' {
+        (b - '0').to_i32()
+    } else if b >= 'a' && b <= 'f' {
+        (b - 'a').to_i32() + 10
+    } else if b >= 'A' && b <= 'F' {
+        (b - 'A').to_i32() + 10
+    } else {
+        -1
+    }
+}
+
+priv fn parse_ipv6_group(s: str) -> Option<u16> {
+    if s.is_empty() || s.len() > 4 {
+        return .None
+    }
+    let v: u32 = 0
+    for i in 0..s.len() {
+        let hv = hex_val(s.byte(i))
+        if hv < 0 {
+            return .None
+        }
+        v = (v << 4) | hv.to_u32()
+    }
+    .Some(v.to_u16())
+}
+
+pub fn parse_ipv6_literal(raw: str) -> Option<Vec<u8>> {
+    let s = if raw.starts_with("[") && raw.ends_with("]") && raw.len() >= 2 {
+        raw[1..(raw.len() - 1)].clone()
+    } else {
+        raw.clone()
+    }
+    if s.is_empty() || !s.contains(":") {
+        return .None
+    }
+    // Check for optional trailing IPv4 suffix (e.g. ::ffff:127.0.0.1)
+    let work = s.clone()
+    let v4_tail: Option<Vec<u8>> = .None
+    if work.contains(".") {
+        let last_colon: u64 = 0
+        for i in 0..work.len() {
+            if work.byte(i) == ':' {
+                last_colon = i
+            }
+        }
+        let tail_str = work[(last_colon + 1)..work.len()].clone()
+        let v4_opt = parse_ipv4_literal(tail_str)
+        let .Some(v4) = v4_opt else {
+            return .None
+        }
+        v4_tail = .Some(v4)
+        work = work[0..(last_colon + 1)].clone()
+        if !work.ends_with("::") {
+            work = work[0..(work.len() - 1)].clone()
+        }
+    }
+
+    let need_groups: u64 = if v4_tail.is_some() { 6 } else { 8 }
+    let dbl_parts = work.split("::")
+    if dbl_parts.len() > 2 {
+        return .None
+    }
+
+    let groups: Vec<u16> = []
+    if dbl_parts.len() == 1 {
+        let left = dbl_parts[0].split(":")
+        if left.len() != need_groups {
+            return .None
+        }
+        for g in left {
+            let .Some(gv) = parse_ipv6_group(g) else { return .None }
+            groups.push(gv)
+        }
+    } else {
+        let left_raw = dbl_parts[0]
+        let right_raw = dbl_parts[1]
+        let left: Vec<str> = if left_raw.is_empty() { [] } else { left_raw.split(":") }
+        let right: Vec<str> = if right_raw.is_empty() { [] } else { right_raw.split(":") }
+        if left.len() + right.len() >= need_groups {
+            return .None
+        }
+        for g in left {
+            let .Some(gv) = parse_ipv6_group(g) else { return .None }
+            groups.push(gv)
+        }
+        let zeros = need_groups - left.len() - right.len()
+        for _ in 0..zeros {
+            groups.push(0)
+        }
+        for g in right {
+            let .Some(gv) = parse_ipv6_group(g) else { return .None }
+            groups.push(gv)
+        }
+    }
+
+    let out = Vec.with_capacity<u8>(16)
+    for gv in groups {
+        out.push(((gv >> 8) & 0xff).to_u8())
+        out.push((gv & 0xff).to_u8())
+    }
+    if v4_tail is .Some(v4) {
+        for b in v4 {
+            out.push(b)
+        }
+    }
+    if out.len() != 16 {
+        return .None
+    }
+    .Some(out)
+}
+
+pub fn is_disallowed_ip_v4(octets: [u8]) -> bool {
+    if octets.len() != 4 {
+        return true
+    }
+    let a = octets[0]
+    let b = octets[1]
+    if a == 0 { return true }                       // 0.0.0.0/8
+    if a == 10 { return true }                      // 10.0.0.0/8
+    if a == 100 && b >= 64 && b <= 127 { return true } // 100.64.0.0/10 CGNAT
+    if a == 127 { return true }                     // 127.0.0.0/8 loopback
+    if a == 169 && b == 254 { return true }         // 169.254.0.0/16 link-local / metadata
+    if a == 172 && b >= 16 && b <= 31 { return true } // 172.16.0.0/12
+    if a == 192 && b == 168 { return true }         // 192.168.0.0/16
+    if a >= 224 { return true }                     // multicast & reserved
+    false
+}
+
+pub fn is_disallowed_ip_v6(bytes: [u8]) -> bool {
+    if bytes.len() != 16 {
+        return true
+    }
+    let all_zero = for i in 0..16 {
+        if bytes[i] != 0 {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_zero { return true } // ::
+
+    let is_loopback = bytes[15] == 1
+    for i in 0..15 {
+        if bytes[i] != 0 {
+            is_loopback = false
+            break
+        }
+    }
+    if is_loopback { return true } // ::1
+
+    // IPv4-mapped IPv6: ::ffff:a.b.c.d
+    let is_v4_mapped = bytes[10] == 0xff && bytes[11] == 0xff
+    for i in 0..10 {
+        if bytes[i] != 0 {
+            is_v4_mapped = false
+            break
+        }
+    }
+    if is_v4_mapped {
+        return is_disallowed_ip_v4(bytes[12..16])
+    }
+
+    if (bytes[0] & 0xfe) == 0xfc { return true }                   // fc00::/7 ULA
+    if bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80 { return true } // fe80::/10 link-local
+    if bytes[0] == 0xff { return true }                            // ff00::/8 multicast
+    false
+}
+
+pub fn is_disallowed_ip_str(s: str) -> bool {
+    if parse_ipv4_literal(s) is .Some(v4) {
+        return is_disallowed_ip_v4(v4)
+    }
+    if parse_ipv6_literal(s) is .Some(v6) {
+        return is_disallowed_ip_v6(v6)
+    }
+    false
+}
+
+priv fn parse_host_and_port(authority: str, default_port: Option<u16>) -> (str, u16) fails { Error } {
+    if authority.is_empty() || has_ctl_or_space(authority) {
+        fail proxy_err("invalid authority '$authority'")
+    }
+    if authority.contains("@") || authority.contains("/") || authority.contains("?") || authority.contains("#") {
+        fail proxy_err("forbidden character in authority '$authority'")
+    }
+    if authority.starts_with("[") {
+        let close_idx = authority.find("]") catch {
+            NotFound => fail proxy_err("unclosed '[' in authority '$authority'")
+        }
+        let host = authority[1..close_idx].clone()
+        if host.is_empty() {
+            fail proxy_err("empty IPv6 host in authority")
+        }
+        let rest = authority[(close_idx + 1)..authority.len()]
+        if rest.is_empty() {
+            let .Some(dp) = default_port else {
+                fail proxy_err("missing port in CONNECT authority '$authority'")
+            }
+            return (ascii_lower_str(host), dp)
+        }
+        if !rest.starts_with(":") {
+            fail proxy_err("invalid port separator in authority '$authority'")
+        }
+        let port = parse_port_u16(rest[1..rest.len()])?
+        return (ascii_lower_str(host), port)
+    }
+    let colon_count: u64 = 0
+    let last_colon: u64 = 0
+    for i in 0..authority.len() {
+        if authority.byte(i) == ':' {
+            colon_count += 1
+            last_colon = i
+        }
+    }
+    if colon_count == 1 {
+        let host = authority[0..last_colon]
+        let port = parse_port_u16(authority[(last_colon + 1)..authority.len()])?
+        if host.is_empty() {
+            fail proxy_err("empty host in authority '$authority'")
+        }
+        return (strip_dot_and_brackets(host), port)
+    }
+    if colon_count == 0 {
+        let .Some(dp) = default_port else {
+            fail proxy_err("missing port in CONNECT authority '$authority'")
+        }
+        return (strip_dot_and_brackets(authority), dp)
+    }
+    fail proxy_err("unbracketed IPv6 authority '$authority'")
+}
+
+priv fn validate_host_header_matches(lines: Vec<str>, expected_host: str) fails { Error } {
+    let seen_host = false
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.is_empty() {
+            break
+        }
+        let colon_idx = line.find(":") catch {
+            NotFound => fail proxy_err("malformed header line")
+        }
+        let name = line[0..colon_idx].clone()
+        if name.is_empty() || has_ctl_or_space(name) {
+            fail proxy_err("invalid header name")
+        }
+        let lower_name = ascii_lower_str(name)
+        if lower_name == "host" {
+            if seen_host {
+                fail proxy_err("duplicate Host header")
+            }
+            seen_host = true
+            let val = line[(colon_idx + 1)..line.len()].trim()
+            let (h_host, _) = parse_host_and_port(val, .Some(80))?
+            if h_host != expected_host {
+                fail proxy_err("Host header mismatch against request target")
+            }
+        }
+    }
+}
+
+pub fn parse_proxy_request_head(raw: str) -> ParsedProxyRequest fails { Error } {
+    let header_end_idx = raw.find("\r\n\r\n") catch {
+        NotFound => fail proxy_err("incomplete HTTP headers")
+    }
+    let header_end = header_end_idx + 4
+    if header_end > PROXY_MAX_HEADER_BYTES {
+        fail proxy_err("HTTP header exceeds maximum size")
+    }
+    let head = raw[0..header_end_idx].clone()
+    let lines = head.split("\r\n")
+    if lines.is_empty() {
+        fail proxy_err("empty HTTP request")
+    }
+    // Reject bare CR or LF inside any header line (request smuggling / CRLF injection)
+    for line in lines {
+        for i in 0..line.len() {
+            let b = line.byte(i)
+            if b == 0 || b == '\r' || b == '\n' {
+                fail proxy_err("control character in HTTP header")
+            }
+        }
+    }
+    let req_line = lines[0]
+    let parts = req_line.split(" ")
+    if parts.len() != 3 {
+        fail proxy_err("malformed HTTP request line")
+    }
+    let method = parts[0]
+    let target = parts[1]
+    let version = parts[2]
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        fail proxy_err("unsupported HTTP version '$version'")
+    }
+
+    if method == "CONNECT" {
+        let (host, port) = parse_host_and_port(target, .None)?
+        validate_host_header_matches(lines, host)?
+        return ParsedProxyRequest {
+            method: "CONNECT"
+            is_connect: true
+            host: host
+            port: port
+            origin_path: ""
+            http_version: version.clone()
+            header_end: header_end
+        }
+    }
+
+    let valid_method = method == "GET"
+        || method == "POST"
+        || method == "PUT"
+        || method == "DELETE"
+        || method == "HEAD"
+        || method == "PATCH"
+        || method == "OPTIONS"
+    if !valid_method {
+        fail proxy_err("unsupported HTTP method '$method'")
+    }
+
+    if !target.starts_with("http://") {
+        fail proxy_err("plain HTTP proxy requires absolute-form http:// URI")
+    }
+    let rest = target[7..target.len()]
+    let path_start = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' {
+            path_start = i
+            break
+        }
+    }
+    let authority = rest[0..path_start]
+    let origin_path = if path_start >= rest.len() {
+        "/"
+    } else if rest.byte(path_start) == '?' {
+        let q = rest[path_start..rest.len()]
+        "/$q"
+    } else {
+        rest[path_start..rest.len()].clone()
+    }
+    if origin_path.contains("#") || has_ctl_or_space(origin_path) {
+        fail proxy_err("invalid path in HTTP URI")
+    }
+    let (host, port) = parse_host_and_port(authority, .Some(80))?
+    validate_host_header_matches(lines, host)?
+
+    ParsedProxyRequest {
+        method: method.clone()
+        is_connect: false
+        host: host
+        port: port
+        origin_path: origin_path
+        http_version: version.clone()
+        header_end: header_end
+    }
+}
+
+priv fn match_rule_entry(entry: str, norm_host: str, port: u16, require_explicit: bool) -> bool {
+    if port == 0 || norm_host.is_empty() || entry.is_empty() {
+        return false
+    }
+    let host_part = ""
+    let has_port = false
+    let any_port = false
+    let rule_port: u16 = 0
+    if entry.starts_with("[") {
+        let close_idx = entry.find("]") catch { NotFound => return false }
+        host_part = ascii_lower_str(entry[1..close_idx].clone())
+        let rest = entry[(close_idx + 1)..entry.len()]
+        if !rest.is_empty() {
+            if !rest.starts_with(":") {
+                return false
+            }
+            let ps = rest[1..rest.len()]
+            has_port = true
+            if ps == "*" {
+                any_port = true
+            } else {
+                let p_res = try parse_port_u16(ps)
+                let .Ok(p) = p_res else { return false }
+                rule_port = p
+            }
+        }
+    } else {
+        let colons: u64 = 0
+        let last_c: u64 = 0
+        for i in 0..entry.len() {
+            if entry.byte(i) == ':' {
+                colons += 1
+                last_c = i
+            }
+        }
+        if colons == 1 {
+            host_part = strip_dot_and_brackets(entry[0..last_c].clone())
+            let ps = entry[(last_c + 1)..entry.len()]
+            has_port = true
+            if ps == "*" {
+                any_port = true
+            } else {
+                let p_res = try parse_port_u16(ps)
+                let .Ok(p) = p_res else { return false }
+                rule_port = p
+            }
+        } else if colons == 0 {
+            host_part = strip_dot_and_brackets(entry)
+        } else {
+            host_part = ascii_lower_str(entry)
+        }
+    }
+
+    let port_ok = if any_port {
+        true
+    } else if has_port {
+        port == rule_port
+    } else {
+        port == 80 || port == 443
+    }
+    if !port_ok {
+        return false
+    }
+
+    if host_part.starts_with("*.") {
+        if require_explicit {
+            return false
+        }
+        let suf = host_part[2..host_part.len()]
+        if norm_host.len() <= suf.len() + 1 {
+            return false
+        }
+        if !norm_host.ends_with(suf) {
+            return false
+        }
+        norm_host.byte(norm_host.len() - suf.len() - 1) == '.'
+    } else {
+        norm_host == host_part
+    }
+}
+
+priv fn proxy_host_allowed(allow: Vec<str>, host: str, port: u16) -> bool {
+    let norm = strip_dot_and_brackets(host)
+    for entry in allow {
+        if match_rule_entry(entry, norm, port, false) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn proxy_host_explicit(allow: Vec<str>, host: str, port: u16) -> bool {
+    let norm = strip_dot_and_brackets(host)
+    for entry in allow {
+        if match_rule_entry(entry, norm, port, true) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn make_sockaddr_in(ip4: [u8], port: u16) -> Vec<u8> {
+    let addr = Vec.filled<u8>(16, 0u8)
+    addr[0] = (AF_INET & 0xff).to_u8()
+    addr[1] = ((AF_INET >> 8) & 0xff).to_u8()
+    addr[2] = ((port >> 8) & 0xff).to_u8()
+    addr[3] = (port & 0xff).to_u8()
+    addr[4] = ip4[0]
+    addr[5] = ip4[1]
+    addr[6] = ip4[2]
+    addr[7] = ip4[3]
+    addr
+}
+
+priv fn make_sockaddr_in6(ip6: [u8], port: u16) -> Vec<u8> {
+    let addr = Vec.filled<u8>(28, 0u8)
+    addr[0] = (AF_INET6 & 0xff).to_u8()
+    addr[1] = ((AF_INET6 >> 8) & 0xff).to_u8()
+    addr[2] = ((port >> 8) & 0xff).to_u8()
+    addr[3] = (port & 0xff).to_u8()
+    for i in 0..16 {
+        addr[8 + i] = ip6[i]
+    }
+    addr
+}
+
+priv fn encode_dns_qname(mut pkt: std.bytes.Bytes, host: str) -> bool {
+    let labels = host.split(".")
+    for lbl in labels {
+        if lbl.is_empty() || lbl.len() > 63 {
+            return false
+        }
+        pkt.push_byte(lbl.len().to_u8())
+        pkt.push_str(lbl)
+    }
+    pkt.push_byte(0)
+    true
+}
+
+priv fn skip_dns_name(buf: [u8], start: u64) -> Option<u64> {
+    let pos = start
+    let jumps: u64 = 0
+    while pos < buf.len() && jumps < 32 {
+        let len = buf[pos]
+        if len == 0 {
+            return .Some(pos + 1)
+        }
+        if (len & 0xc0) == 0xc0 {
+            if pos + 2 > buf.len() {
+                return .None
+            }
+            return .Some(pos + 2)
+        }
+        pos = pos + 1 + len.to_u64()
+        jumps += 1
+    }
+    .None
+}
+
+priv fn query_dns_server(ns_ip: [u8], host: str, qtype: u16) -> Option<(bool, Vec<u8>)> needs { Linux } {
+    let is_v6 = ns_ip.len() == 16
+    let fam = if is_v6 { AF_INET6 } else { AF_INET }
+    let fd = Linux.socket(fam, SOCK_DGRAM | SOCK_CLOEXEC, 0) catch {
+        std.os.Errno { .. } => return .None
+    }
+    defer close_quiet(fd)
+
+    let addr = if is_v6 { make_sockaddr_in6(ns_ip, 53) } else { make_sockaddr_in(ns_ip, 53) }
+    defer keep(addr)
+    let conn_res = try Linux.connect(fd, addr, addr.len().to_u32())
+    if conn_res.is_err() {
+        return .None
+    }
+
+    let pkt = std.bytes.Bytes.new()
+    let txid: u16 = (Linux.getpid() & 0xffff).to_u16()
+    pkt.push_u16_be(txid)
+    pkt.push_u16_be(0x0100) // RD = 1
+    pkt.push_u16_be(1)      // QDCOUNT
+    pkt.push_u16_be(0)      // ANCOUNT
+    pkt.push_u16_be(0)      // NSCOUNT
+    pkt.push_u16_be(0)      // ARCOUNT
+    if !encode_dns_qname(mut pkt, host) {
+        return .None
+    }
+    pkt.push_u16_be(qtype)  // QTYPE: 1 = A, 28 = AAAA
+    pkt.push_u16_be(1)      // QCLASS: IN
+
+    if !try_write_all_fd(fd, pkt.view_of()) {
+        return .None
+    }
+
+    let pfd = Vec.filled<u8>(8, 0u8)
+    put_i32_le(mut pfd, 0, fd)
+    put_i16_le(mut pfd, 4, POLLIN)
+    put_i16_le(mut pfd, 6, 0)
+    let ready = try Linux.poll(mut pfd, std.ffi.CNfds.from_u64(1), DNS_TIMEOUT_MS)
+    let .Ok(rn) = ready else { return .None }
+    if rn <= 0 {
+        return .None
+    }
+
+    let resp = Vec.filled<u8>(1500, 0u8)
+    let rlen = resp.len()
+    let got_res = try Linux.read(fd, mut resp, std.ffi.CSize.from_u64(rlen))
+    let .Ok(got_sz) = got_res else { return .None }
+    let got = std.ffi.CSsize.to_i64(got_sz)
+    if got < 12 {
+        return .None
+    }
+    let bytes = resp[0..got.to_u64()]
+    let r_txid = (bytes[0].to_u16() << 8) | bytes[1].to_u16()
+    if r_txid != txid {
+        return .None
+    }
+    let rcode = bytes[3] & 0x0f
+    if rcode != 0 {
+        return .None
+    }
+    let qdcount = ((bytes[4].to_u16() << 8) | bytes[5].to_u16()).to_u64()
+    let ancount = ((bytes[6].to_u16() << 8) | bytes[7].to_u16()).to_u64()
+    let pos: u64 = 12
+    for _ in 0..qdcount {
+        let .Some(next_pos) = skip_dns_name(bytes, pos) else { return .None }
+        if next_pos + 4 > bytes.len() {
+            return .None
+        }
+        pos = next_pos + 4
+    }
+    for _ in 0..ancount {
+        let .Some(next_pos) = skip_dns_name(bytes, pos) else { return .None }
+        if next_pos + 10 > bytes.len() {
+            return .None
+        }
+        let rtype = (bytes[next_pos].to_u16() << 8) | bytes[next_pos + 1].to_u16()
+        let rclass = (bytes[next_pos + 2].to_u16() << 8) | bytes[next_pos + 3].to_u16()
+        let rdlen = ((bytes[next_pos + 8].to_u16() << 8) | bytes[next_pos + 9].to_u16()).to_u64()
+        let rdata_start = next_pos + 10
+        if rdata_start + rdlen > bytes.len() {
+            return .None
+        }
+        if rclass == 1 && rtype == 1 && rdlen == 4 {
+            let ip4: Vec<u8> = [
+                bytes[rdata_start],
+                bytes[rdata_start + 1],
+                bytes[rdata_start + 2],
+                bytes[rdata_start + 3],
+            ]
+            return .Some((false, ip4))
+        }
+        if rclass == 1 && rtype == 28 && rdlen == 16 {
+            let ip6 = bytes[rdata_start..(rdata_start + 16)].to_vec()
+            return .Some((true, ip6))
+        }
+        pos = rdata_start + rdlen
+    }
+    .None
+}
+
+priv fn lookup_etc_hosts(host: str) -> Option<(bool, Vec<u8>)> needs { Linux } {
+    let text = read_file_fd_text_max("/etc/hosts", 65536) catch { Error { .. } => return .None }
+    let target = ascii_lower_str(host)
+    for line in text.lines() {
+        let hash_idx = line.find("#") catch { NotFound => line.len() }
+        let clean = line[0..hash_idx].trim()
+        if clean.is_empty() {
+            continue
+        }
+        let toks = clean.split(" ")
+        let filtered: Vec<str> = []
+        for t in toks {
+            let tabs = t.split("\t")
+            for sub in tabs {
+                if !sub.is_empty() {
+                    filtered.push(sub.clone())
+                }
+            }
+        }
+        if filtered.len() < 2 {
+            continue
+        }
+        let ip_str = filtered[0]
+        for i in 1..filtered.len() {
+            if ascii_lower_str(filtered[i]) == target {
+                if parse_ipv4_literal(ip_str) is .Some(v4) {
+                    return .Some((false, v4))
+                }
+                if parse_ipv6_literal(ip_str) is .Some(v6) {
+                    return .Some((true, v6))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn read_resolv_nameservers() -> Vec<Vec<u8>> needs { Linux } {
+    let out: Vec<Vec<u8>> = []
+    let text = read_file_fd_text_max("/etc/resolv.conf", 16384) catch { Error { .. } => return out }
+    for line in text.lines() {
+        let t = line.trim()
+        if !t.starts_with("nameserver ") && !t.starts_with("nameserver\t") {
+            continue
+        }
+        let ns = t[11..t.len()].trim()
+        if parse_ipv4_literal(ns) is .Some(v4) {
+            out.push(v4)
+        } else if parse_ipv6_literal(ns) is .Some(v6) {
+            out.push(v6)
+        }
+    }
+    out
+}
+
+priv fn resolve_host_ip(host: str) -> Option<(bool, Vec<u8>)> needs { Linux } {
+    if parse_ipv4_literal(host) is .Some(v4) {
+        return .Some((false, v4))
+    }
+    if parse_ipv6_literal(host) is .Some(v6) {
+        return .Some((true, v6))
+    }
+    if lookup_etc_hosts(host) is .Some(res) {
+        return .Some(res)
+    }
+    let servers = read_resolv_nameservers()
+    for ns in servers {
+        if query_dns_server(ns, host, 1) is .Some(res) {
+            return .Some(res)
+        }
+        if query_dns_server(ns, host, 28) is .Some(res) {
+            return .Some(res)
+        }
+    }
+    .None
+}
+
+priv fn connect_upstream_tcp(is_v6: bool, ip_bytes: [u8], port: u16) -> i32 needs { Linux } fails { Error } {
+    let fam = if is_v6 { AF_INET6 } else { AF_INET }
+    let fd = Linux.socket(fam, SOCK_STREAM | SOCK_CLOEXEC, 0) catch {
+        e => fail errno_error("socket(upstream)", e)
+    }
+    let addr = if is_v6 { make_sockaddr_in6(ip_bytes, port) } else { make_sockaddr_in(ip_bytes, port) }
+    defer keep(addr)
+    let _ = Linux.connect(fd, addr, addr.len().to_u32()) catch {
+        e => {
+            close_quiet(fd)
+            fail errno_error("connect(upstream)", e)
+        }
+    }
+    fd
+}
+
+priv fn send_http_error(fd: i32, status: str, body: str) needs { Linux } {
+    let blen = body.len()
+    let resp = "HTTP/1.1 $status\r\nContent-Type: text/plain\r\nContent-Length: $blen\r\nConnection: close\r\n\r\n$body"
+    let _ = try_write_all_fd(fd, std.bytes.of_str(resp))
+}
+
+priv fn relay_bidirectional(fd_a: i32, fd_b: i32) needs { Linux } {
+    let pfds = Vec.filled<u8>(16, 0u8)
+    let buf = Vec.filled<u8>(PROXY_RELAY_BUF_SIZE, 0u8)
+    let buf_len = buf.len()
+    let a_open = true
+    let b_open = true
+
+    while a_open || b_open {
+        let nfds: u64 = 0
+        let idx_a: i64 = -1
+        let idx_b: i64 = -1
+        if a_open {
+            idx_a = nfds.to_i64()
+            put_i32_le(mut pfds, nfds * 8, fd_a)
+            put_i16_le(mut pfds, nfds * 8 + 4, POLLIN)
+            put_i16_le(mut pfds, nfds * 8 + 6, 0)
+            nfds += 1
+        }
+        if b_open {
+            idx_b = nfds.to_i64()
+            put_i32_le(mut pfds, nfds * 8, fd_b)
+            put_i16_le(mut pfds, nfds * 8 + 4, POLLIN)
+            put_i16_le(mut pfds, nfds * 8 + 6, 0)
+            nfds += 1
+        }
+        if nfds == 0 {
+            break
+        }
+        let ready = try Linux.poll(mut pfds, std.ffi.CNfds.from_u64(nfds), 30000)
+        let .Ok(n) = ready else { break }
+        if n <= 0 {
+            continue
+        }
+
+        if idx_a >= 0 {
+            let rev = read_u16_le(pfds, idx_a.to_u64() * 8 + 6).to_i16()
+            if (rev & (POLLIN | POLLHUP | POLLERR)) != 0 {
+                let got_res = try Linux.read(fd_a, mut buf, std.ffi.CSize.from_u64(buf_len))
+                match got_res {
+                    .Ok(sz) => {
+                        let got = std.ffi.CSsize.to_i64(sz)
+                        if got <= 0 {
+                            a_open = false
+                            let _ = Linux.shutdown(fd_b, SHUT_WR) catch { std.os.Errno { .. } => 0i32 }
+                        } else if !try_write_all_fd(fd_b, buf[0..got.to_u64()]) {
+                            return
+                        }
+                    }
+                    .Err(e) => {
+                        if e.code != std.os.EINTR {
+                            a_open = false
+                            let _ = Linux.shutdown(fd_b, SHUT_WR) catch { std.os.Errno { .. } => 0i32 }
+                        }
+                    }
+                }
+            }
+        }
+
+        if idx_b >= 0 {
+            let rev = read_u16_le(pfds, idx_b.to_u64() * 8 + 6).to_i16()
+            if (rev & (POLLIN | POLLHUP | POLLERR)) != 0 {
+                let got_res = try Linux.read(fd_b, mut buf, std.ffi.CSize.from_u64(buf_len))
+                match got_res {
+                    .Ok(sz) => {
+                        let got = std.ffi.CSsize.to_i64(sz)
+                        if got <= 0 {
+                            b_open = false
+                            let _ = Linux.shutdown(fd_a, SHUT_WR) catch { std.os.Errno { .. } => 0i32 }
+                        } else if !try_write_all_fd(fd_a, buf[0..got.to_u64()]) {
+                            return
+                        }
+                    }
+                    .Err(e) => {
+                        if e.code != std.os.EINTR {
+                            b_open = false
+                            let _ = Linux.shutdown(fd_a, SHUT_WR) catch { std.os.Errno { .. } => 0i32 }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn rewrite_plain_http_request(raw: [u8], parsed: ParsedProxyRequest) -> Vec<u8> {
+    let head_bytes = raw[0..parsed.header_end]
+    let head_str = std.text.from_utf8_slice(head_bytes) catch {
+        std.Malformed { .. } => return raw.to_vec()
+    }
+    let body_tail = raw[parsed.header_end..raw.len()]
+    let end_idx = parsed.header_end - 4
+    let lines = head_str[0..end_idx].clone().split("\r\n")
+    let out = std.bytes.Bytes.new()
+    out.push_str("${parsed.method} ${parsed.origin_path} ${parsed.http_version}\r\n")
+    for i in 1..lines.len() {
+        let line = lines[i]
+        let lower = ascii_lower_str(line)
+        if lower.starts_with("proxy-connection:") || lower.starts_with("connection:") {
+            continue
+        }
+        out.push_str(line)
+        out.push_str("\r\n")
+    }
+    out.push_str("Connection: close\r\n\r\n")
+    out.push_bytes(body_tail)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn read_http_head_buf(fd: i32) -> Option<Vec<u8>> needs { Linux } {
+    let buf = std.bytes.Bytes.new()
+    let chunk = Vec.filled<u8>(4096, 0u8)
+    let chunk_len = chunk.len()
+    while buf.len() < PROXY_MAX_HEADER_BYTES {
+        let got_res = try Linux.read(fd, mut chunk, std.ffi.CSize.from_u64(chunk_len))
+        let .Ok(got_sz) = got_res else { return .None }
+        let got = std.ffi.CSsize.to_i64(got_sz)
+        if got <= 0 {
+            return .None
+        }
+        buf.push_bytes(chunk[0..got.to_u64()])
+        let view = buf.view_of()
+        if view.len() >= 4 {
+            for i in 0..(view.len() - 3) {
+                if view[i] == 13 && view[i + 1] == 10 && view[i + 2] == 13 && view[i + 3] == 10 {
+                    return .Some(std.bytes.Bytes.into_vec(move buf))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn handle_proxy_client(client_fd: i32, allow: Vec<str>) needs { Linux } {
+    defer close_quiet(client_fd)
+    let .Some(raw_buf) = read_http_head_buf(client_fd) else {
+        send_http_error(client_fd, "400 Bad Request", "malformed or oversized HTTP request\n")
+        return
+    }
+    let head_slice = raw_buf[0..raw_buf.len()]
+    let end_idx: u64 = 0
+    let found_end = false
+    if head_slice.len() >= 4 {
+        for i in 0..(head_slice.len() - 3) {
+            if head_slice[i] == 13 && head_slice[i + 1] == 10 && head_slice[i + 2] == 13 && head_slice[i + 3] == 10 {
+                end_idx = i + 4
+                found_end = true
+                break
+            }
+        }
+    }
+    if !found_end || end_idx > PROXY_MAX_HEADER_BYTES {
+        send_http_error(client_fd, "400 Bad Request", "HTTP header exceeds limit\n")
+        return
+    }
+    let head_str = std.text.from_utf8_slice(head_slice[0..end_idx]) catch {
+        std.Malformed { .. } => {
+            send_http_error(client_fd, "400 Bad Request", "non-UTF-8 HTTP header\n")
+            return
+        }
+    }
+    let parsed = parse_proxy_request_head(head_str) catch {
+        Error { .. } => {
+            send_http_error(client_fd, "400 Bad Request", "invalid HTTP proxy request\n")
+            return
+        }
+    }
+
+    if !proxy_host_allowed(allow, parsed.host, parsed.port) {
+        send_http_error(client_fd, "403 Forbidden", "blocked by venesection network allowlist\n")
+        return
+    }
+
+    let .Some((is_v6, ip_bytes)) = resolve_host_ip(parsed.host) else {
+        send_http_error(client_fd, "502 Bad Gateway", "failed to resolve upstream host\n")
+        return
+    }
+
+    let is_private_ip = if is_v6 {
+        is_disallowed_ip_v6(ip_bytes)
+    } else {
+        is_disallowed_ip_v4(ip_bytes)
+    }
+    if is_private_ip && !proxy_host_explicit(allow, parsed.host, parsed.port) {
+        send_http_error(client_fd, "403 Forbidden", "blocked private or loopback IP destination\n")
+        return
+    }
+
+    let upstream_fd = connect_upstream_tcp(is_v6, ip_bytes, parsed.port) catch {
+        Error { .. } => {
+            send_http_error(client_fd, "502 Bad Gateway", "failed to connect to upstream host\n")
+            return
+        }
+    }
+    defer close_quiet(upstream_fd)
+
+    if parsed.is_connect {
+        if !try_write_all_fd(client_fd, std.bytes.of_str("HTTP/1.1 200 Connection Established\r\n\r\n")) {
+            return
+        }
+        if raw_buf.len() > parsed.header_end {
+            let extra = raw_buf[parsed.header_end..raw_buf.len()]
+            if !try_write_all_fd(upstream_fd, extra) {
+                return
+            }
+        }
+        relay_bidirectional(client_fd, upstream_fd)
+    } else {
+        let forwarded = rewrite_plain_http_request(raw_buf, parsed)
+        if !try_write_all_fd(upstream_fd, forwarded) {
+            return
+        }
+        relay_bidirectional(client_fd, upstream_fd)
+    }
+}
+
+priv fn proxy_accept_loop(sock_fd: i32, allow: Vec<str>) needs { Linux } {
+    let pfd = Vec.filled<u8>(8, 0u8)
+    let st = Vec.filled<i32>(1, 0)
+    while true {
+        while true {
+            let reaped = try Linux.waitpid(-1, mut st, WNOHANG)
+            if reaped is .Ok(pid) {
+                if pid <= 0 {
+                    break
+                }
+            } else {
+                break
+            }
+        }
+        put_i32_le(mut pfd, 0, sock_fd)
+        put_i16_le(mut pfd, 4, POLLIN)
+        put_i16_le(mut pfd, 6, 0)
+        let ready = try Linux.poll(mut pfd, std.ffi.CNfds.from_u64(1), 250)
+        let .Ok(n) = ready else { continue }
+        if n <= 0 {
+            continue
+        }
+        let conn_res = try Linux.accept(sock_fd, .None, .None)
+        if conn_res is .Ok(conn) {
+            if conn >= 0 {
+                let cpid = Linux.fork() catch { std.os.Errno { .. } => -1i32 }
+                if cpid == 0 {
+                    close_quiet(sock_fd)
+                    handle_proxy_client(conn, allow)
+                    Linux.exit_raw(0)
+                } else {
+                    close_quiet(conn)
+                }
+            }
+        }
+    }
+}
+
+pub fn spawn_allowlist_proxy(sock_path: str, allow: Vec<str>) -> AnchorHandle needs { Linux } fails { Error } {
+    let fds = Vec.filled<i32>(2, -1)
+    let _ = Linux.pipe(mut fds) catch {
+        e => fail errno_error("pipe(proxy_ready)", e)
+    }
+    let _ = Linux.fcntl(fds[0], F_SETFD, FD_CLOEXEC) catch {
+        e => {
+            close_quiet(fds[0])
+            close_quiet(fds[1])
+            fail errno_error("fcntl(FD_CLOEXEC)", e)
+        }
+    }
+
+    let pid = Linux.fork() catch {
+        e => {
+            close_quiet(fds[0])
+            close_quiet(fds[1])
+            fail errno_error("fork(proxy)", e)
+        }
+    }
+
+    if pid == 0 {
+        close_quiet(fds[0])
+        let _ = Linux.setsid() catch { std.os.Errno { .. } => 0i32 }
+        let null_res = try Linux.open(c"/dev/null", O_RDWR, 0)
+        if null_res is .Ok(devnull) {
+            let _ = Linux.dup2(devnull, 0) catch { std.os.Errno { .. } => 0i32 }
+            let _ = Linux.dup2(devnull, 1) catch { std.os.Errno { .. } => 0i32 }
+            let _ = Linux.dup2(devnull, 2) catch { std.os.Errno { .. } => 0i32 }
+            if devnull > 2 {
+                close_quiet(devnull)
+            }
+        }
+
+        provide { std.mem.Arena } {
+            let csock = cstr_or_err(sock_path) catch {
+                err => {
+                    let _ = try_write_all_fd(fds[1], std.bytes.of_str("ERR:${err.msg}\n"))
+                    close_quiet(fds[1])
+                    Linux.exit_raw(1)
+                    c""
+                }
+            }
+            let _ = Linux.unlink(csock) catch { std.os.Errno { .. } => 0i32 }
+        }
+
+        let sock_fd = Linux.socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0) catch {
+            e => {
+                let err = errno_error("socket(proxy AF_UNIX)", e)
+                let _ = try_write_all_fd(fds[1], std.bytes.of_str("ERR:${err.msg}\n"))
+                close_quiet(fds[1])
+                Linux.exit_raw(1)
+                -1i32
+            }
+        }
+        let bind_res = try bind_unix_socket(sock_fd, sock_path)
+        if bind_res is .Err(err) {
+            close_quiet(sock_fd)
+            let _ = try_write_all_fd(fds[1], std.bytes.of_str("ERR:${err.msg}\n"))
+            close_quiet(fds[1])
+            Linux.exit_raw(1)
+        }
+        let listen_res = try Linux.listen(sock_fd, 64)
+        if listen_res is .Err(e) {
+            close_quiet(sock_fd)
+            let err = errno_error("listen(proxy)", e)
+            let _ = try_write_all_fd(fds[1], std.bytes.of_str("ERR:${err.msg}\n"))
+            close_quiet(fds[1])
+            Linux.exit_raw(1)
+        }
+
+        let my_pid = Linux.getpid().to_u64()
+        let ticks = read_proc_start_ticks(my_pid) catch {
+            err => {
+                close_quiet(sock_fd)
+                let _ = try_write_all_fd(fds[1], std.bytes.of_str("ERR:${err.msg}\n"))
+                close_quiet(fds[1])
+                Linux.exit_raw(1)
+                0u64
+            }
+        }
+        let _ = try_write_all_fd(fds[1], std.bytes.of_str("OK:$my_pid:$ticks\n"))
+        close_quiet(fds[1])
+
+        proxy_accept_loop(sock_fd, allow)
+        close_quiet(sock_fd)
+        Linux.exit_raw(0)
+    }
+
+    close_quiet(fds[1])
+    let line = read_all_fd(fds[0], 4096) catch {
+        err => {
+            close_quiet(fds[0])
+            let _ = Linux.kill(pid, SIGKILL) catch { std.os.Errno { .. } => 0i32 }
+            let _ = waitpid_blocking(pid) catch { Error { .. } => 0i32 }
+            fail err
+        }
+    }
+    close_quiet(fds[0])
+    let handle = parse_anchor_ready_line(line) catch {
+        err => {
+            let _ = Linux.kill(pid, SIGKILL) catch { std.os.Errno { .. } => 0i32 }
+            let _ = waitpid_blocking(pid) catch { Error { .. } => 0i32 }
+            fail err
+        }
+    }
+    handle
+}
+
+pub fn stop_proxy(pid: u64, start_ticks: u64) needs { Linux } {
+    if !is_anchor_alive(pid, start_ticks) {
+        return
+    }
+    let pidfd: i32 = -1
+    let pfd_res = try Linux.pidfd_open_sys(std.ffi.CLong.from_i64(SYS_PIDFD_OPEN), pid.to_i32(), 0)
+    if pfd_res is .Ok(raw_fd) {
+        pidfd = std.ffi.CLong.to_i64(raw_fd).to_i32()
+    }
+    defer close_quiet(pidfd)
+
+    if !is_anchor_alive(pid, start_ticks) {
+        return
+    }
+    let _ = Linux.kill(pid.to_i32(), SIGTERM) catch { std.os.Errno { .. } => 0i32 }
+    if pidfd >= 0 {
+        let _ = wait_pidfd_exit(pidfd, 3000)
+        if !is_anchor_alive(pid, start_ticks) {
+            return
+        }
+    } else if wait_exit_adaptive(pid, start_ticks, 3000) {
+        return
+    }
+
+    if !is_anchor_alive(pid, start_ticks) {
+        return
+    }
+    let _ = Linux.kill(pid.to_i32(), SIGKILL) catch { std.os.Errno { .. } => 0i32 }
+    if pidfd >= 0 {
+        let _ = wait_pidfd_exit(pidfd, 3000)
+    } else {
+        let _ = wait_exit_adaptive(pid, start_ticks, 3000)
+    }
+}
+
+/// Brings up the loopback interface `lo` inside an isolated `CLONE_NEWNET` namespace.
+priv fn bring_up_loopback() needs { Linux } fails { Error } {
+    let fd = Linux.socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0) catch {
+        e => fail errno_error("socket(AF_INET DGRAM for lo)", e)
+    }
+    defer close_quiet(fd)
+
+    let ifr = Vec.filled<u8>(40, 0u8)
+    ifr[0] = 'l'
+    ifr[1] = 'o'
+    let _ = Linux.ioctl_buf(fd, std.ffi.CULong.from_u64(SIOCGIFFLAGS), mut ifr) catch {
+        e => fail errno_error("ioctl(SIOCGIFFLAGS lo)", e)
+    }
+    let flags = read_u16_le(ifr, 16).to_i16()
+    let new_flags = flags | IFF_UP | IFF_RUNNING
+    put_i16_le(mut ifr, 16, new_flags)
+    let _ = Linux.ioctl_buf(fd, std.ffi.CULong.from_u64(SIOCSIFFLAGS), mut ifr) catch {
+        e => fail errno_error("ioctl(SIOCSIFFLAGS lo)", e)
+    }
+}
+
+/// Binds a TCP listener on `127.0.0.1:<port>` (port `0` for OS-assigned ephemeral port).
+/// Returns `(listen_fd, bound_port)`.
+priv fn bind_loopback_tcp(port: u16) -> (i32, u16) needs { Linux } fails { Error } {
+    let fd = Linux.socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0) catch {
+        e => fail errno_error("socket(AF_INET STREAM)", e)
+    }
+    let one = Vec.filled<u8>(4, 0u8)
+    one[0] = 1
+    let _ = Linux.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, one, 4) catch {
+        std.os.Errno { .. } => 0i32
+    }
+    let ip4: Vec<u8> = [127, 0, 0, 1]
+    let addr = make_sockaddr_in(ip4, port)
+    defer keep(addr)
+    let _ = Linux.bind(fd, addr, addr.len().to_u32()) catch {
+        e => {
+            close_quiet(fd)
+            fail errno_error("bind(127.0.0.1:$port)", e)
+        }
+    }
+    let _ = Linux.listen(fd, 64) catch {
+        e => {
+            close_quiet(fd)
+            fail errno_error("listen(127.0.0.1:$port)", e)
+        }
+    }
+    let bound = Vec.filled<u8>(16, 0u8)
+    let blen = Vec.filled<u32>(1, 16)
+    let _ = Linux.getsockname(fd, mut bound, mut blen) catch {
+        e => {
+            close_quiet(fd)
+            fail errno_error("getsockname", e)
+        }
+    }
+    let bound_port = (bound[2].to_u16() << 8) | bound[3].to_u16()
+    (fd, bound_port)
+}
+
+priv fn bridge_guest_conn_to_proxy(client_fd: i32, proxy_sock_guest: str) needs { Linux } {
+    defer close_quiet(client_fd)
+    let unix_fd = Linux.socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0) catch {
+        std.os.Errno { .. } => return
+    }
+    defer close_quiet(unix_fd)
+    if !connect_unix_socket(unix_fd, proxy_sock_guest) {
+        return
+    }
+    relay_bidirectional(client_fd, unix_fd)
+}
+
+/// Spawns a tiny pure-Blood HTTP/1.1 test server on `127.0.0.1:0` responding with `body`.
+/// Returns `(handle, port)`. Caller stops it with `stop_proxy(handle.pid, handle.start_ticks)`.
+pub fn spawn_test_http_server(body: str) -> (AnchorHandle, u16) needs { Linux } fails { Error } {
+    let fds = Vec.filled<i32>(2, -1)
+    let _ = Linux.pipe(mut fds) catch {
+        e => fail errno_error("pipe(test_srv)", e)
+    }
+    let pid = Linux.fork() catch {
+        e => {
+            close_quiet(fds[0])
+            close_quiet(fds[1])
+            fail errno_error("fork(test_srv)", e)
+        }
+    }
+    if pid == 0 {
+        close_quiet(fds[0])
+        let _ = Linux.setsid() catch { std.os.Errno { .. } => 0i32 }
+        let bind_res = try bind_loopback_tcp(0)
+        let .Ok((listen_fd, port)) = bind_res else {
+            let _ = try_write_all_fd(fds[1], std.bytes.of_str("ERR:bind failed\n"))
+            close_quiet(fds[1])
+            Linux.exit_raw(1)
+            fail proxy_err("bind failed")
+        }
+        let my_pid = Linux.getpid().to_u64()
+        let ticks = read_proc_start_ticks(my_pid) catch { Error { .. } => 0u64 }
+        let _ = try_write_all_fd(fds[1], std.bytes.of_str("OK:$my_pid:$ticks:$port\n"))
+        close_quiet(fds[1])
+
+        let blen = body.len()
+        let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: $blen\r\nConnection: close\r\n\r\n$body"
+        let resp_bytes = std.bytes.of_str(resp)
+        let req_buf = Vec.filled<u8>(4096, 0u8)
+        let req_len = req_buf.len()
+        while true {
+            let conn_res = try Linux.accept(listen_fd, .None, .None)
+            if conn_res is .Ok(conn) {
+                if conn >= 0 {
+                    let _ = try Linux.read(conn, mut req_buf, std.ffi.CSize.from_u64(req_len))
+                    let _ = try_write_all_fd(conn, resp_bytes)
+                    close_quiet(conn)
+                }
+            }
+        }
+    }
+    close_quiet(fds[1])
+    let line = read_all_fd(fds[0], 4096) catch {
+        err => {
+            close_quiet(fds[0])
+            let _ = Linux.kill(pid, SIGKILL) catch { std.os.Errno { .. } => 0i32 }
+            let _ = waitpid_blocking(pid) catch { Error { .. } => 0i32 }
+            fail err
+        }
+    }
+    close_quiet(fds[0])
+    let trimmed = line.trim()
+    if !trimmed.starts_with("OK:") {
+        let _ = Linux.kill(pid, SIGKILL) catch { std.os.Errno { .. } => 0i32 }
+        let _ = waitpid_blocking(pid) catch { Error { .. } => 0i32 }
+        fail proxy_err("test HTTP server failed: $trimmed")
+    }
+    let parts = trimmed[3..trimmed.len()].clone().split(":")
+    if parts.len() != 3 {
+        let _ = Linux.kill(pid, SIGKILL) catch { std.os.Errno { .. } => 0i32 }
+        let _ = waitpid_blocking(pid) catch { Error { .. } => 0i32 }
+        fail proxy_err("malformed test HTTP server ready line: $trimmed")
+    }
+    let srv_pid = std.num.parse_u64(parts[0]) catch { _ => fail proxy_err("bad srv pid") }
+    let srv_ticks = std.num.parse_u64(parts[1]) catch { _ => fail proxy_err("bad srv ticks") }
+    let srv_port = parse_port_u16(parts[2])?
+    (AnchorHandle { pid: srv_pid, start_ticks: srv_ticks }, srv_port)
+}

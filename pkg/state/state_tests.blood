@@ -21,6 +21,10 @@ priv fn sample_session(id: str, name: str, pid: u64, ticks: u64) -> SessionRecor
         cache_keys: ["shared/cargo"]
         cgroup_path: ""
         user: ""
+        network_mode: ""
+        proxy_pid: .None
+        proxy_start_ticks: .None
+        proxy_port: .None
     }
 }
 
@@ -64,6 +68,7 @@ test "layout paths and cache_key" {
     assert session_work_dir(layout, "demo-123456") == "/var/state/venesection/sessions/demo-123456/work"
     assert session_json_path(layout, "demo-123456") == "/var/state/venesection/sessions/demo-123456/session.json"
     assert session_sock_path(layout, "demo-123456") == "/var/state/venesection/sessions/demo-123456/anchor.sock"
+    assert session_proxy_sock_path(layout, "demo-123456") == "/var/state/venesection/sessions/demo-123456/proxy.sock"
     assert build_dir(layout, "deadbeef01234567") == "/var/cache/venesection/builds/deadbeef01234567"
     assert gc_root_path(layout, "deadbeef01234567") == "/var/cache/venesection/gc-roots/deadbeef01234567"
 
@@ -181,6 +186,31 @@ test "JSON round-trips for SessionRecord, CacheMeta, GcRootMeta" {
     assert legacy.id == "old-1"
     assert legacy.cgroup_path == ""
     assert legacy.user == ""
+    assert legacy.network_mode == ""
+    assert legacy.proxy_pid == .None
+    assert legacy.proxy_start_ticks == .None
+    assert legacy.proxy_port == .None
+    assert effective_network_mode(legacy) == "host"
+
+    let legacy_nonet = legacy.clone()
+    legacy_nonet.network = false
+    assert effective_network_mode(legacy_nonet) == "none"
+
+    let allow_rec = sample_session("allow-1", "allow", 500, 12345)
+    allow_rec.network = false
+    allow_rec.network_mode = "allowlist"
+    allow_rec.proxy_pid = .Some(777)
+    allow_rec.proxy_start_ticks = .Some(88888)
+    allow_rec.proxy_port = .Some(3128)
+    let allow_json = encode_session(allow_rec)
+    assert allow_json.contains("allowlist")
+    assert allow_json.contains("proxy_pid")
+    assert allow_json.contains("3128")
+    let allow_dec = decode_session(allow_json)?
+    assert effective_network_mode(allow_dec) == "allowlist"
+    assert allow_dec.proxy_pid == .Some(777)
+    assert allow_dec.proxy_start_ticks == .Some(88888)
+    assert allow_dec.proxy_port == .Some(3128)
 
     let cm = CacheMeta {
         key: "shared/cargo"

@@ -56,9 +56,23 @@ pub const S_IFLNK: u32 = 0o120000
 pub const S_IFSOCK: u32 = 0o140000
 
 pub const AF_UNIX: i32 = 1
+pub const AF_INET: i32 = 2
+pub const AF_INET6: i32 = 10
 pub const SOCK_STREAM: i32 = 1
+pub const SOCK_DGRAM: i32 = 2
 pub const SOCK_NONBLOCK: i32 = 2048
 pub const SOCK_CLOEXEC: i32 = 524288
+pub const SOL_SOCKET: i32 = 1
+pub const SO_REUSEADDR: i32 = 2
+pub const SHUT_WR: i32 = 1
+pub const SHUT_RDWR: i32 = 2
+pub const SIOCGIFFLAGS: u64 = 0x8913
+pub const SIOCSIFFLAGS: u64 = 0x8914
+pub const IFF_UP: i16 = 0x1
+pub const IFF_RUNNING: i16 = 0x40
+pub const GUEST_PROXY_PORT: u16 = 3128
+pub const POLLERR: i16 = 8
+pub const POLLHUP: i16 = 16
 
 pub const FICLONE: u64 = 0x40049409
 pub const EOPNOTSUPP: i32 = 95
@@ -159,6 +173,10 @@ pub shareable extern service Linux {
     fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32 fails { std.os.Errno } = "fcntl"
     fn flock(fd: i32, op: i32) -> i32 fails { std.os.Errno } = "flock"
     fn ioctl_fd(fd: i32, req: std.ffi.CULong, arg_fd: i32) -> i32 fails { std.os.Errno } = "ioctl"
+    fn ioctl_buf(fd: i32, req: std.ffi.CULong, @ptr mut arg: [u8]) -> i32 fails { std.os.Errno } = "ioctl"
+    fn setsockopt(fd: i32, level: i32, optname: i32, @ptr optval: [u8], optlen: u32) -> i32 fails { std.os.Errno } = "setsockopt"
+    fn getsockname(fd: i32, @ptr mut addr: [u8], @ptr mut addrlen: [u32]) -> i32 fails { std.os.Errno } = "getsockname"
+    fn shutdown(fd: i32, how: i32) -> i32 fails { std.os.Errno } = "shutdown"
     fn copy_file_range(
         fd_in: i32,
         off_in: Option<std.ffi.MutPtr<i64>>,

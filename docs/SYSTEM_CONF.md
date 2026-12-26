@@ -11,7 +11,7 @@ hostname = "myproj"             # optional: defaults to system.name (written to 
 shell = "/bin/bash"             # optional: defaults to "/bin/bash"
 workdir = "/work"               # optional: normalized absolute guest path, default "/work"
 user = "root"                   # optional: default guest user ("root", "nobody", "<name>", "<uid>", "<uid>:<gid>", or "<name>:<uid>:<gid>")
-network = true                  # optional: true = host netns + /etc/resolv.conf; false = CLONE_NEWNET
+network = true                  # optional: true|"host" (host netns), false|"none" (CLONE_NEWNET), or "allowlist" (CLONE_NEWNET + Pure-Blood HTTP/CONNECT proxy)
 gui = false                     # optional: true = Wayland socket + /dev/dri passthrough
 base = "linux-fhs"              # optional: default "linux-fhs"
 
@@ -52,6 +52,10 @@ ttl = "14d"                     # positive Ns / Nm / Nh / Nd / Nw or "forever"
 scope = "shared"                # "shared" (longest TTL wins across projects) or "project" (default)
 max_size = "2G"                 # optional LRU quota (B, K/KiB, M/MiB, G/GiB, T/TiB, KB/MB/GB/TB, or raw bytes; omitted = unlimited)
 
+# Optional outbound network allowlist (required & non-empty when system.network = "allowlist")
+# [network]
+# allow = ["github.com", "*.nixos.org", "registry.npmjs.org:443", "api.example.com:*"]
+
 # Optional resource limits enforced via rootless cgroups v2
 # (uses VENESECTION_CGROUP_ROOT if set, else systemd-run --user --scope)
 # [limits]
@@ -70,7 +74,8 @@ max_size = "2G"                 # optional LRU quota (B, K/KiB, M/MiB, G/GiB, T/
 ## Validation & Reproducibility Rules
 
 - **No silent drift:** `build`, `up`, and `run` refuse any `system.conf` lacking a 40-lowercase-hex `[nix].rev`, a `sha256-` `[nix].nar_hash`, or pins on any `[[flake]]` entry. Run `venesection lock` to update pins inline while preserving comments and formatting.
-- **Canonical `env_id`:** 16 lowercase hex chars from BLAKE3 over `(base, nix.rev, nix.nar_hash, sorted devtools, sorted flakes)`. Two projects with the same inputs share one `/nix/store` GC root (`0.98 ms` warm hit) while keeping isolated per-session `/etc/{hosts,passwd,group,profile}`. `[system].user` and `[limits]` do **not** affect `env_id`.
+- **Canonical `env_id`:** 16 lowercase hex chars from BLAKE3 over `(base, nix.rev, nix.nar_hash, sorted devtools, sorted flakes)`. Two projects with the same inputs share one `/nix/store` GC root (`0.98 ms` warm hit) while keeping isolated per-session `/etc/{hosts,passwd,group,profile}`. `[system].user`, `[system].network`, `[network]`, and `[limits]` do **not** affect `env_id`.
+- **Outbound network modes (`[system].network` + `[network].allow`):** Accepts legacy booleans (`true` = `"host"`, `false` = `"none"`) or explicit strings (`"host"`, `"none"`, `"allowlist"`). In `"allowlist"` mode, `[network].allow` must be non-empty; entries support exact hosts (`github.com`, defaulting to ports `80`/`443`), wildcard subdomains (`*.nixos.org`, matching subdomains only, never bare `nixos.org` or `evilnixos.org`), explicit ports (`registry.npmjs.org:443`), wildcard ports (`api.example.com:*`), and bracketed IPv6 (`[::1]:8443`). The guest runs inside an isolated `CLONE_NEWNET` namespace with only `lo` and a `127.0.0.1:3128` loopback bridge to the host-side pure-Blood HTTP/CONNECT proxy; `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`http_proxy`/`https_proxy` are exported automatically and private/loopback/link-local/metadata IPs are blocked unless explicitly named in `allow` (preventing DNS-rebinding SSRF).
 - **Non-root guest user (`[system].user` / `--user`):** Defaults to `"root"` (zero-overhead fast path). When a non-root user is selected (`uid != 0 || gid != 0`), Venesection ensures `/etc/passwd`, `/etc/group`, and `/home/<name>` exist in the session's ephemeral `overlayfs` `upper/` (using `O_NOFOLLOW`), then creates a nested `CLONE_NEWUSER` mapping `<uid> 0 1` and `<gid> 0 1` so tools that refuse UID 0 (Chromium, Playwright, `makepkg`) see a genuine non-root identity and cannot `mount()` on the rootfs while `/work` and host mounts remain seamlessly read/write. `[setup].on_create` hooks always run as `root` so setup commands retain full `/etc`/`/usr` privileges. `65535` (`overflowuid`) and IDs `> 2147483647` are rejected.
 - **Resource limits (`[limits]`):** When omitted, session creation uses the zero-overhead in-memory `spawn_anchor_direct` path. When set, Venesection enforces limits via direct delegated cgroup v2 (`VENESECTION_CGROUP_ROOT`) or `systemd-run --user --scope` and fails explicitly if neither backend or a requested controller is available.
 - **Reserved guest targets:** `workdir`, `cache.target`, and `mount.target` cannot equal `/`, `/proc`, `/dev`, `/sys`, `/nix`, `/nix/store`, `/tmp`, or `/run`, cannot sit under `/proc/`, `/dev/`, `/sys/`, or `/nix/store/`, and cannot overlap each other. Subpaths under `/tmp/*` and `/run/*` are allowed.

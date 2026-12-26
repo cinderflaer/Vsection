@@ -529,6 +529,15 @@ priv fn anchor_pid1_setup(session_dir: str, cfg: AnchorConfig) needs { Linux } f
         bind_mount_impl("/etc/resolv.conf", resolv_dst, false, true)?
     }
 
+    // 10b. Allowlist proxy mode: bring up isolated loopback `lo` and bind-mount host proxy socket
+    //      into /run/venesection-proxy.sock (guest stays inside CLONE_NEWNET with zero direct egress).
+    if !cfg.proxy_sock_host.is_empty() {
+        bring_up_loopback()?
+        let proxy_dst = std.path.join(merged, "run/venesection-proxy.sock")
+        touch_file(proxy_dst)?
+        bind_mount_impl(cfg.proxy_sock_host, proxy_dst, false, false)?
+    }
+
     // 11. Mount /proc for the new PID namespace BEFORE pivot_root/umount2 so the kernel's
     //     unprivileged fs_fully_visible(proc) check sees the parent's unmasked /proc.
     let proc_dst = std.path.join(merged, "proc")
@@ -552,8 +561,8 @@ priv fn anchor_pid1_setup(session_dir: str, cfg: AnchorConfig) needs { Linux } f
     }
 }
 
-priv fn anchor_control_loop(sock_fd: i32) needs { Linux } {
-    let pfd = Vec.filled<u8>(8, 0u8)
+priv fn anchor_control_loop(sock_fd: i32, proxy_tcp_fd: i32) needs { Linux } {
+    let pfd = Vec.filled<u8>(16, 0u8)
     let st = Vec.filled<i32>(1, 0)
     let req_buf = Vec.filled<u8>(64, 0u8)
     let req_len = req_buf.len()
@@ -573,10 +582,17 @@ priv fn anchor_control_loop(sock_fd: i32) needs { Linux } {
             }
         }
 
+        let nfds: u64 = 1
         put_i32_le(mut pfd, 0, sock_fd)
         put_i16_le(mut pfd, 4, POLLIN)
         put_i16_le(mut pfd, 6, 0)
-        let ready = try Linux.poll(mut pfd, std.ffi.CNfds.from_u64(1), 250)
+        if proxy_tcp_fd >= 0 {
+            put_i32_le(mut pfd, 8, proxy_tcp_fd)
+            put_i16_le(mut pfd, 12, POLLIN)
+            put_i16_le(mut pfd, 14, 0)
+            nfds = 2
+        }
+        let ready = try Linux.poll(mut pfd, std.ffi.CNfds.from_u64(nfds), 250)
         if ready is .Ok(n) {
             if n <= 0 {
                 continue
@@ -585,27 +601,51 @@ priv fn anchor_control_loop(sock_fd: i32) needs { Linux } {
             continue
         }
 
-        let conn_res = try Linux.accept(sock_fd, .None, .None)
-        if conn_res is .Ok(conn) {
-            if conn >= 0 {
-                let got_res = try Linux.read(conn, mut req_buf, std.ffi.CSize.from_u64(req_len))
-                if got_res is .Ok(got_sz) {
-                    let got = std.ffi.CSsize.to_i64(got_sz)
-                    if got > 0 {
-                        let cmd_res = try std.text.from_utf8_slice(req_buf[0..got.to_u64()])
-                        if cmd_res is .Ok(cmd) {
-                            if cmd.starts_with("PING") {
-                                let _ = try_write_all_fd(conn, pong)
-                            } else if cmd.starts_with("SHUTDOWN") {
-                                let _ = try_write_all_fd(conn, ok_msg)
-                                close_quiet(conn)
-                                close_quiet(sock_fd)
-                                Linux.exit_raw(0)
+        let sock_rev = read_u16_le(pfd, 6).to_i16()
+        if (sock_rev & POLLIN) != 0 {
+            let conn_res = try Linux.accept(sock_fd, .None, .None)
+            if conn_res is .Ok(conn) {
+                if conn >= 0 {
+                    let got_res = try Linux.read(conn, mut req_buf, std.ffi.CSize.from_u64(req_len))
+                    if got_res is .Ok(got_sz) {
+                        let got = std.ffi.CSsize.to_i64(got_sz)
+                        if got > 0 {
+                            let cmd_res = try std.text.from_utf8_slice(req_buf[0..got.to_u64()])
+                            if cmd_res is .Ok(cmd) {
+                                if cmd.starts_with("PING") {
+                                    let _ = try_write_all_fd(conn, pong)
+                                } else if cmd.starts_with("SHUTDOWN") {
+                                    let _ = try_write_all_fd(conn, ok_msg)
+                                    close_quiet(conn)
+                                    close_quiet(proxy_tcp_fd)
+                                    close_quiet(sock_fd)
+                                    Linux.exit_raw(0)
+                                }
                             }
                         }
                     }
+                    close_quiet(conn)
                 }
-                close_quiet(conn)
+            }
+        }
+
+        if proxy_tcp_fd >= 0 {
+            let proxy_rev = read_u16_le(pfd, 14).to_i16()
+            if (proxy_rev & POLLIN) != 0 {
+                let pconn_res = try Linux.accept(proxy_tcp_fd, .None, .None)
+                if pconn_res is .Ok(pconn) {
+                    if pconn >= 0 {
+                        let bpid = Linux.fork() catch { std.os.Errno { .. } => -1i32 }
+                        if bpid == 0 {
+                            close_quiet(sock_fd)
+                            close_quiet(proxy_tcp_fd)
+                            bridge_guest_conn_to_proxy(pconn, "/run/venesection-proxy.sock")
+                            Linux.exit_raw(0)
+                        } else {
+                            close_quiet(pconn)
+                        }
+                    }
+                }
             }
         }
     }
@@ -731,9 +771,25 @@ priv fn run_anchor_main_inner(session_dir: str, config: AnchorConfig, ready_fd: 
             close_quiet(sock_fd)
             Linux.exit_raw(1)
         }
+        let proxy_tcp_fd: i32 = -1
+        if !config.proxy_sock_host.is_empty() {
+            let bind_res = try bind_loopback_tcp(GUEST_PROXY_PORT)
+            match bind_res {
+                .Ok((pfd, _)) => {
+                    proxy_tcp_fd = pfd
+                }
+                .Err(err) => {
+                    let err_msg = err.msg
+                    let _ = try_write_all_fd(inner_fds[1], std.bytes.of_str("ERR:$err_msg"))
+                    close_quiet(inner_fds[1])
+                    close_quiet(sock_fd)
+                    Linux.exit_raw(1)
+                }
+            }
+        }
         let _ = try_write_all_fd(inner_fds[1], std.bytes.of_str("OK"))
         close_quiet(inner_fds[1])
-        anchor_control_loop(sock_fd)
+        anchor_control_loop(sock_fd, proxy_tcp_fd)
         Linux.exit_raw(0)
         return 0
     }

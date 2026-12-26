@@ -56,6 +56,9 @@ Package {
             "fcntl"
             "flock"
             "ioctl"
+            "setsockopt"
+            "getsockname"
+            "shutdown"
             "copy_file_range"
         ]
         common: Link {

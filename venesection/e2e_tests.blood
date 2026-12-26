@@ -135,6 +135,10 @@ test "guest env sanitization removes host BASH_ENV and applies custom env" {
             cache_keys: []
             cgroup_path: ""
             user: ""
+            network_mode: ""
+            proxy_pid: .None
+            proxy_start_ticks: .None
+            proxy_port: .None
         }
         let env = build_guest_env(rec, conf.default_root_user())
         assert env.contains("HOME=/root")
@@ -147,7 +151,21 @@ test "guest env sanitization removes host BASH_ENV and applies custom env" {
         assert env.contains("MY_VAR=hello")
         for e in env {
             assert !e.starts_with("BASH_ENV=")
+            assert !e.starts_with("HTTP_PROXY=")
         }
+
+        let allow_rec = rec.clone()
+        allow_rec.network = false
+        allow_rec.network_mode = "allowlist"
+        allow_rec.proxy_port = .Some(3128)
+        let allow_env = build_guest_env(allow_rec, conf.default_root_user())
+        assert allow_env.contains("HTTP_PROXY=http://127.0.0.1:3128")
+        assert allow_env.contains("HTTPS_PROXY=http://127.0.0.1:3128")
+        assert allow_env.contains("ALL_PROXY=http://127.0.0.1:3128")
+        assert allow_env.contains("http_proxy=http://127.0.0.1:3128")
+        assert allow_env.contains("https_proxy=http://127.0.0.1:3128")
+        assert allow_env.contains("NO_PROXY=localhost,127.0.0.1")
+        assert allow_env.contains("no_proxy=localhost,127.0.0.1")
 
         let dev_user = conf.parse_user_spec("dev")?
         let dev_env = build_guest_env(rec, dev_user)
@@ -1154,5 +1172,185 @@ test "live e2e full suite against release binary" {
         let down_snap = run_bin(bin, ["down", "sess_snap"], work_proj, env)
         assert_cmd_ok("down sess_snap", down_snap)
         assert !(std.sys.Fs.exists(std.path.join(state_dir, "sessions/sess_snap")) catch { std.sys.IoError { .. } => true })
+    }
+}
+
+test "cli parses --network and --allow-host and rejects conflicts" {
+    let c1 = parse_args(["up", "--network", "allowlist", "--allow-host", "github.com,*.nixos.org"])?
+    match c1 {
+        .Up { opts } => {
+            assert opts.network_mode == .Some("allowlist")
+            assert opts.allow_hosts.len() == 2
+            assert opts.allow_hosts[0] == "github.com"
+            assert opts.allow_hosts[1] == "*.nixos.org"
+        }
+        _ => assert false
+    }
+
+    // --allow-host alone implies allowlist mode
+    let c2 = parse_args(["run", "--allow-host", "127.0.0.1:8080", "--", "true"])?
+    match c2 {
+        .Run { opts } => {
+            assert opts.up.network_mode == .Some("allowlist")
+            assert opts.up.allow_hosts.len() == 1
+            assert opts.up.allow_hosts[0] == "127.0.0.1:8080"
+        }
+        _ => assert false
+    }
+
+    // Repeatable --allow-host
+    let c3 = parse_args(["up", "--allow-host", "a.example", "--allow-host", "b.example:443"])?
+    match c3 {
+        .Up { opts } => {
+            assert opts.allow_hosts.len() == 2
+        }
+        _ => assert false
+    }
+
+    // Conflicts must error cleanly
+    assert (try parse_args(["up", "--no-net", "--network", "allowlist"])).is_err()
+    assert (try parse_args(["up", "--no-net", "--allow-host", "github.com"])).is_err()
+    assert (try parse_args(["up", "--network", "host", "--allow-host", "github.com"])).is_err()
+    assert (try parse_args(["up", "--network", "none", "--allow-host", "github.com"])).is_err()
+    assert (try parse_args(["up", "--network", "bogus"])).is_err()
+    assert (try parse_args(["up", "--allow-host", "github.com:0"])).is_err()
+}
+
+test "live E2E network allowlist proxy enforces isolation, HTTP/CONNECT allow/deny, and cleanup" {
+    assert version_text().starts_with("venesection ")
+    provide { std.sys.Host, linux_ns.Linux } {
+        let bin_opt = find_release_binary()
+        let .Some(bin) = bin_opt else {
+            return
+        }
+
+        let (srv_a, port_a) = linux_ns.spawn_test_http_server("ALLOWED_OK")?
+        defer linux_ns.stop_proxy(srv_a.pid, srv_a.start_ticks)
+        let (srv_b, port_b) = linux_ns.spawn_test_http_server("BLOCKED_NO")?
+        defer linux_ns.stop_proxy(srv_b.pid, srv_b.start_ticks)
+
+        let root = "/tmp/venesection-e2e-netallow-${std.sys.Process.pid()}-${std.time.wall_ns()}"
+        std.sys.Fs.make_dir_all(root) catch { std.sys.IoError { .. } => assert false }
+        defer {
+            rollback_wipe_dir(root)
+        }
+        let state_dir = std.path.join(root, "state")
+        let cache_dir = std.path.join(root, "cache")
+        let home_dir = std.path.join(root, "home")
+        let work_proj = std.path.join(root, "proj")
+        std.sys.Fs.make_dir_all(state_dir) catch { std.sys.IoError { .. } => assert false }
+        std.sys.Fs.make_dir_all(cache_dir) catch { std.sys.IoError { .. } => assert false }
+        std.sys.Fs.make_dir_all(home_dir) catch { std.sys.IoError { .. } => assert false }
+        std.sys.Fs.make_dir_all(work_proj) catch { std.sys.IoError { .. } => assert false }
+        let env = build_test_env(state_dir, cache_dir, home_dir)
+
+        let init_res = run_bin(bin, ["init", "--name", "netallow", "--packages", "curl", std.path.join(work_proj, "system.conf")], work_proj, env)
+        assert_cmd_ok("init netallow", init_res)
+        let conf_path = std.path.join(work_proj, "system.conf")
+        let base_conf = read_file_str(conf_path)
+        let allow_conf = base_conf.replace("network = true", "network = \"allowlist\"")
+        allow_conf.push("\n[network]\nallow = [\"127.0.0.1:$port_a\"]\n")
+        write_file_str(conf_path, allow_conf)
+
+        let up_res = run_bin(bin, ["up", "--name", "sess_allow"], work_proj, env)
+        assert_cmd_ok("up sess_allow", up_res)
+        defer {
+            let _ = run_bin(bin, ["down", "sess_allow"], work_proj, env)
+        }
+
+        // Verify session.json recorded proxy_pid and proxy_start_ticks.
+        let sjson_path = std.path.join(state_dir, "sessions/sess_allow/session.json")
+        let rec = state.decode_session(read_file_str(sjson_path)) catch {
+            state.Error { .. } => {
+                assert false
+                return
+            }
+        }
+        assert state.effective_network_mode(rec) == "allowlist"
+        assert !rec.network
+        let .Some(proxy_pid) = rec.proxy_pid else {
+            assert false
+            return
+        }
+        let .Some(proxy_ticks) = rec.proxy_start_ticks else {
+            assert false
+            return
+        }
+        assert linux_ns.is_anchor_alive(proxy_pid, proxy_ticks)
+
+        // 1. Only loopback interface exists inside CLONE_NEWNET.
+        let netdev = run_bin(
+            bin,
+            ["exec", "sess_allow", "--", "sh", "-c", "awk -F: 'NR>2 {gsub(/ /,\"\",$1); print $1}' /proc/net/dev"],
+            work_proj,
+            env,
+        )
+        assert_cmd_ok("check /proc/net/dev", netdev)
+        assert netdev.stdout.trim() == "lo"
+
+        // 2. Direct connection bypassing proxy FAILS (kernel CLONE_NEWNET isolation).
+        let direct_bypass = run_bin(
+            bin,
+            ["exec", "sess_allow", "--", "curl", "--noproxy", "*", "-sS", "--max-time", "2", "http://127.0.0.1:$port_a/hello"],
+            work_proj,
+            env,
+        )
+        assert exit_code_of(direct_bypass) != 0
+
+        // 3. Proxied HTTP request to allowlisted port_a returns ALLOWED_OK.
+        let ok_http = run_bin(
+            bin,
+            ["exec", "sess_allow", "--", "curl", "-sS", "--proxy", "http://127.0.0.1:3128", "--noproxy", "", "http://127.0.0.1:$port_a/hello"],
+            work_proj,
+            env,
+        )
+        assert_cmd_ok("proxied HTTP allow", ok_http)
+        assert ok_http.stdout.trim() == "ALLOWED_OK"
+
+        // 4. Proxied HTTP request to non-allowlisted port_b returns HTTP 403.
+        let deny_http = run_bin(
+            bin,
+            ["exec", "sess_allow", "--", "curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "--proxy", "http://127.0.0.1:3128", "--noproxy", "", "http://127.0.0.1:$port_b/hello"],
+            work_proj,
+            env,
+        )
+        assert_cmd_ok("proxied HTTP deny", deny_http)
+        assert deny_http.stdout.trim() == "403"
+
+        // 5. Proxied CONNECT tunnel to allowlisted port_a succeeds (200 Connection Established)
+        //    and CONNECT to non-allowlisted port_b returns 403.
+        let connect_ok = run_bin(
+            bin,
+            ["exec", "sess_allow", "--", "curl", "-sS", "--proxytunnel", "--proxy", "http://127.0.0.1:3128", "--noproxy", "", "http://127.0.0.1:$port_a/hello"],
+            work_proj,
+            env,
+        )
+        assert_cmd_ok("proxied CONNECT allow", connect_ok)
+        assert connect_ok.stdout.trim() == "ALLOWED_OK"
+
+        let connect_deny = run_bin(
+            bin,
+            ["exec", "sess_allow", "--", "sh", "-c", "curl -sS -o /dev/null -w '%{http_code}' --proxytunnel --proxy http://127.0.0.1:3128 --noproxy '' http://127.0.0.1:$port_b/ 2>&1 || true"],
+            work_proj,
+            env,
+        )
+        assert_cmd_ok("proxied CONNECT deny", connect_deny)
+        assert connect_deny.stdout.contains("403")
+
+        // 6. Test `venesection run --allow-host 127.0.0.1:<port_a>` CLI flag.
+        let run_ok = run_bin(
+            bin,
+            ["run", "--allow-host", "127.0.0.1:$port_a", "--", "curl", "-sS", "--proxy", "http://127.0.0.1:3128", "--noproxy", "", "http://127.0.0.1:$port_a/hello"],
+            work_proj,
+            env,
+        )
+        assert_cmd_ok("run --allow-host", run_ok)
+        assert run_ok.stdout.trim() == "ALLOWED_OK"
+
+        // 7. `venesection down` kills BOTH anchor AND host proxy process cleanly.
+        let down_res = run_bin(bin, ["down", "sess_allow"], work_proj, env)
+        assert_cmd_ok("down sess_allow", down_res)
+        assert !linux_ns.is_anchor_alive(rec.anchor_pid, rec.anchor_start_ticks)
+        assert !linux_ns.is_anchor_alive(proxy_pid, proxy_ticks)
     }
 }

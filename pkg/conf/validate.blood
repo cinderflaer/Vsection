@@ -672,3 +672,267 @@ pub fn parse_user_spec(raw: str) -> UserSpec fails { Error } {
 
     fail v_err("invalid user spec '$raw' (expected name, uid, uid:gid, or name:uid:gid)")
 }
+
+@derive(std.Eq, std.Show)
+priv struct ParsedAllowRule {
+    pub host_pattern: str
+    pub is_wildcard: bool
+    pub port: u16
+    pub any_port: bool
+    pub has_explicit_port: bool
+}
+
+priv fn to_lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+priv fn strip_single_trailing_dot(s: str) -> str {
+    if s.len() > 1 && s.byte(s.len() - 1) == '.' {
+        s[0..(s.len() - 1)].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn is_valid_allow_host_chars(host: str, is_ipv6: bool) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false
+    }
+    if is_ipv6 {
+        for i in 0..host.len() {
+            let b = host.byte(i)
+            let ok = (b >= '0' && b <= '9')
+                || (b >= 'a' && b <= 'f')
+                || b == ':'
+                || b == '.'
+            if !ok {
+                return false
+            }
+        }
+        return host.contains(":")
+    }
+    if host.byte(0) == '.' || host.byte(0) == '-' {
+        return false
+    }
+    if host.byte(host.len() - 1) == '-' {
+        return false
+    }
+    let prev_dot = false
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if b == '.' {
+            if prev_dot {
+                return false
+            }
+            prev_dot = true
+            continue
+        }
+        prev_dot = false
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_allow_port(raw_port: str, full: str) -> (u16, bool) fails { Error } {
+    if raw_port == "*" {
+        return (0, true)
+    }
+    if !is_ascii_digits(raw_port) {
+        fail v_err("invalid port '$raw_port' in network.allow entry '$full'")
+    }
+    let n = std.num.parse_u64(raw_port) catch {
+        _ => fail v_err("port overflow in network.allow entry '$full'")
+    }
+    if n == 0 || n > 65535 {
+        fail v_err("port must be in 1..65535 in network.allow entry '$full'")
+    }
+    (n.to_u16(), false)
+}
+
+priv fn parse_allow_rule(raw: str) -> ParsedAllowRule fails { Error } {
+    if raw.is_empty() {
+        fail v_err("network.allow entry must not be empty")
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == 0 || b == ' ' || b == '\t' || b == '\n' || b == '\r'
+            || b == '/' || b == '?' || b == '#' || b == '@' || b == '\\' {
+            fail v_err("invalid character in network.allow entry '$raw'")
+        }
+    }
+
+    let host_part = ""
+    let port: u16 = 0
+    let any_port = false
+    let has_explicit_port = false
+    let is_ipv6 = false
+
+    if raw.starts_with("[") {
+        let close_idx = raw.find("]") catch {
+            NotFound => fail v_err("unclosed '[' in network.allow entry '$raw'")
+        }
+        let inner = raw[1..close_idx].clone()
+        if inner.is_empty() {
+            fail v_err("empty IPv6 literal in network.allow entry '$raw'")
+        }
+        host_part = to_lower_ascii(inner)
+        is_ipv6 = true
+        let rest = raw[(close_idx + 1)..raw.len()]
+        if !rest.is_empty() {
+            if !rest.starts_with(":") {
+                fail v_err("expected ':port' after ']' in network.allow entry '$raw'")
+            }
+            let port_str = rest[1..rest.len()]
+            let (p, ap) = parse_allow_port(port_str, raw)?
+            port = p
+            any_port = ap
+            has_explicit_port = true
+        }
+    } else {
+        // Count colons to distinguish host:port from bare IPv6 literal.
+        let colon_count: u64 = 0
+        let last_colon: u64 = 0
+        for i in 0..raw.len() {
+            if raw.byte(i) == ':' {
+                colon_count += 1
+                last_colon = i
+            }
+        }
+        if colon_count == 1 {
+            let h = raw[0..last_colon].clone()
+            let port_str = raw[(last_colon + 1)..raw.len()].clone()
+            let (p, ap) = parse_allow_port(port_str, raw)?
+            host_part = to_lower_ascii(h)
+            port = p
+            any_port = ap
+            has_explicit_port = true
+        } else if colon_count == 0 {
+            host_part = to_lower_ascii(raw)
+        } else {
+            // Bare IPv6 literal without brackets
+            host_part = to_lower_ascii(raw)
+            is_ipv6 = true
+        }
+    }
+
+    let is_wildcard = false
+    if host_part.starts_with("*.") {
+        if is_ipv6 {
+            fail v_err("wildcard not allowed on IPv6 literal in network.allow entry '$raw'")
+        }
+        is_wildcard = true
+        host_part = host_part[2..host_part.len()].clone()
+    } else if host_part.contains("*") {
+        fail v_err("wildcard '*' is only allowed as leading '*.' subdomain prefix in '$raw'")
+    }
+
+    if !is_ipv6 {
+        host_part = strip_single_trailing_dot(host_part)
+    }
+
+    if !is_valid_allow_host_chars(host_part, is_ipv6) {
+        fail v_err("invalid hostname '$host_part' in network.allow entry '$raw'")
+    }
+
+    ParsedAllowRule {
+        host_pattern: host_part
+        is_wildcard: is_wildcard
+        port: port
+        any_port: any_port
+        has_explicit_port: has_explicit_port
+    }
+}
+
+pub fn validate_allow_entry(raw: str) fails { Error } {
+    let _ = parse_allow_rule(raw)?
+}
+
+priv fn normalize_query_host(host: str) -> str {
+    let trimmed = host.trim()
+    let unwrapped = if trimmed.starts_with("[") && trimmed.ends_with("]") && trimmed.len() >= 2 {
+        trimmed[1..(trimmed.len() - 1)].clone()
+    } else {
+        trimmed
+    }
+    let lower = to_lower_ascii(unwrapped)
+    strip_single_trailing_dot(lower)
+}
+
+priv fn rule_matches_port(rule: ParsedAllowRule, port: u16) -> bool {
+    if port == 0 {
+        return false
+    }
+    if rule.any_port {
+        return true
+    }
+    if rule.has_explicit_port {
+        return port == rule.port
+    }
+    port == 80 || port == 443
+}
+
+priv fn rule_matches_host(rule: ParsedAllowRule, norm_host: str) -> bool {
+    if rule.is_wildcard {
+        let suf = rule.host_pattern
+        if norm_host.len() <= suf.len() + 1 {
+            return false
+        }
+        if !norm_host.ends_with(suf) {
+            return false
+        }
+        let dot_idx = norm_host.len() - suf.len() - 1
+        norm_host.byte(dot_idx) == '.'
+    } else {
+        norm_host == rule.host_pattern
+    }
+}
+
+pub fn host_matches_allowlist(allow: Vec<str>, host: str, port: u16) -> bool {
+    let norm_host = normalize_query_host(host)
+    if norm_host.is_empty() || port == 0 {
+        return false
+    }
+    for entry in allow {
+        let rule_res = try parse_allow_rule(entry)
+        if rule_res is .Ok(rule) {
+            if rule_matches_port(rule, port) && rule_matches_host(rule, norm_host) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Returns true only when an exact (non-wildcard) rule explicitly names `host` and matches `port`.
+/// Used by the allowlist proxy to permit loopback/private IP destinations only when explicitly configured.
+pub fn is_explicit_host_rule(allow: Vec<str>, host: str, port: u16) -> bool {
+    let norm_host = normalize_query_host(host)
+    if norm_host.is_empty() || port == 0 {
+        return false
+    }
+    for entry in allow {
+        let rule_res = try parse_allow_rule(entry)
+        if rule_res is .Ok(rule) {
+            if !rule.is_wildcard && rule_matches_port(rule, port) && rule_matches_host(rule, norm_host) {
+                return true
+            }
+        }
+    }
+    false
+}

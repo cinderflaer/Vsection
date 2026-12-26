@@ -28,6 +28,8 @@ pub struct UpOptions {
     pub clone_url: Option<str>
     pub copy_path: Option<str>
     pub no_net: bool
+    pub network_mode: Option<str>
+    pub allow_hosts: Vec<str>
     pub gui: bool
     pub user: Option<str>
     pub keep_on_fail: bool
@@ -128,6 +130,7 @@ pub fn usage_text() -> str {
     out.push("  build [-c FILE]                                Build and cache reproducible FHS rootfs\n")
     out.push("  up [-c FILE] [--name NAME] [--with P]          Spawn disposable session (or scratch mode)\n")
     out.push("     [--clone URL] [--copy PATH] [--no-net]\n")
+    out.push("     [--network host|none|allowlist] [--allow-host HOST[:PORT]]\n")
     out.push("     [--gui] [--user SPEC] [--keep-on-fail] [--print-path]\n")
     out.push("     [--memory-max SIZE] [--pids-max N] [--cpu-quota Q]\n")
     out.push("  enter [SESSION] [--user SPEC]                  Interactive login shell (aliases: login, shell)\n")
@@ -144,7 +147,8 @@ pub fn usage_text() -> str {
     out.push("  snapshot rm [SESSION] <NAME>                   Remove a snapshot\n")
     out.push("  reset [SESSION] <NAME>                         Rollback session to snapshot (restarts anchor)\n")
     out.push("  run [-c FILE] [--with P] [--clone URL]         One-shot: up -> enter/exec -> guaranteed down\n")
-    out.push("      [--copy PATH] [--no-net] [--gui] [--user SPEC]\n")
+    out.push("      [--copy PATH] [--no-net] [--network MODE] [--allow-host H]\n")
+    out.push("      [--gui] [--user SPEC]\n")
     out.push("      [--memory-max SIZE] [--pids-max N] [--cpu-quota Q] [-- <CMD...>]\n")
     out.push("  cache ls [--json]                              List persistent caches and build GC roots\n")
     out.push("  cache prune [--dry-run]                        Remove expired caches and GC roots\n")
@@ -244,6 +248,8 @@ priv fn parse_up_or_run(args: Vec<str>, is_run: bool) -> Command fails { CliErro
         clone_url: .None
         copy_path: .None
         no_net: false
+        network_mode: .None
+        allow_hosts: []
         gui: false
         user: .None
         keep_on_fail: false
@@ -287,6 +293,29 @@ priv fn parse_up_or_run(args: Vec<str>, is_run: bool) -> Command fails { CliErro
             opts.copy_path = .Some(require_value(args, i, "--copy")?)
         } else if a == "--no-net" {
             opts.no_net = true
+        } else if a == "--network" {
+            i += 1
+            let v = require_value(args, i, "--network")?
+            if v != "host" && v != "none" && v != "allowlist" {
+                fail usage_err("invalid --network value '$v' (expected host, none, or allowlist)")
+            }
+            opts.network_mode = .Some(v)
+        } else if a == "--allow-host" {
+            i += 1
+            let v = require_value(args, i, "--allow-host")?
+            let parts = v.split(",")
+            for p in parts {
+                let trimmed = p.trim()
+                if trimmed.is_empty() {
+                    fail usage_err("empty host entry in --allow-host")
+                }
+                conf.validate_allow_entry(trimmed) catch {
+                    e => fail usage_err(e.msg)
+                }
+                if !opts.allow_hosts.contains(trimmed) {
+                    opts.allow_hosts.push(trimmed)
+                }
+            }
         } else if a == "--gui" {
             opts.gui = true
         } else if a == "--user" || a == "-u" {
@@ -327,6 +356,25 @@ priv fn parse_up_or_run(args: Vec<str>, is_run: bool) -> Command fails { CliErro
             fail usage_err("unknown argument for $label: $a")
         }
         i += 1
+    }
+    if opts.no_net {
+        if opts.network_mode is .Some(m) {
+            if m != "none" {
+                fail usage_err("cannot combine --no-net with --network $m")
+            }
+        }
+        if !opts.allow_hosts.is_empty() {
+            fail usage_err("cannot combine --no-net with --allow-host")
+        }
+    }
+    if !opts.allow_hosts.is_empty() {
+        if opts.network_mode is .Some(m) {
+            if m != "allowlist" {
+                fail usage_err("cannot combine --allow-host with --network $m")
+            }
+        } else {
+            opts.network_mode = .Some("allowlist")
+        }
     }
     if is_run {
         .Run { opts: RunOptions { up: opts, cmd: cmd } }

@@ -36,7 +36,9 @@
 | `--with <pkg1,pkg2>` | `up`, `run` | Append extra `nixpkgs` attributes to the session's rootfs closure |
 | `--clone <URL>` | `up`, `run` | `git clone <URL>` directly into disposable `<session>/work` before starting |
 | `--copy <PATH>` | `up`, `run` | Copy local file or directory into disposable `<session>/work` (Btrfs `FICLONE` CoW reflink; host original untouched; preserves symlinks & executable bits) |
-| `--no-net` | `up`, `run` | Isolate network namespace (`CLONE_NEWNET`, loopback-only) |
+| `--no-net` | `up`, `run` | Isolate network namespace (`CLONE_NEWNET`, loopback-only; alias for `--network none`) |
+| `--network <MODE>` | `up`, `run` | Set network mode: `host`, `none`, or `allowlist` (conflicts with `--no-net` unless `none`) |
+| `--allow-host <HOST[:PORT]>` | `up`, `run` | Allow outbound host/port through the pure-Blood proxy (repeatable or comma-separated; implies `--network allowlist`) |
 | `--gui` | `up`, `run` | Bind-mount host Wayland socket (`$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY` → `/run/venesection-wayland`) and `/dev/dri` if present |
 | `-u`, `--user <SPEC>` | `up`, `run`, `exec`, `enter` | Run as a non-root guest user via nested user namespace (`root`, `nobody`, `<name>`, `<uid>`, `<uid>:<gid>`, or `<name>:<uid>:<gid>`; rejects `65535`). On `up`/`run`, overrides `[system].user`; on `exec`/`enter`, overrides the session's default user for that invocation only |
 | `--memory-max <SIZE>` | `up`, `run` | Cap session memory via rootless cgroups v2 (e.g. `256M`, `2G`, `512MB`, raw bytes) |

@@ -217,6 +217,31 @@ pub fn resolve_config_for_session(
     }
     if opts.no_net {
         cfg.network = false
+        cfg.network_mode = "none"
+    }
+    if opts.network_mode is .Some(m) {
+        if m == "host" {
+            cfg.network = true
+            cfg.network_mode = "host"
+        } else if m == "none" {
+            cfg.network = false
+            cfg.network_mode = "none"
+        } else if m == "allowlist" {
+            cfg.network = false
+            cfg.network_mode = "allowlist"
+        }
+    }
+    if !opts.allow_hosts.is_empty() {
+        for h in opts.allow_hosts {
+            if !cfg.network_allow.contains(h) {
+                cfg.network_allow.push(h.clone())
+            }
+        }
+        cfg.network = false
+        cfg.network_mode = "allowlist"
+    }
+    if cfg.network_mode == "allowlist" && cfg.network_allow.is_empty() {
+        fail cli_err("network = \"allowlist\" requires at least one entry in [network].allow or --allow-host")
     }
     if opts.gui {
         cfg.gui = true
@@ -303,6 +328,25 @@ pub fn build_guest_env(rec: state.SessionRecord, user: conf.UserSpec) -> Vec<str
         vals.push("/run")
     }
 
+    if state.effective_network_mode(rec) == "allowlist" {
+        let port = rec.proxy_port ?? linux_ns.GUEST_PROXY_PORT
+        let proxy_url = "http://127.0.0.1:$port"
+        keys.push("HTTP_PROXY")
+        vals.push(proxy_url.clone())
+        keys.push("HTTPS_PROXY")
+        vals.push(proxy_url.clone())
+        keys.push("ALL_PROXY")
+        vals.push(proxy_url.clone())
+        keys.push("http_proxy")
+        vals.push(proxy_url.clone())
+        keys.push("https_proxy")
+        vals.push(proxy_url)
+        keys.push("NO_PROXY")
+        vals.push("localhost,127.0.0.1")
+        keys.push("no_proxy")
+        vals.push("localhost,127.0.0.1")
+    }
+
     let n = if rec.env_keys.len() < rec.env_vals.len() {
         rec.env_keys.len()
     } else {
@@ -353,6 +397,11 @@ pub fn destroy_session_by_record(
     let sock_path = state.session_sock_path(layout, rec.id)
     linux_ns.stop_anchor(sock_path, rec.anchor_pid, rec.anchor_start_ticks) catch {
         e => fail cli_err("failed to stop anchor for '${rec.id}': ${e.msg}")
+    }
+    if rec.proxy_pid is .Some(ppid) {
+        if rec.proxy_start_ticks is .Some(pticks) {
+            linux_ns.stop_proxy(ppid, pticks)
+        }
     }
     if !rec.cgroup_path.is_empty() {
         linux_ns.remove_cgroup_best_effort(rec.cgroup_path)
@@ -430,6 +479,8 @@ pub struct PersistedAnchorState {
     pub pids_max: Option<u64>
     pub cpu_quota_us: Option<u64>
     pub cpu_period_us: Option<u64>
+    @std.Json(omit_empty)
+    pub network_allow: Vec<str>
 }
 
 priv fn cgroup_limits_of(p: PersistedAnchorState) -> linux_ns.CgroupLimits {
@@ -651,10 +702,35 @@ pub fn create_session(
         .None
     }
 
-    // 8. Spawn the namespace anchor.
+    // 8. If network = "allowlist", start the host-side Pure-Blood allowlist proxy BEFORE the anchor
+    //    so its Unix socket exists to bind-mount into guest /run/venesection-proxy.sock.
+    let proxy_sock_host = ""
+    let proxy_pid: Option<u64> = .None
+    let proxy_start_ticks: Option<u64> = .None
+    let proxy_port: Option<u16> = .None
+    if cfg.network_mode == "allowlist" {
+        let psock = state.session_proxy_sock_path(layout, session_id)
+        let ph = linux_ns.spawn_allowlist_proxy(psock, cfg.network_allow) catch {
+            e => {
+                rollback_wipe_dir(sdir)
+                fail cli_err("failed to start allowlist proxy: ${e.msg}")
+            }
+        }
+        proxy_sock_host = psock
+        proxy_pid = .Some(ph.pid)
+        proxy_start_ticks = .Some(ph.start_ticks)
+        proxy_port = .Some(linux_ns.GUEST_PROXY_PORT)
+    }
+
+    // 9. Spawn the namespace anchor.
     //    When no [limits] are set, keep the zero-overhead in-memory spawn_anchor_direct fast path.
     let user_spec = conf.parse_user_spec(cfg.user) catch {
         e => {
+            if proxy_pid is .Some(ppid) {
+                if proxy_start_ticks is .Some(pticks) {
+                    linux_ns.stop_proxy(ppid, pticks)
+                }
+            }
             rollback_wipe_dir(sdir)
             fail cli_err("invalid system.user '${cfg.user}': ${e.msg}")
         }
@@ -676,6 +752,7 @@ pub fn create_session(
         user_gid: user_spec.gid
         user_home: user_spec.home.clone()
         replay_whiteouts: []
+        proxy_sock_host: proxy_sock_host
     }
 
     let cg_limits = linux_ns.CgroupLimits {
@@ -690,18 +767,29 @@ pub fn create_session(
         pids_max: cfg.limits.pids_max
         cpu_quota_us: cfg.limits.cpu_quota_us
         cpu_period_us: cfg.limits.cpu_period_us
+        network_allow: cfg.network_allow.clone()
     }
     let (handle, cgroup_path) = start_anchor_with_limits(layout, session_id, sdir, anchor_cfg, cg_limits) catch {
         e => {
+            if proxy_pid is .Some(ppid) {
+                if proxy_start_ticks is .Some(pticks) {
+                    linux_ns.stop_proxy(ppid, pticks)
+                }
+            }
             rollback_wipe_dir(sdir)
             fail e
         }
     }
 
-    // 9. Write anchor_config.json and session.json immediately after anchor readiness.
+    // 10. Write anchor_config.json and session.json immediately after anchor readiness.
     write_str_atomic(state.anchor_config_path(layout, session_id), std.json.encode(persisted_anchor)) catch {
         e => {
             rollback_stop_anchor(layout, session_id, handle.pid, handle.start_ticks)
+            if proxy_pid is .Some(ppid) {
+                if proxy_start_ticks is .Some(pticks) {
+                    linux_ns.stop_proxy(ppid, pticks)
+                }
+            }
             if !cgroup_path.is_empty() {
                 linux_ns.remove_cgroup_best_effort(cgroup_path)
             }
@@ -735,6 +823,10 @@ pub fn create_session(
         cache_keys: ensured_caches.keys
         cgroup_path: cgroup_path
         user: if user_spec.uid == 0 && user_spec.gid == 0 && user_spec.name == "root" { "" } else { cfg.user.clone() }
+        network_mode: if cfg.network_mode == "host" { "" } else { cfg.network_mode.clone() }
+        proxy_pid: proxy_pid
+        proxy_start_ticks: proxy_start_ticks
+        proxy_port: proxy_port
     }
     write_str_atomic(state.session_json_path(layout, session_id), state.encode_session(rec)) catch {
         e => {
@@ -1504,9 +1596,28 @@ pub fn cmd_reset(
     rollback_wipe_dir(old_work)
     rollback_wipe_dir(old_upper)
 
-    // 4. Restart the session anchor using the persisted AnchorConfig and CgroupLimits.
-    //    Pass validated whiteouts transiently so anchor_pid1_setup replays them on `merged`
-    //    with O_NOFOLLOW BEFORE bind-mounting /work, caches, host mounts, /dev, or /proc.
+    // 4. Restart the allowlist proxy if configured, then restart the session anchor using the
+    //    persisted AnchorConfig and CgroupLimits. Pass validated whiteouts transiently so
+    //    anchor_pid1_setup replays them on `merged` with O_NOFOLLOW BEFORE bind-mounting
+    //    /work, caches, host mounts, /dev, or /proc.
+    let new_proxy_pid = rec.proxy_pid
+    let new_proxy_ticks = rec.proxy_start_ticks
+    if !persisted.anchor_config.proxy_sock_host.is_empty() {
+        if rec.proxy_pid is .Some(old_ppid) {
+            if rec.proxy_start_ticks is .Some(old_pticks) {
+                linux_ns.stop_proxy(old_ppid, old_pticks)
+            }
+        }
+        let ph = linux_ns.spawn_allowlist_proxy(
+            persisted.anchor_config.proxy_sock_host,
+            persisted.network_allow,
+        ) catch {
+            e => fail cli_err("reset failed to restart allowlist proxy: ${e.msg}")
+        }
+        new_proxy_pid = .Some(ph.pid)
+        new_proxy_ticks = .Some(ph.start_ticks)
+    }
+
     let valid_whiteouts: Vec<str> = []
     for rel in meta.whiteouts {
         if !validate_whiteout_rel_path(rel) {
@@ -1524,7 +1635,16 @@ pub fn cmd_reset(
         sdir,
         reset_anchor_cfg,
         cg_limits,
-    )?
+    ) catch {
+        e => {
+            if new_proxy_pid is .Some(ppid) {
+                if new_proxy_ticks is .Some(pticks) {
+                    linux_ns.stop_proxy(ppid, pticks)
+                }
+            }
+            fail e
+        }
+    }
 
     let new_rec = state.SessionRecord {
         id: rec.id.clone()
@@ -1546,6 +1666,10 @@ pub fn cmd_reset(
         cache_keys: rec.cache_keys.clone()
         cgroup_path: new_cg_path
         user: rec.user.clone()
+        network_mode: rec.network_mode.clone()
+        proxy_pid: new_proxy_pid
+        proxy_start_ticks: new_proxy_ticks
+        proxy_port: rec.proxy_port
     }
     write_str_atomic(state.session_json_path(layout, rec.id), state.encode_session(new_rec))?
 
