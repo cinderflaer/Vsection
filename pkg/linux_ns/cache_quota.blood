@@ -1,0 +1,397 @@
+namespace linux_ns
+
+@derive(Copy, std.Eq, std.Show)
+pub struct EvictReport {
+    pub before_bytes: u64
+    pub after_bytes: u64
+    pub files_removed: u64
+    pub bytes_freed: u64
+}
+
+priv struct EvictCandidate {
+    pub rel_segments: Vec<Vec<u8>>
+    pub rel_key: str
+    pub ino_key: str
+    pub size: u64
+    pub lru_sec: i64
+    pub lru_nsec: i64
+}
+
+priv fn clone_u8_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in src {
+        out.push(b)
+    }
+    out
+}
+
+priv fn clone_segments(segs: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for s in segs {
+        out.push(clone_u8_vec(s.view_of()))
+    }
+    out
+}
+
+priv fn make_ino_key(st: [u8]) -> str {
+    let dev = read_u64_le(st, STAT_DEV_OFF)
+    let ino = read_u64_le(st, STAT_INO_OFF)
+    "$dev:$ino"
+}
+
+priv fn max_timespec(a_sec: i64, a_nsec: i64, m_sec: i64, m_nsec: i64) -> (i64, i64) {
+    if a_sec > m_sec {
+        (a_sec, a_nsec)
+    } else if a_sec < m_sec {
+        (m_sec, m_nsec)
+    } else if a_nsec >= m_nsec {
+        (a_sec, a_nsec)
+    } else {
+        (m_sec, m_nsec)
+    }
+}
+
+priv fn cmp_evict_candidate(a: EvictCandidate, b: EvictCandidate) -> Ordering {
+    if a.lru_sec < b.lru_sec {
+        return .Less
+    } else if a.lru_sec > b.lru_sec {
+        return .Greater
+    }
+    if a.lru_nsec < b.lru_nsec {
+        return .Less
+    } else if a.lru_nsec > b.lru_nsec {
+        return .Greater
+    }
+    cmp_str_lex(a.rel_key, b.rel_key)
+}
+
+priv fn usage_dirfd_recursive(
+    dirfd: i32,
+    label: str,
+    mut seen_inodes: Set<str>,
+) -> u64 needs { Linux } fails { Error } {
+    let total: u64 = 0
+    let entries = read_dirfd_raw_entries(dirfd, label)?
+    for entry in entries {
+        provide { std.mem.Arena } {
+            let cname = cstr_bytes_or_err(entry.name_bytes.view_of())?
+            let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+            let sres = try Linux.fstatat(dirfd, cname, mut st, AT_SYMLINK_NOFOLLOW)
+            if sres is .Err(e) {
+                if e.code == std.os.ENOENT || e.code == std.os.EACCES {
+                    continue
+                }
+                fail errno_error("fstatat($label)", e)
+            }
+            let ftype = read_u32_le(st, STAT_MODE_OFF) & S_IFMT
+            if ftype == S_IFREG {
+                let ino_key = make_ino_key(st)
+                if seen_inodes.insert(ino_key) {
+                    total += read_u64_le(st, STAT_SIZE_OFF)
+                }
+            } else if ftype == S_IFDIR {
+                let child_fd = Linux.openat(dirfd, cname, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+                    e => {
+                        if e.code == std.os.ENOENT || e.code == ELOOP_ERRNO || e.code == std.os.EACCES {
+                            continue
+                        }
+                        fail errno_error("openat($label)", e)
+                    }
+                }
+                let child_name = format_lossy_utf8(entry.name_bytes.view_of())
+                let rres = try usage_dirfd_recursive(child_fd, "$label/$child_name", mut seen_inodes)
+                close_quiet(child_fd)
+                match rres {
+                    .Ok(sub_bytes) => total += sub_bytes
+                    .Err(err) => fail err
+                }
+            }
+        }
+    }
+    total
+}
+
+/// Computes total regular-file bytes under `path`, deduplicating hardlinks by `(st_dev, st_ino)`.
+/// Never follows symlinks (`O_NOFOLLOW` / `AT_SYMLINK_NOFOLLOW`). Returns `0` if `path` does not exist.
+pub fn dir_disk_usage_bytes(path: str) -> u64 needs { Linux } fails { Error } {
+    provide { std.mem.Arena } {
+        let croot = cstr_or_err(path)?
+        let rfd = Linux.open(croot, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+            e => {
+                if e.code == std.os.ENOENT {
+                    return 0
+                }
+                if e.code == std.os.ENOTDIR {
+                    let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+                    let lres = try Linux.lstat(croot, mut st)
+                    if lres.is_ok() && (read_u32_le(st, STAT_MODE_OFF) & S_IFMT) == S_IFLNK {
+                        fail Error { code: ELOOP_ERRNO, msg: "refusing to measure symlink directory '$path'" }
+                    }
+                    return 0
+                }
+                if e.code == ELOOP_ERRNO {
+                    fail Error { code: ELOOP_ERRNO, msg: "refusing to measure symlink directory '$path'" }
+                }
+                fail errno_error("open($path)", e)
+            }
+        }
+        let seen_inodes: Set<str> = Set.new()
+        let res = try usage_dirfd_recursive(rfd, path, mut seen_inodes)
+        close_quiet(rfd)
+        match res {
+            .Ok(n) => n
+            .Err(err) => fail err
+        }
+    }
+}
+
+priv fn collect_lru_recursive(
+    dirfd: i32,
+    rel_segs: Vec<Vec<u8>>,
+    prefix: str,
+    mut seen_inodes: Set<str>,
+    mut inode_refcount: Map<str, u64>,
+    mut total_bytes: u64,
+    mut candidates: Vec<EvictCandidate>,
+    mut dirs: Vec<Vec<Vec<u8>>>,
+) needs { Linux } fails { Error } {
+    let label = if prefix.is_empty() { "." } else { prefix.clone() }
+    let entries = read_dirfd_raw_entries(dirfd, label)?
+    for entry in entries {
+        let disp = format_lossy_utf8(entry.name_bytes.view_of())
+        let rel_key = if prefix.is_empty() { disp } else { "$prefix/$disp" }
+        provide { std.mem.Arena } {
+            let cname = cstr_bytes_or_err(entry.name_bytes.view_of())?
+            let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+            let sres = try Linux.fstatat(dirfd, cname, mut st, AT_SYMLINK_NOFOLLOW)
+            if sres is .Err(e) {
+                if e.code == std.os.ENOENT {
+                    continue
+                }
+                fail errno_error("fstatat($rel_key)", e)
+            }
+            let ftype = read_u32_le(st, STAT_MODE_OFF) & S_IFMT
+            if ftype == S_IFREG {
+                let ino_key = make_ino_key(st)
+                let size = read_u64_le(st, STAT_SIZE_OFF)
+                let atime_sec = read_i64_le(st, STAT_ATIME_SEC_OFF)
+                let atime_nsec = read_i64_le(st, STAT_ATIME_NSEC_OFF)
+                let mtime_sec = read_i64_le(st, STAT_MTIME_SEC_OFF)
+                let mtime_nsec = read_i64_le(st, STAT_MTIME_NSEC_OFF)
+                let (lru_sec, lru_nsec) = max_timespec(atime_sec, atime_nsec, mtime_sec, mtime_nsec)
+
+                if seen_inodes.insert(ino_key.clone()) {
+                    total_bytes += size
+                }
+                let prev_rc = inode_refcount.lookup(ino_key) ?? 0u64
+                inode_refcount.insert(ino_key.clone(), prev_rc + 1)
+
+                let segs = clone_segments(rel_segs)
+                segs.push(clone_u8_vec(entry.name_bytes.view_of()))
+                candidates.push(EvictCandidate {
+                    rel_segments: segs
+                    rel_key: rel_key
+                    ino_key: ino_key
+                    size: size
+                    lru_sec: lru_sec
+                    lru_nsec: lru_nsec
+                })
+            } else if ftype == S_IFDIR {
+                let child_fd = Linux.openat(dirfd, cname, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+                    e => {
+                        if e.code == std.os.ENOENT || e.code == ELOOP_ERRNO {
+                            continue
+                        }
+                        fail errno_error("openat($rel_key)", e)
+                    }
+                }
+                let child_segs = clone_segments(rel_segs)
+                child_segs.push(clone_u8_vec(entry.name_bytes.view_of()))
+                dirs.push(clone_segments(child_segs))
+                let rres = try collect_lru_recursive(
+                    child_fd,
+                    child_segs,
+                    rel_key,
+                    mut seen_inodes,
+                    mut inode_refcount,
+                    mut total_bytes,
+                    mut candidates,
+                    mut dirs,
+                )
+                close_quiet(child_fd)
+                if rres is .Err(err) {
+                    fail err
+                }
+            }
+        }
+    }
+}
+
+priv fn unlink_rel_segments_safe(root_fd: i32, segs: Vec<Vec<u8>>, flags: i32) -> bool needs { Linux } {
+    if segs.is_empty() {
+        return false
+    }
+    let last_idx = segs.len() - 1
+    let cur_fd = root_fd
+    let owns_cur = false
+    for i in 0..last_idx {
+        let next_fd: Result<i32, Error> = try {
+            provide { std.mem.Arena } {
+                let cseg = cstr_bytes_or_err(segs[i].view_of())?
+                Linux.openat(cur_fd, cseg, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+                    e => fail errno_error("openat", e)
+                }
+            }
+        }
+        if owns_cur {
+            close_quiet(cur_fd)
+        }
+        match next_fd {
+            .Ok(fd) => {
+                cur_fd = fd
+                owns_cur = true
+            }
+            .Err(_) => return false
+        }
+    }
+    let deleted = provide { std.mem.Arena } {
+        let cleaf_res = try cstr_bytes_or_err(segs[last_idx].view_of())
+        match cleaf_res {
+            .Ok(cleaf) => {
+                let ures = try Linux.unlinkat(cur_fd, cleaf, flags)
+                ures.is_ok()
+            }
+            .Err(_) => false
+        }
+    }
+    if owns_cur {
+        close_quiet(cur_fd)
+    }
+    deleted
+}
+
+/// Evicts regular files from `root_dir` oldest-first by `max(atime, mtime)` (tie-broken by path)
+/// until regular-file usage is `<= max_bytes`. Never follows symlinks and never deletes `root_dir`.
+/// Newly emptied subdirectories are pruned bottom-up.
+pub fn evict_dir_lru(root_dir: str, max_bytes: u64) -> EvictReport needs { Linux } fails { Error } {
+    if max_bytes == 0 {
+        return EvictReport {
+            before_bytes: 0
+            after_bytes: 0
+            files_removed: 0
+            bytes_freed: 0
+        }
+    }
+
+    let before_bytes: u64 = 0
+    let remaining_bytes: u64 = 0
+    let files_removed: u64 = 0
+
+    provide { std.mem.Arena } {
+        let croot = cstr_or_err(root_dir)?
+        let rfd = Linux.open(croot, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
+            e => {
+                if e.code == std.os.ENOENT {
+                    return EvictReport {
+                        before_bytes: 0
+                        after_bytes: 0
+                        files_removed: 0
+                        bytes_freed: 0
+                    }
+                }
+                if e.code == std.os.ENOTDIR {
+                    let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+                    let lres = try Linux.lstat(croot, mut st)
+                    if lres.is_ok() && (read_u32_le(st, STAT_MODE_OFF) & S_IFMT) == S_IFLNK {
+                        fail Error { code: ELOOP_ERRNO, msg: "refusing to evict symlink directory '$root_dir'" }
+                    }
+                    return EvictReport {
+                        before_bytes: 0
+                        after_bytes: 0
+                        files_removed: 0
+                        bytes_freed: 0
+                    }
+                }
+                if e.code == ELOOP_ERRNO {
+                    fail Error { code: ELOOP_ERRNO, msg: "refusing to evict symlink directory '$root_dir'" }
+                }
+                fail errno_error("open($root_dir)", e)
+            }
+        }
+        defer close_quiet(rfd)
+
+        let seen_inodes: Set<str> = Set.new()
+        let inode_refcount: Map<str, u64> = Map.new()
+        let candidates: Vec<EvictCandidate> = []
+        let dirs: Vec<Vec<Vec<u8>>> = []
+
+        collect_lru_recursive(
+            rfd,
+            [],
+            "",
+            mut seen_inodes,
+            mut inode_refcount,
+            mut before_bytes,
+            mut candidates,
+            mut dirs,
+        )?
+
+        remaining_bytes = before_bytes
+        if before_bytes <= max_bytes {
+            return EvictReport {
+                before_bytes: before_bytes
+                after_bytes: before_bytes
+                files_removed: 0
+                bytes_freed: 0
+            }
+        }
+
+        candidates.sort_by { a, b => cmp_evict_candidate(a, b) }
+
+        for c in candidates {
+            if remaining_bytes <= max_bytes {
+                break
+            }
+            if unlink_rel_segments_safe(rfd, c.rel_segments, 0) {
+                files_removed += 1
+                let rc = inode_refcount.lookup(c.ino_key) ?? 1u64
+                if rc <= 1 {
+                    inode_refcount.insert(c.ino_key.clone(), 0)
+                    if remaining_bytes >= c.size {
+                        remaining_bytes -= c.size
+                    } else {
+                        remaining_bytes = 0
+                    }
+                } else {
+                    inode_refcount.insert(c.ino_key.clone(), rc - 1)
+                }
+            }
+        }
+
+        // Prune newly emptied subdirectories bottom-up (deepest first).
+        dirs.sort_by { a, b =>
+            if a.len() > b.len() {
+                .Less
+            } else if a.len() < b.len() {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+        for dsegs in dirs {
+            let _ = unlink_rel_segments_safe(rfd, dsegs, AT_REMOVEDIR)
+        }
+    }
+
+    let bytes_freed = if before_bytes >= remaining_bytes {
+        before_bytes - remaining_bytes
+    } else {
+        0
+    }
+    EvictReport {
+        before_bytes: before_bytes
+        after_bytes: remaining_bytes
+        files_removed: files_removed
+        bytes_freed: bytes_freed
+    }
+}

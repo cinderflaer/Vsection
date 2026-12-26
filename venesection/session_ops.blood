@@ -405,7 +405,14 @@ priv fn maybe_auto_prune(layout: state.Layout, now: u64) needs { std.sys.Fs, lin
     let loaded = load_all_sessions(layout)
     let active = collect_active_refs(loaded)
     let _ = prune_caches(layout, active.cache_keys, active.env_ids, now, false) catch {
-        CliError { .. } => PruneReport { pruned_caches: [], pruned_gc_roots: [], skipped_active: [] }
+        CliError { .. } => PruneReport {
+            pruned_caches: []
+            pruned_gc_roots: []
+            skipped_active: []
+            lru_evicted_caches: []
+            lru_files_removed: 0
+            lru_bytes_freed: 0
+        }
     }
     let mk_res = try std.sys.Fs.make_dir_all(layout.cache_dir)
     if mk_res.is_ok() {
@@ -969,6 +976,7 @@ priv struct SessionLsItem {
     pub anchor_pid: u64
     pub alive: bool
     pub created_at: u64
+    pub size_bytes: u64
 }
 
 pub fn cmd_ls(
@@ -977,6 +985,14 @@ pub fn cmd_ls(
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, linux_ns.Linux } fails { CliError } {
     let loaded = load_all_sessions(layout)
     let now = now_unix_secs()
+    let sizes: Vec<u64> = []
+    for i in 0..loaded.records.len() {
+        let r = loaded.records[i]
+        let sdir = state.session_dir(layout, r.id)
+        let work_bytes = linux_ns.dir_disk_usage_bytes(std.path.join(sdir, "work")) catch { linux_ns.Error { .. } => 0u64 }
+        let upper_bytes = linux_ns.dir_disk_usage_bytes(std.path.join(sdir, "upper")) catch { linux_ns.Error { .. } => 0u64 }
+        sizes.push(work_bytes + upper_bytes)
+    }
     let out = ""
     if as_json {
         let items: Vec<SessionLsItem> = []
@@ -990,6 +1006,7 @@ pub fn cmd_ls(
                 anchor_pid: r.anchor_pid
                 alive: loaded.alive[i]
                 created_at: r.created_at
+                size_bytes: sizes[i]
             })
         }
         out = std.json.encode(items)
@@ -997,17 +1014,18 @@ pub fn cmd_ls(
     } else if loaded.records.is_empty() {
         out = "No sessions.\n"
     } else {
-        out.push("ID\tENV_ID\tSTATUS\tPID\tAGE\tWORKDIR\n")
+        out.push("ID\tENV_ID\tSTATUS\tPID\tSIZE\tAGE\tWORKDIR\n")
         for i in 0..loaded.records.len() {
             let r = loaded.records[i]
             let st = if loaded.alive[i] { "alive" } else { "stale" }
+            let size_s = state.format_bytes(sizes[i])
             let age_s = if now >= r.created_at {
                 let d = now - r.created_at
                 "${d}s"
             } else {
                 "0s"
             }
-            out.push("${r.id}\t${r.env_id}\t$st\t${r.anchor_pid}\t$age_s\t${r.workdir_host}\n")
+            out.push("${r.id}\t${r.env_id}\t$st\t${r.anchor_pid}\t$size_s\t$age_s\t${r.workdir_host}\n")
         }
     }
     write_stdout(out)?

@@ -101,7 +101,16 @@ priv fn dispatch(cmd: Command) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
                     let active = collect_active_refs(loaded)
                     let rep = prune_caches(layout, active.cache_keys, active.env_ids, now, dry_run)?
                     let prefix = if dry_run { "Would prune" } else { "Pruned" }
-                    let msg = "$prefix ${rep.pruned_caches.len()} cache(s) and ${rep.pruned_gc_roots.len()} gc-root(s) (skipped ${rep.skipped_active.len()} active)\n"
+                    let msg = "$prefix ${rep.pruned_caches.len()} cache(s) and ${rep.pruned_gc_roots.len()} gc-root(s)"
+                    if !rep.lru_evicted_caches.is_empty() {
+                        let freed = state.format_bytes(rep.lru_bytes_freed)
+                        if dry_run {
+                            msg.push("; LRU would trim ${rep.lru_evicted_caches.len()} cache(s) (~$freed)")
+                        } else {
+                            msg.push("; LRU evicted ${rep.lru_files_removed} file(s) ($freed) from ${rep.lru_evicted_caches.len()} cache(s)")
+                        }
+                    }
+                    msg.push(" (skipped ${rep.skipped_active.len()} active)\n")
                     write_stdout(msg)?
                     0
                 }

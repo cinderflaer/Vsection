@@ -718,3 +718,142 @@ test "cgroup v2 helpers: parse_proc_cgroup_path, sanitize_systemd_unit, format_c
     assert !is_valid_cgroup_path("/tmp/evil", true)
     assert !is_valid_cgroup_path("", true)
 }
+
+priv fn set_file_times(path: str, atime_sec: i64, mtime_sec: i64) needs { Linux } fails { Error } {
+    let times = Vec.filled<u8>(32, 0u8)
+    put_i64_le(mut times, 0, atime_sec)
+    put_i64_le(mut times, 8, 0)
+    put_i64_le(mut times, 16, mtime_sec)
+    put_i64_le(mut times, 24, 0)
+    provide { std.mem.Arena } {
+        let cpath = cstr_or_err(path)?
+        let _ = Linux.utimensat(AT_FDCWD, cpath, times, AT_SYMLINK_NOFOLLOW) catch {
+            e => fail errno_error("utimensat($path)", e)
+        }
+    }
+}
+
+priv fn write_bytes_len(path: str, n: u64, fill: u8) needs { Linux } fails { Error } {
+    let data = Vec.filled<u8>(n, fill)
+    provide { std.mem.Arena } {
+        let cpath = cstr_or_err(path)?
+        let fd = Linux.open(cpath, O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0o644) catch {
+            e => fail errno_error("open($path)", e)
+        }
+        defer close_quiet(fd)
+        write_all_fd(fd, data.view_of())?
+    }
+}
+
+test "dir_disk_usage_bytes counts nested files, dedups hardlinks, and ignores symlinks" {
+    provide { Linux } {
+        let base = make_test_root("disk-usage")?
+        defer {
+            let _ = try wipe_dir_safe(base)
+        }
+
+        // Missing path returns 0
+        assert dir_disk_usage_bytes("$base/does-not-exist")? == 0
+
+        let cache = std.path.join(base, "cache")
+        let external = std.path.join(base, "external")
+        mkdir_p("$cache/sub/deep", 0o755)?
+        mkdir_p(external, 0o755)?
+
+        // Large external file MUST NOT be counted via symlink
+        write_bytes_len("$external/huge.bin", 16384, 65u8)?
+        write_bytes_len("$cache/a.bin", 1000, 66u8)?
+        write_bytes_len("$cache/sub/deep/b.bin", 2500, 67u8)?
+
+        // Hardlink to a.bin inside cache MUST NOT be double-counted
+        provide { std.mem.Arena } {
+            let csrc = cstr_or_err("$cache/a.bin")?
+            let cdst = cstr_or_err("$cache/sub/a_hardlink.bin")?
+            let _ = Linux.link(csrc, cdst) catch { e => fail errno_error("link", e) }
+        }
+
+        // Symlinks to external huge file & directory MUST NOT be followed
+        create_symlink("$external/huge.bin", "$cache/sym_huge.bin")?
+        create_symlink(external, "$cache/sym_ext_dir")?
+
+        assert dir_disk_usage_bytes(cache)? == 3500
+
+        // Symlink as root MUST be rejected
+        create_symlink(cache, "$base/sym_root")?
+        assert (try dir_disk_usage_bytes("$base/sym_root")).is_err()
+    }
+}
+
+test "evict_dir_lru evicts oldest-first, prunes empty subdirs, and leaves symlinks intact" {
+    provide { Linux } {
+        let base = make_test_root("lru-evict")?
+        defer {
+            let _ = try wipe_dir_safe(base)
+        }
+
+        let cache = std.path.join(base, "cache")
+        let external = std.path.join(base, "external")
+        mkdir_p("$cache/old_dir/nested", 0o755)?
+        mkdir_p("$cache/new_dir", 0o755)?
+        mkdir_p(external, 0o755)?
+
+        write_bytes_len("$external/keep.bin", 8192, 88u8)?
+        create_symlink("$external/keep.bin", "$cache/ext_link.bin")?
+        create_symlink(external, "$cache/ext_dir_link")?
+
+        // 3 files x 2048 bytes = 6144 bytes total
+        write_bytes_len("$cache/old_dir/nested/oldest.bin", 2048, 49u8)?
+        write_bytes_len("$cache/middle.bin", 2048, 50u8)?
+        write_bytes_len("$cache/new_dir/newest.bin", 2048, 51u8)?
+
+        set_file_times("$cache/old_dir/nested/oldest.bin", 1000, 1000)?
+        set_file_times("$cache/middle.bin", 2000, 2000)?
+        set_file_times("$cache/new_dir/newest.bin", 3000, 3000)?
+
+        // max_bytes == 0 is a no-op
+        let noop = evict_dir_lru(cache, 0)?
+        assert noop.files_removed == 0 && noop.bytes_freed == 0
+
+        // Over-quota cap is a no-op
+        let under = evict_dir_lru(cache, 10000)?
+        assert under.before_bytes == 6144 && under.after_bytes == 6144 && under.files_removed == 0
+
+        // Cap to 4096: must evict ONLY oldest.bin (2048 freed) and prune empty old_dir/nested + old_dir
+        let rep1 = evict_dir_lru(cache, 4096)?
+        assert rep1.before_bytes == 6144
+        assert rep1.after_bytes == 4096
+        assert rep1.files_removed == 1
+        assert rep1.bytes_freed == 2048
+        assert stat_path_kind("$cache/old_dir/nested/oldest.bin")? == 0
+        assert stat_path_kind("$cache/old_dir/nested")? == 0
+        assert stat_path_kind("$cache/old_dir")? == 0
+        assert stat_path_kind("$cache/middle.bin")? == 2
+        assert stat_path_kind("$cache/new_dir/newest.bin")? == 2
+        assert stat_path_kind(cache)? == 1
+        assert stat_path_kind("$external/keep.bin")? == 2
+
+        // Newer atime (even with older mtime) protects middle.bin from eviction
+        set_file_times("$cache/middle.bin", 5000, 1500)?
+        let rep2 = evict_dir_lru(cache, 2048)?
+        assert rep2.files_removed == 1
+        assert rep2.bytes_freed == 2048
+        assert rep2.after_bytes == 2048
+        assert stat_path_kind("$cache/new_dir/newest.bin")? == 0
+        assert stat_path_kind("$cache/new_dir")? == 0
+        assert stat_path_kind("$cache/middle.bin")? == 2
+        assert stat_path_kind("$external/keep.bin")? == 2
+
+        // Tie-breaker: equal timestamps evict lexicographically smallest rel_key first
+        write_bytes_len("$cache/a_tie.bin", 1024, 65u8)?
+        write_bytes_len("$cache/z_tie.bin", 1024, 90u8)?
+        set_file_times("$cache/middle.bin", 1000, 1000)?
+        set_file_times("$cache/a_tie.bin", 1000, 1000)?
+        set_file_times("$cache/z_tie.bin", 1000, 1000)?
+        // Remove middle.bin's weight with cap 1024 -> total is 4096, removes a_tie.bin (1024), middle.bin (2048), keeps z_tie.bin (1024)
+        let rep3 = evict_dir_lru(cache, 1024)?
+        assert rep3.after_bytes == 1024
+        assert stat_path_kind("$cache/a_tie.bin")? == 0
+        assert stat_path_kind("$cache/middle.bin")? == 0
+        assert stat_path_kind("$cache/z_tie.bin")? == 2
+    }
+}

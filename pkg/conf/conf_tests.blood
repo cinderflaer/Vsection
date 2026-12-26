@@ -649,3 +649,61 @@ test "parse_user_spec rejects invalid inputs and overflow IDs" {
     """
     assert (try parse(bad_conf)).is_err()
 }
+
+test "parse [[cache]].max_size valid/invalid and env_id invariance" {
+    let base_toml = """
+    [system]
+    name = "qtest"
+    [nix]
+    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
+    rev = "0123456789abcdef0123456789abcdef01234567"
+    nar_hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    [[cache]]
+    name = "cargo"
+    target = "/root/.cargo"
+    ttl = "14d"
+    scope = "shared"
+    """
+    let quota_toml = """
+    [system]
+    name = "qtest"
+    [nix]
+    nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
+    rev = "0123456789abcdef0123456789abcdef01234567"
+    nar_hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    [[cache]]
+    name = "cargo"
+    target = "/root/.cargo"
+    ttl = "14d"
+    scope = "shared"
+    max_size = "2G"
+    [[cache]]
+    name = "raw"
+    target = "/root/.raw"
+    ttl = "1d"
+    scope = "project"
+    max_size = "4096"
+    """
+    let cfg_base = parse(base_toml)?
+    let cfg_quota = parse(quota_toml)?
+    assert cfg_base.caches[0].max_size_bytes == 0
+    assert cfg_quota.caches[0].max_size_bytes == 2 * 1024 * 1024 * 1024
+    assert cfg_quota.caches[1].max_size_bytes == 4096
+    assert compute_env_id(cfg_base) == compute_env_id(cfg_quota)
+
+    let bad_vals = ["\"0\"", "\"0M\"", "\"-4K\"", "\"abc\"", "\"2X\"", "4096", "\"\""]
+    for bv in bad_vals {
+        let bad = """
+        [system]
+        name = "qbad"
+        [nix]
+        nixpkgs = "github:NixOS/nixpkgs/nixos-unstable"
+        [[cache]]
+        name = "c"
+        target = "/root/.c"
+        ttl = "1d"
+        max_size = $bv
+        """
+        assert (try parse(bad)).is_err()
+    }
+}

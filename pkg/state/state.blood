@@ -44,6 +44,8 @@ pub struct CacheMeta {
     pub ttl_secs: i64
     pub created_at: u64
     pub last_used_at: u64
+    @std.Json(omit_empty)
+    pub max_size_bytes: Option<u64>
 }
 
 @derive(std.Json)
@@ -142,6 +144,43 @@ pub fn merge_shared_ttl(existing_secs: i64, incoming_secs: i64) -> i64 {
     } else {
         incoming_secs
     }
+}
+
+pub fn merge_shared_max_size(existing_bytes: u64, incoming_bytes: u64) -> u64 {
+    if existing_bytes == 0 {
+        return incoming_bytes
+    }
+    if incoming_bytes == 0 {
+        return existing_bytes
+    }
+    if existing_bytes >= incoming_bytes {
+        existing_bytes
+    } else {
+        incoming_bytes
+    }
+}
+
+pub fn format_bytes(bytes: u64) -> str {
+    if bytes < 1024 {
+        return "$bytes B"
+    }
+    let kib: u64 = 1024
+    let mib: u64 = 1024 * 1024
+    let gib: u64 = 1024 * 1024 * 1024
+    let tib: u64 = 1024 * 1024 * 1024 * 1024
+    let (unit, name) = if bytes >= tib {
+        (tib, "TiB")
+    } else if bytes >= gib {
+        (gib, "GiB")
+    } else if bytes >= mib {
+        (mib, "MiB")
+    } else {
+        (kib, "KiB")
+    }
+    let whole = bytes / unit
+    let rem = bytes % unit
+    let tenths = (rem * 10) / unit
+    "$whole.$tenths $name"
 }
 
 pub fn is_expired(ttl_secs: i64, last_used_at: u64, now: u64) -> bool {

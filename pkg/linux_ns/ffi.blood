@@ -37,6 +37,7 @@ pub const O_DIRECTORY: i32 = 65536
 pub const O_NOFOLLOW: i32 = 131072
 pub const O_CLOEXEC: i32 = 524288
 
+pub const AT_FDCWD: i32 = -100
 pub const AT_SYMLINK_NOFOLLOW: i32 = 0x100
 pub const AT_REMOVEDIR: i32 = 0x200
 
@@ -78,9 +79,15 @@ pub const LOCK_UN: i32 = 8
 pub const POLLIN: i16 = 1
 
 pub const STAT_BUF_SIZE: u64 = 144
+pub const STAT_DEV_OFF: u64 = 0
+pub const STAT_INO_OFF: u64 = 8
 pub const STAT_MODE_OFF: u64 = 24
 pub const STAT_RDEV_OFF: u64 = 40
 pub const STAT_SIZE_OFF: u64 = 48
+pub const STAT_ATIME_SEC_OFF: u64 = 72
+pub const STAT_ATIME_NSEC_OFF: u64 = 80
+pub const STAT_MTIME_SEC_OFF: u64 = 88
+pub const STAT_MTIME_NSEC_OFF: u64 = 96
 pub const DIRENT_RECLEN_OFF: u64 = 16
 pub const DIRENT_TYPE_OFF: u64 = 18
 pub const DIRENT_NAME_OFF: u64 = 19
@@ -138,10 +145,12 @@ pub shareable extern service Linux {
     fn mkdirat(dirfd: i32, path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mkdirat"
     fn symlink(target: std.ffi.CStr, linkpath: std.ffi.CStr) -> i32 fails { std.os.Errno } = "symlink"
     fn symlinkat(target: std.ffi.CStr, newdirfd: i32, linkpath: std.ffi.CStr) -> i32 fails { std.os.Errno } = "symlinkat"
+    fn link(oldpath: std.ffi.CStr, newpath: std.ffi.CStr) -> i32 fails { std.os.Errno } = "link"
     fn readlinkat(dirfd: i32, path: std.ffi.CStr, @ptr mut buf: [u8], bufsiz: std.ffi.CSize) -> std.ffi.CSsize fails { std.os.Errno } = "readlinkat"
     fn unlink(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "unlink"
     fn unlinkat(dirfd: i32, path: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "unlinkat"
     fn rmdir(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "rmdir"
+    fn utimensat(dirfd: i32, path: std.ffi.CStr, @ptr times: [u8], flags: i32) -> i32 fails { std.os.Errno } = "utimensat"
     fn dup2(oldfd: i32, newfd: i32) -> i32 fails { std.os.Errno } = "dup2"
     fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32 fails { std.os.Errno } = "fcntl"
     fn flock(fd: i32, op: i32) -> i32 fails { std.os.Errno } = "flock"
@@ -191,6 +200,22 @@ priv fn read_u64_le(buf: [u8], off: u64) -> u64 {
     let lo = read_u32_le(buf, off).to_u64()
     let hi = read_u32_le(buf, off + 4).to_u64()
     lo | (hi << 32)
+}
+
+priv fn read_i64_le(buf: [u8], off: u64) -> i64 {
+    read_u64_le(buf, off).to_i64()
+}
+
+priv fn put_i64_le(mut buf: [u8], off: u64, val: i64) {
+    let u = val.to_u64()
+    buf[off] = (u & 0xff).to_u8()
+    buf[off + 1] = ((u >> 8) & 0xff).to_u8()
+    buf[off + 2] = ((u >> 16) & 0xff).to_u8()
+    buf[off + 3] = ((u >> 24) & 0xff).to_u8()
+    buf[off + 4] = ((u >> 32) & 0xff).to_u8()
+    buf[off + 5] = ((u >> 40) & 0xff).to_u8()
+    buf[off + 6] = ((u >> 48) & 0xff).to_u8()
+    buf[off + 7] = ((u >> 56) & 0xff).to_u8()
 }
 
 priv fn put_i32_le(mut buf: [u8], off: u64, val: i32) {

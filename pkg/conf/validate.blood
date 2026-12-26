@@ -357,9 +357,9 @@ priv fn parse_pos_u64(s: str, label: str) -> u64 fails { Error } {
     n
 }
 
-pub fn parse_memory_size(raw: str) -> u64 fails { Error } {
+pub fn parse_size_bytes(raw: str, label: str) -> u64 fails { Error } {
     if raw.is_empty() {
-        fail v_err("invalid memory_max '' (expected positive size like '512M', '2G', or bytes)")
+        fail v_err("invalid $label '' (expected positive size like '512M', '2G', or bytes)")
     }
     // Split leading ASCII digits from optional suffix.
     let split = raw.len()
@@ -371,7 +371,7 @@ pub fn parse_memory_size(raw: str) -> u64 fails { Error } {
         }
     }
     if split == 0 {
-        fail v_err("invalid memory_max '$raw' (expected positive integer with optional unit suffix)")
+        fail v_err("invalid $label '$raw' (expected positive integer with optional unit suffix)")
     }
     let num_str = raw[0..split]
     let suffix = raw[split..raw.len()]
@@ -394,13 +394,17 @@ pub fn parse_memory_size(raw: str) -> u64 fails { Error } {
     } else if suffix == "TB" {
         1000 * 1000 * 1000 * 1000
     } else {
-        fail v_err("invalid memory_max unit suffix '$suffix' in '$raw' (expected B, K, KB, KiB, M, MB, MiB, G, GB, GiB, T, TB, TiB)")
+        fail v_err("invalid $label unit suffix '$suffix' in '$raw' (expected B, K, KB, KiB, M, MB, MiB, G, GB, GiB, T, TB, TiB)")
     }
-    let n = parse_pos_u64(num_str, "memory_max")?
+    let n = parse_pos_u64(num_str, label)?
     if n > std.u64.MAX / mult {
-        fail v_err("memory_max '$raw' overflows u64 bytes")
+        fail v_err("$label '$raw' overflows u64 bytes")
     }
     n * mult
+}
+
+pub fn parse_memory_size(raw: str) -> u64 fails { Error } {
+    parse_size_bytes(raw, "memory_max")?
 }
 
 pub fn parse_pids_max(raw_val: i64) -> u64 fails { Error } {

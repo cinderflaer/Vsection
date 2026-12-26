@@ -445,6 +445,7 @@ test "live e2e full suite against release binary" {
             ttl_secs: 60
             created_at: 1
             last_used_at: 1
+            max_size_bytes: .None
         }
         write_file_str(active_meta_path, state.encode_cache_meta(active_meta))
 
@@ -461,6 +462,7 @@ test "live e2e full suite against release binary" {
             ttl_secs: 60
             created_at: 1
             last_used_at: 1
+            max_size_bytes: .None
         }
         write_file_str(stale_meta_path, state.encode_cache_meta(stale_meta))
 
@@ -882,6 +884,70 @@ test "live e2e full suite against release binary" {
 
         let down_b = run_bin(bin, ["down", "sess_builder"], work_proj, env)
         assert_cmd_ok("down sess_builder", down_b)
+
+        // =========================================================================
+        // 8. Per-cache `max_size` LRU eviction & disk-usage reporting in `ls` / `cache ls`
+        // =========================================================================
+        let quota_conf = std.path.join(work_proj, "quota.conf")
+        let quota_toml = conf_text.clone()
+        quota_toml.push("\n[[cache]]\nname = \"lrucache\"\ntarget = \"/root/.lru\"\nttl = \"7d\"\nscope = \"project\"\nmax_size = \"4K\"\n")
+        write_file_str(quota_conf, quota_toml)
+
+        let up_q = run_bin(bin, ["up", "-c", quota_conf.clone(), "--name", "sess_quota"], work_proj, env)
+        assert_cmd_ok("up sess_quota", up_q)
+
+        let fill_q = run_bin(
+            bin,
+            [
+                "exec",
+                "sess_quota",
+                "--",
+                "sh",
+                "-c",
+                "set -e; dd if=/dev/zero of=/root/.lru/f1.bin bs=1024 count=2 2>/dev/null; dd if=/dev/zero of=/root/.lru/f2.bin bs=1024 count=2 2>/dev/null; dd if=/dev/zero of=/root/.lru/f3.bin bs=1024 count=2 2>/dev/null; touch -d @1000 /root/.lru/f1.bin; touch -d @2000 /root/.lru/f2.bin; touch -d @3000 /root/.lru/f3.bin; dd if=/dev/zero of=/work/w.bin bs=1024 count=1 2>/dev/null",
+            ],
+            work_proj,
+            env,
+        )
+        assert_cmd_ok("fill quota cache", fill_q)
+
+        // `ls` table + JSON report session byte usage
+        let ls_q_tbl = run_bin(bin, ["ls"], work_proj, env)
+        assert_cmd_ok("ls table with SIZE", ls_q_tbl)
+        assert ls_q_tbl.stdout.contains("SIZE")
+
+        let ls_q_json = run_bin(bin, ["ls", "--json"], work_proj, env)
+        assert_cmd_ok("ls json with size_bytes", ls_q_json)
+        assert ls_q_json.stdout.contains("\"size_bytes\":")
+
+        // `cache ls` table + JSON report cache usage & max_size_bytes
+        let cls_q_tbl = run_bin(bin, ["cache", "ls"], work_proj, env)
+        assert_cmd_ok("cache ls table", cls_q_tbl)
+        assert cls_q_tbl.stdout.contains("SIZE\tMAX_SIZE")
+        assert cls_q_tbl.stdout.contains("4.0 KiB")
+
+        let cls_q_json = run_bin(bin, ["cache", "ls", "--json"], work_proj, env)
+        assert_cmd_ok("cache ls json", cls_q_json)
+        assert cls_q_json.stdout.contains("\"max_size_bytes\":4096")
+        assert cls_q_json.stdout.contains("\"size_bytes\":6144")
+
+        // Active cache is spared from LRU eviction while session is alive
+        let prune_active = run_bin(bin, ["cache", "prune"], work_proj, env)
+        assert_cmd_ok("cache prune spares active quota cache", prune_active)
+        let lru_dir = std.path.join(cache_dir, "caches/project/e2etest/lrucache")
+        assert (linux_ns.dir_disk_usage_bytes(lru_dir) catch { linux_ns.Error { .. } => 0u64 }) == 6144
+
+        // Tear down session, then `cache prune` LRU-evicts f1.bin (oldest) and keeps f2.bin + f3.bin
+        let down_q = run_bin(bin, ["down", "sess_quota"], work_proj, env)
+        assert_cmd_ok("down sess_quota", down_q)
+
+        let prune_lru = run_bin(bin, ["cache", "prune"], work_proj, env)
+        assert_cmd_ok("cache prune LRU", prune_lru)
+        assert prune_lru.stdout.contains("LRU evicted 1 file(s)")
+        assert !(std.sys.Fs.exists(std.path.join(lru_dir, "f1.bin")) catch { std.sys.IoError { .. } => true })
+        assert std.sys.Fs.exists(std.path.join(lru_dir, "f2.bin")) catch { std.sys.IoError { .. } => false }
+        assert std.sys.Fs.exists(std.path.join(lru_dir, "f3.bin")) catch { std.sys.IoError { .. } => false }
+        assert (linux_ns.dir_disk_usage_bytes(lru_dir) catch { linux_ns.Error { .. } => 99999u64 }) <= 4096
 
         // Report informational warm timings (no wall-clock assertions!)
         let timing_msg = "E2E TIMINGS (ms): warm_build=$warm_build_ms warm_up=$warm_up_ms warm_exec=$warm_exec_ms warm_down=$warm_down_ms warm_run=$warm_run_ms\n"

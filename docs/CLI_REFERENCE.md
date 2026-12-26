@@ -13,11 +13,11 @@
 | `venesection path [SESSION]` | — | Print the absolute host path to `<session>/work` |
 | `venesection diff [SESSION] [--work \| --upper \| --all] [--json]` | — | Safely inspect files, directories, symlinks, and overlayfs whiteouts in `work/` (default), `upper/`, or both without following guest symlinks (works on live and stale sessions) |
 | `venesection export [SESSION] <SRC_PATH> <DEST_PATH> [--upper] [--force]` | — | Safely copy a regular file or directory out of `work/` (default) or `upper/` (`--upper`) using `openat(..., O_NOFOLLOW)`. Rejects `..` traversal and symlinks in the source path; skips embedded symlinks/special files during directory export; requires `--force` to overwrite an existing destination |
-| `venesection ls [--json]` | `status` | List active and stale sessions (ID, `env_id`, status, PID, age, host `work/` path) |
+| `venesection ls [--json]` | `status` | List active and stale sessions (ID, `env_id`, status, PID, disk size, age, host `work/` path; JSON includes `size_bytes`) |
 | `venesection down [SESSION \| --all]` | `destroy`, `rm` | Stop session anchor, reap all guest PIDs, and wipe 100% of `<session>` (`work/` + `upper/`); configured caches survive |
 | `venesection run [OPTIONS] [-- <CMD...>]` | — | One-shot `up` → `enter` (or `exec <CMD...>`) → guaranteed `down` wipe on exit |
-| `venesection cache ls [--json]` | — | List persistent caches and Nix build GC roots with TTL, age, and expiry status |
-| `venesection cache prune [--dry-run]` | — | Delete expired caches and build GC roots while sparing anything bound by a live session |
+| `venesection cache ls [--json]` | — | List persistent caches and Nix build GC roots with disk size, `max_size` quota, TTL, age, and expiry status (JSON includes `size_bytes` and `max_size_bytes`) |
+| `venesection cache prune [--dry-run]` | — | Delete expired caches/build GC roots and LRU-evict inactive caches exceeding `max_size`, sparing anything bound by a live session |
 | `venesection cache rm <SCOPE/NAME>` | — | Delete one non-active cache (`shared/<name>` or `project/<proj>/<name>`) |
 | `venesection cache clear --yes` | — | Delete all non-active persistent caches |
 | `venesection --version` | `-V`, `version` | Print version (`venesection 0.1.0`) |

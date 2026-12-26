@@ -2,7 +2,6 @@
 
 What is still missing:
 
-- [ ] Per-cache `max_size` quotas with LRU eviction and byte disk-usage reporting in `ls` / `cache ls`
 - [ ] Starter `system.conf` templates (`init --template blood|rust|go|python|node`)
 - [ ] Instant Btrfs CoW session snapshots and rollback (`venesection snapshot` / `reset`)
 - [ ] Outbound network allowlist / proxy mode (`network = "host" | "none" | "allowlist"`)

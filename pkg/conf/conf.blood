@@ -41,6 +41,7 @@ pub struct CacheSpec {
     pub target: str
     pub ttl: CacheTtl
     pub scope: CacheScope
+    pub max_size_bytes: u64
 }
 
 @derive(std.Eq, std.Show)
@@ -365,7 +366,7 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
             fail err("expected array of tables for [[cache]]")
         }
         for item in items {
-            check_allowed_keys(item, "cache", ["name", "target", "ttl", "scope"])?
+            check_allowed_keys(item, "cache", ["name", "target", "ttl", "scope", "max_size"])?
             let cname = req_str(item, "cache", "name")?
             if !validate_ident(cname) {
                 fail err("invalid cache.name '$cname'")
@@ -382,11 +383,20 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
             } else {
                 fail err("invalid cache.scope '$scope_raw' (expected 'shared' or 'project')")
             }
+            let max_size_bytes: u64 = 0
+            if item.get("max_size") is .Some(ms_val) {
+                match ms_val {
+                    .Str { v } => {
+                        max_size_bytes = parse_size_bytes(v, "cache.max_size")?
+                    }
+                    _ => fail err("expected string for 'cache.max_size' (e.g. \"2G\")"),
+                }
+            }
             let dedup_key = "${scope_raw}/${cname}"
             if !seen_caches.insert(dedup_key) {
                 fail err("duplicate cache '${scope_raw}/${cname}'")
             }
-            caches.push(CacheSpec { name: cname, target, ttl, scope })
+            caches.push(CacheSpec { name: cname, target, ttl, scope, max_size_bytes })
         }
     }
 

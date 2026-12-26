@@ -4,6 +4,9 @@ pub struct PruneReport {
     pub pruned_caches: Vec<str>
     pub pruned_gc_roots: Vec<str>
     pub skipped_active: Vec<str>
+    pub lru_evicted_caches: Vec<str>
+    pub lru_files_removed: u64
+    pub lru_bytes_freed: u64
 }
 
 pub struct EnsureCachesResult {
@@ -30,7 +33,9 @@ pub fn ensure_caches_for_session(
         }
 
         let incoming_ttl = conf.ttl_to_secs(spec.ttl)
+        let incoming_max_size = spec.max_size_bytes
         let ttl_secs = incoming_ttl
+        let max_size_bytes = incoming_max_size
         let created_at = now
         let need_write = true
 
@@ -43,10 +48,12 @@ pub fn ensure_caches_for_session(
                 let dec_res = try state.decode_cache_meta(raw)
                 if dec_res is .Ok(existing) {
                     created_at = existing.created_at
+                    let existing_max = existing.max_size_bytes ?? 0u64
                     if scope_s == "shared" {
                         ttl_secs = state.merge_shared_ttl(existing.ttl_secs, incoming_ttl)
+                        max_size_bytes = state.merge_shared_max_size(existing_max, incoming_max_size)
                     }
-                    if existing.ttl_secs == ttl_secs && existing.target == spec.target && now >= existing.last_used_at && (now - existing.last_used_at) < 60 {
+                    if existing.ttl_secs == ttl_secs && existing_max == max_size_bytes && existing.target == spec.target && now >= existing.last_used_at && (now - existing.last_used_at) < 60 {
                         need_write = false
                     }
                 }
@@ -54,6 +61,7 @@ pub fn ensure_caches_for_session(
         }
 
         if need_write {
+            let max_opt: Option<u64> = if max_size_bytes > 0 { .Some(max_size_bytes) } else { .None }
             let meta = state.CacheMeta {
                 key: key.clone()
                 name: spec.name.clone()
@@ -63,6 +71,7 @@ pub fn ensure_caches_for_session(
                 ttl_secs: ttl_secs
                 created_at: created_at
                 last_used_at: now
+                max_size_bytes: max_opt
             }
             write_str_atomic(meta_path, state.encode_cache_meta(meta))?
         }
@@ -163,6 +172,9 @@ pub fn prune_caches(
         pruned_caches: []
         pruned_gc_roots: []
         skipped_active: []
+        lru_evicted_caches: []
+        lru_files_removed: 0
+        lru_bytes_freed: 0
     }
 
     let caches = list_all_caches(layout)
@@ -180,6 +192,33 @@ pub fn prune_caches(
                     e => fail cli_err("failed to wipe cache '${m.key}': ${e.msg}")
                 }
                 remove_if_present(meta_path)
+            }
+            continue
+        }
+        let m_max = m.max_size_bytes ?? 0u64
+        if m_max > 0 {
+            if active_cache_keys.contains(m.key) {
+                report.skipped_active.push(m.key.clone())
+                continue
+            }
+            let data_dir = state.cache_data_dir(layout, m.key)
+            if dry_run {
+                let used = linux_ns.dir_disk_usage_bytes(data_dir) catch {
+                    e => fail cli_err("failed to measure cache '${m.key}': ${e.msg}")
+                }
+                if used > m_max {
+                    report.lru_evicted_caches.push(m.key.clone())
+                    report.lru_bytes_freed += used - m_max
+                }
+            } else {
+                let ev = linux_ns.evict_dir_lru(data_dir, m_max) catch {
+                    e => fail cli_err("failed to LRU-evict cache '${m.key}': ${e.msg}")
+                }
+                if ev.files_removed > 0 {
+                    report.lru_evicted_caches.push(m.key.clone())
+                    report.lru_files_removed += ev.files_removed
+                    report.lru_bytes_freed += ev.bytes_freed
+                }
             }
         }
     }
@@ -236,8 +275,22 @@ priv fn format_age(now: u64, ts: u64) -> str {
 }
 
 @derive(std.Json)
+priv struct CacheLsItem {
+    pub key: str
+    pub name: str
+    pub scope: str
+    pub project: str
+    pub target: str
+    pub ttl_secs: i64
+    pub created_at: u64
+    pub last_used_at: u64
+    pub size_bytes: u64
+    pub max_size_bytes: u64
+}
+
+@derive(std.Json)
 priv struct CacheListJson {
-    pub caches: Vec<state.CacheMeta>
+    pub caches: Vec<CacheLsItem>
     pub gc_roots: Vec<state.GcRootMeta>
 }
 
@@ -245,21 +298,44 @@ pub fn cmd_cache_ls(
     layout: state.Layout,
     as_json: bool,
     now: u64,
-) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+) needs { std.sys.Fs, std.sys.Stdio, linux_ns.Linux } fails { CliError } {
     let caches = list_all_caches(layout)
     let roots = list_all_gc_roots(layout)
+    let items: Vec<CacheLsItem> = []
+    for c in caches {
+        let data_dir = state.cache_data_dir(layout, c.key)
+        let sz = linux_ns.dir_disk_usage_bytes(data_dir) catch { linux_ns.Error { .. } => 0u64 }
+        items.push(CacheLsItem {
+            key: c.key.clone()
+            name: c.name.clone()
+            scope: c.scope.clone()
+            project: c.project.clone()
+            target: c.target.clone()
+            ttl_secs: c.ttl_secs
+            created_at: c.created_at
+            last_used_at: c.last_used_at
+            size_bytes: sz
+            max_size_bytes: c.max_size_bytes ?? 0u64
+        })
+    }
     let out = ""
     if as_json {
-        let payload = CacheListJson { caches: caches, gc_roots: roots }
+        let payload = CacheListJson { caches: items, gc_roots: roots }
         out = std.json.encode(payload)
         out.push("\n")
     } else {
-        if caches.is_empty() && roots.is_empty() {
+        if items.is_empty() && roots.is_empty() {
             out = "No persistent caches or build GC roots.\n"
         } else {
-            if !caches.is_empty() {
-                out.push("KEY\tSCOPE\tTARGET\tTTL\tAGE\tSTATUS\n")
-                for c in caches {
+            if !items.is_empty() {
+                out.push("KEY\tSCOPE\tTARGET\tSIZE\tMAX_SIZE\tTTL\tAGE\tSTATUS\n")
+                for c in items {
+                    let size_s = state.format_bytes(c.size_bytes)
+                    let max_s = if c.max_size_bytes == 0 {
+                        "unlimited"
+                    } else {
+                        state.format_bytes(c.max_size_bytes)
+                    }
                     let ttl_s = format_ttl_secs(c.ttl_secs)
                     let age_s = format_age(now, c.last_used_at)
                     let status = if state.is_expired(c.ttl_secs, c.last_used_at, now) {
@@ -267,7 +343,7 @@ pub fn cmd_cache_ls(
                     } else {
                         "active"
                     }
-                    out.push("${c.key}\t${c.scope}\t${c.target}\t$ttl_s\t$age_s\t$status\n")
+                    out.push("${c.key}\t${c.scope}\t${c.target}\t$size_s\t$max_s\t$ttl_s\t$age_s\t$status\n")
                 }
             }
             if !roots.is_empty() {

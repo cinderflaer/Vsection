@@ -191,11 +191,38 @@ test "JSON round-trips for SessionRecord, CacheMeta, GcRootMeta" {
         ttl_secs: 1209600
         created_at: 1700000000
         last_used_at: 1700000500
+        max_size_bytes: .None
     }
     let cm_json = encode_cache_meta(cm)
+    assert !cm_json.contains("max_size_bytes")
     let cm2 = decode_cache_meta(cm_json)?
     assert cm2.key == "shared/cargo"
     assert cm2.ttl_secs == 1209600
+    assert cm2.max_size_bytes == .None
+
+    let cm_q = CacheMeta {
+        key: "shared/cargo"
+        name: "cargo"
+        scope: "shared"
+        project: ""
+        target: "/root/.cargo"
+        ttl_secs: 1209600
+        created_at: 1700000000
+        last_used_at: 1700000500
+        max_size_bytes: .Some(4096)
+    }
+    let cm_q_json = encode_cache_meta(cm_q)
+    assert cm_q_json.contains("max_size_bytes")
+    let cm_q2 = decode_cache_meta(cm_q_json)?
+    assert cm_q2.max_size_bytes == .Some(4096)
+
+    // Legacy cache meta JSON missing max_size_bytes decodes with max_size_bytes = .None
+    let legacy_cm = """
+    {"key":"shared/old","name":"old","scope":"shared","project":"","target":"/root/.old","ttl_secs":3600,"created_at":1,"last_used_at":2}
+    """
+    let cm_old = decode_cache_meta(legacy_cm)?
+    assert cm_old.key == "shared/old"
+    assert cm_old.max_size_bytes == .None
 
     let gm = GcRootMeta {
         env_id: "0123456789abcdef"
@@ -208,4 +235,21 @@ test "JSON round-trips for SessionRecord, CacheMeta, GcRootMeta" {
     let gm2 = decode_gc_meta(gm_json)?
     assert gm2.env_id == "0123456789abcdef"
     assert gm2.ttl_secs == -1
+}
+
+test "merge_shared_max_size and format_bytes" {
+    assert merge_shared_max_size(0, 0) == 0
+    assert merge_shared_max_size(0, 4096) == 4096
+    assert merge_shared_max_size(4096, 0) == 4096
+    assert merge_shared_max_size(2048, 4096) == 4096
+    assert merge_shared_max_size(8192, 4096) == 8192
+
+    assert format_bytes(0) == "0 B"
+    assert format_bytes(512) == "512 B"
+    assert format_bytes(1023) == "1023 B"
+    assert format_bytes(1024) == "1.0 KiB"
+    assert format_bytes(1536) == "1.5 KiB"
+    assert format_bytes(2 * 1024 * 1024) == "2.0 MiB"
+    assert format_bytes(1288490189) == "1.2 GiB"
+    assert format_bytes(1024 * 1024 * 1024 * 1024) == "1.0 TiB"
 }
