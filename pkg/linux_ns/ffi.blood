@@ -61,6 +61,11 @@ pub const SOCK_CLOEXEC: i32 = 524288
 pub const FICLONE: u64 = 0x40049409
 pub const EOPNOTSUPP: i32 = 95
 
+pub const PAR_MAX_WORKERS: u64 = 4
+pub const PAR_MIN_DIRS: u64 = 4
+pub const PAR_MIN_ENTRIES: u64 = 64
+pub const PAR_EXPAND_MAX_DIRS: u64 = 8
+
 pub const PR_SET_PDEATHSIG: i32 = 1
 pub const WNOHANG: i32 = 1
 pub const SIGKILL: i32 = 9

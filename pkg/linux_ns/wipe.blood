@@ -249,54 +249,317 @@ priv fn open_child_dir_writable(parent_fd: i32, cname: std.ffi.CStr, label: str)
     }
 }
 
-priv fn wipe_dirfd_contents(dirfd: i32, dir_label: str) needs { Linux } fails { Error } {
-    let entries = read_dirfd_entries(dirfd, dir_label)?
-    for entry in entries {
-        let child_name = entry.name
-        let dtype = entry.dtype
-        provide { std.mem.Arena } {
-            let cname = cstr_or_err(child_name)?
-            let is_dir = if dtype == DT_DIR {
-                true
-            } else if dtype != DT_UNKNOWN {
-                false
-            } else {
-                let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
-                let _ = Linux.fstatat(dirfd, cname, mut st, AT_SYMLINK_NOFOLLOW) catch {
-                    e => {
-                        if e.code == std.os.ENOENT {
-                            continue
-                        }
-                        fail errno_error("fstatat($dir_label/$child_name)", e)
-                    }
-                }
-                (read_u32_le(st, STAT_MODE_OFF) & S_IFMT) == S_IFDIR
-            }
+priv struct WipeItem {
+    pub parent_fd: i32
+    pub parent_label: str
+    pub name: str
+    pub dtype: u8
+}
 
-            if !is_dir {
-                // Fast path: zero lstat, direct relative unlinkat (never follows symlinks).
-                let _ = Linux.unlinkat(dirfd, cname, 0) catch {
-                    e => {
-                        if e.code != std.os.ENOENT {
-                            fail errno_error("unlinkat($dir_label/$child_name)", e)
-                        }
-                        0i32
+priv struct WipeBatch {
+    pub items: Vec<WipeItem>
+}
+
+priv fn wipe_entry_at(
+    dirfd: i32,
+    dir_label: str,
+    child_name: str,
+    dtype: u8,
+) needs { Linux } fails { Error } {
+    provide { std.mem.Arena } {
+        let cname = cstr_or_err(child_name)?
+        let is_dir = if dtype == DT_DIR {
+            true
+        } else if dtype != DT_UNKNOWN {
+            false
+        } else {
+            let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+            let _ = Linux.fstatat(dirfd, cname, mut st, AT_SYMLINK_NOFOLLOW) catch {
+                e => {
+                    if e.code == std.os.ENOENT {
+                        return
                     }
+                    fail errno_error("fstatat($dir_label/$child_name)", e)
                 }
-            } else {
-                let child_fd = open_child_dir_writable(dirfd, cname, "$dir_label/$child_name")?
-                let wres = try wipe_dirfd_contents(child_fd, "$dir_label/$child_name")
-                close_quiet(child_fd)
-                if wres is .Err(err) {
-                    fail err
-                }
-                unlinkat_dir_retry(dirfd, cname, "$dir_label/$child_name")?
             }
+            (read_u32_le(st, STAT_MODE_OFF) & S_IFMT) == S_IFDIR
+        }
+
+        if !is_dir {
+            // Fast path: zero lstat, direct relative unlinkat (never follows symlinks).
+            let _ = Linux.unlinkat(dirfd, cname, 0) catch {
+                e => {
+                    if e.code != std.os.ENOENT {
+                        fail errno_error("unlinkat($dir_label/$child_name)", e)
+                    }
+                    0i32
+                }
+            }
+        } else {
+            let child_fd = open_child_dir_writable(dirfd, cname, "$dir_label/$child_name")?
+            let wres = try wipe_dirfd_contents(child_fd, "$dir_label/$child_name")
+            close_quiet(child_fd)
+            if wres is .Err(err) {
+                fail err
+            }
+            unlinkat_dir_retry(dirfd, cname, "$dir_label/$child_name")?
         }
     }
 }
 
+priv fn wipe_dirfd_contents(dirfd: i32, dir_label: str) needs { Linux } fails { Error } {
+    let entries = read_dirfd_entries(dirfd, dir_label)?
+    for entry in entries {
+        wipe_entry_at(dirfd, dir_label, entry.name, entry.dtype)?
+    }
+}
+
+@derive(Copy)
+priv struct WorkerProc {
+    pub pid: i32
+    pub err_fd: i32
+}
+
+priv fn write_worker_err(fd: i32, err: Error) needs { Linux } {
+    let payload = "${err.code}:${err.msg}"
+    let _ = try_write_all_fd(fd, std.bytes.of_str(payload))
+}
+
+priv fn parse_worker_err(raw: str) -> Error {
+    let colon = raw.find(":") catch { NotFound => return Error { code: -1, msg: raw.clone() } }
+    let code_str = raw[0..colon].clone()
+    let msg = raw[(colon + 1)..raw.len()].clone()
+    let code = std.num.parse_i64(code_str) catch {
+        std.Malformed { .. } => -1i64
+        std.Overflow { .. } => -1i64
+    }
+    Error { code: code.to_i32(), msg: msg }
+}
+
+priv fn record_first_err(mut first_err: Option<Error>, next_err: Option<Error>) {
+    if first_err.is_none() {
+        first_err = next_err.clone()
+    }
+}
+
+priv fn reap_workers(workers: [WorkerProc], mut first_err: Option<Error>) needs { Linux } {
+    for w in workers {
+        let err_res = try read_all_fd(w.err_fd, 4096)
+        close_quiet(w.err_fd)
+        let status_res = try waitpid_blocking(w.pid)
+        match status_res {
+            .Ok(status) => {
+                let code = wait_status_to_exit_code(status)
+                if code != 0 {
+                    let parsed = match err_res {
+                        .Ok(txt) => {
+                            if !txt.is_empty() {
+                                parse_worker_err(txt)
+                            } else {
+                                Error { code: -1, msg: "parallel worker exited with code $code" }
+                            }
+                        }
+                        .Err(_) => Error { code: -1, msg: "parallel worker exited with code $code" }
+                    }
+                    record_first_err(mut first_err, .Some(parsed))
+                }
+            }
+            .Err(e) => record_first_err(mut first_err, .Some(e))
+        }
+    }
+}
+
+priv fn run_wipe_batch(batch: WipeBatch) -> Option<Error> needs { Linux } {
+    for item in batch.items {
+        let res = try wipe_entry_at(item.parent_fd, item.parent_label, item.name, item.dtype)
+        if res is .Err(err) {
+            return .Some(err)
+        }
+    }
+    .None
+}
+
+priv fn run_wipe_items_parallel(move items: Vec<WipeItem>, dir_count: u64) needs { Linux } fails { Error } {
+    let total = items.len()
+    if total == 0 {
+        return
+    }
+    if total < PAR_MIN_ENTRIES && dir_count < PAR_MIN_DIRS {
+        let err = run_wipe_batch(WipeBatch { items: move items })
+        if err is .Some(e) {
+            fail e
+        }
+        return
+    }
+
+    let num_workers = if total < PAR_MAX_WORKERS { total } else { PAR_MAX_WORKERS }
+    let buckets: Vec<Vec<WipeItem>> = []
+    for _ in 0..num_workers {
+        buckets.push([])
+    }
+    for i in 0..total {
+        let b = i % num_workers
+        buckets[b].push(items[i].clone())
+    }
+
+    let first_err: Option<Error> = .None
+    let workers: Vec<WorkerProc> = []
+
+    // Spawn worker processes 1..num_workers via Linux.fork() (pure Blood, inherits `Linux`,
+    // zero persistent threads). Bucket 0 runs inline on the parent while workers run concurrently.
+    // Every worker MUST be reaped via waitpid before returning (strict fork-safety).
+    for w in 1..num_workers {
+        let batch = WipeBatch { items: std.mem.take(mut buckets[w]) }
+        let fds = Vec.filled<i32>(2, -1)
+        let pipe_res = try Linux.pipe(mut fds)
+        if pipe_res.is_err() {
+            record_first_err(mut first_err, run_wipe_batch(batch))
+            continue
+        }
+        let fork_res = try Linux.fork()
+        match fork_res {
+            .Ok(pid) => {
+                if pid == 0 {
+                    close_quiet(fds[0])
+                    let child_err = run_wipe_batch(batch)
+                    if child_err is .Some(err) {
+                        write_worker_err(fds[1], err)
+                        close_quiet(fds[1])
+                        Linux.exit_raw(1)
+                    }
+                    close_quiet(fds[1])
+                    Linux.exit_raw(0)
+                }
+                close_quiet(fds[1])
+                workers.push(WorkerProc { pid: pid, err_fd: fds[0] })
+            }
+            .Err(_) => {
+                close_quiet(fds[0])
+                close_quiet(fds[1])
+                record_first_err(mut first_err, run_wipe_batch(batch))
+            }
+        }
+    }
+
+    // Run bucket 0 inline while child workers execute concurrently.
+    record_first_err(mut first_err, run_wipe_batch(WipeBatch { items: std.mem.take(mut buckets[0]) }))
+
+    // Unconditionally reap EVERY child worker (including after errors).
+    reap_workers(workers, mut first_err)
+
+    if first_err is .Some(e) {
+        fail e
+    }
+}
+
+priv fn wipe_dirfd_root(root_fd: i32, root_label: str) needs { Linux } fails { Error } {
+    let entries = read_dirfd_entries(root_fd, root_label)?
+    let l1_dir_count: u64 = 0
+    for entry in entries {
+        if entry.dtype == DT_DIR {
+            l1_dir_count += 1
+        }
+    }
+
+    // When top-level has 1..PAR_EXPAND_MAX_DIRS directories (e.g. <session>/{work,upper,ovl_work,merged}
+    // or project/{src,target}), expand one level so large subtrees balance across all workers
+    // without opening excessive fds on flat 10k-dir trees like node_modules/.
+    if l1_dir_count >= 1 && l1_dir_count <= PAR_EXPAND_MAX_DIRS {
+        let expanded_fds: Vec<i32> = []
+        let expanded_names: Vec<str> = []
+        let items: Vec<WipeItem> = []
+        let sub_dir_count: u64 = 0
+        let expand_err: Option<Error> = .None
+
+        for entry in entries {
+            let child_name = entry.name
+            let dtype = entry.dtype
+            if dtype == DT_DIR {
+                let open_res: Result<i32, Error> = try {
+                    provide { std.mem.Arena } {
+                        let cname = cstr_or_err(child_name)?
+                        open_child_dir_writable(root_fd, cname, "$root_label/$child_name")?
+                    }
+                }
+                match open_res {
+                    .Ok(child_fd) => {
+                        expanded_fds.push(child_fd)
+                        expanded_names.push(child_name.clone())
+                        let child_label = "$root_label/$child_name"
+                        let list_res = try read_dirfd_entries(child_fd, child_label)
+                        match list_res {
+                            .Ok(sub_entries) => {
+                                for se in sub_entries {
+                                    if se.dtype == DT_DIR {
+                                        sub_dir_count += 1
+                                    }
+                                    items.push(WipeItem {
+                                        parent_fd: child_fd
+                                        parent_label: child_label.clone()
+                                        name: se.name
+                                        dtype: se.dtype
+                                    })
+                                }
+                            }
+                            .Err(err) => {
+                                expand_err = .Some(err)
+                                break
+                            }
+                        }
+                    }
+                    .Err(err) => {
+                        expand_err = .Some(err)
+                        break
+                    }
+                }
+            } else {
+                items.push(WipeItem {
+                    parent_fd: root_fd
+                    parent_label: root_label.clone()
+                    name: child_name.clone()
+                    dtype: dtype
+                })
+            }
+        }
+
+        let work_res: Result<(), Error> = if expand_err is .Some(e) {
+            .Err(e)
+        } else {
+            try run_wipe_items_parallel(move items, sub_dir_count)
+        }
+
+        // All workers have been joined before we close any expanded parent fds.
+        for fd in expanded_fds {
+            close_quiet(fd)
+        }
+        if work_res is .Err(err) {
+            fail err
+        }
+        for name in expanded_names {
+            provide { std.mem.Arena } {
+                let cname = cstr_or_err(name)?
+                unlinkat_dir_retry(root_fd, cname, "$root_label/$name")?
+            }
+        }
+        return
+    }
+
+    // Flat directory or many top-level dirs (e.g. node_modules/): partition level 1 directly.
+    let items: Vec<WipeItem> = []
+    for entry in entries {
+        items.push(WipeItem {
+            parent_fd: root_fd
+            parent_label: root_label.clone()
+            name: entry.name
+            dtype: entry.dtype
+        })
+    }
+    run_wipe_items_parallel(move items, l1_dir_count)?
+}
+
 /// Recursively deletes `path` using `lstat`, `O_NOFOLLOW`, and `*at` syscalls, NEVER following symlinks.
+/// Fans out large multi-branch trees across a bounded `Linux.fork()` worker pool and reaps all
+/// workers via `waitpid` before returning (zero persistent threads, strictly fork-safe).
 pub fn wipe_dir_safe(path: str) needs { Linux } fails { Error } {
     let is_dir = false
     provide { std.mem.Arena } {
@@ -339,7 +602,7 @@ pub fn wipe_dir_safe(path: str) needs { Linux } fails { Error } {
                     fail errno_error("open($path)", e)
                 }
             }
-            let wres = try wipe_dirfd_contents(root_fd, path)
+            let wres = try wipe_dirfd_root(root_fd, path)
             close_quiet(root_fd)
             if wres is .Err(err) {
                 fail err

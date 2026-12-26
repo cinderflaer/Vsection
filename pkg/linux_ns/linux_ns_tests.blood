@@ -537,3 +537,124 @@ test "export_from_scope handles safe exports and rejects all symlink attacks" {
         assert stat_path_kind("$out_dir/pwn4")? == 0
     }
 }
+
+test "parallel copy_tree_cow and wipe_dir_safe handle 24x64 (1536+) multi-branch tree safely" {
+    provide { Linux } {
+        let base = make_test_root("par-fs")?
+        defer {
+            let _ = try wipe_dir_safe(base)
+        }
+
+        let sentinel = std.path.join(base, "host_sentinel")
+        let src = std.path.join(base, "src")
+        let dst = std.path.join(base, "dst")
+        mkdir_p(sentinel, 0o755)?
+        mkdir_p(src, 0o755)?
+        write_test_file("$sentinel/keep.txt", "host-sentinel-intact")?
+
+        // Build 24 top-level subdirs x 64 files = 1,536 regular files + nested dirs,
+        // executable scripts, relative symlinks, and absolute symlinks to the host sentinel.
+        for d in 0..24 {
+            let sub = "$src/pkg_$d"
+            mkdir_p("$sub/nested", 0o755)?
+            for f in 0..64 {
+                write_file_create("$sub/file_$f.txt", "d=$d,f=$f", 0o644)?
+            }
+            write_file_create("$sub/nested/run.sh", "#!/bin/sh\necho $d\n", 0o755)?
+            create_symlink("file_0.txt", "$sub/rel_link.txt")?
+            create_symlink(sentinel, "$sub/abs_escape")?
+        }
+
+        // Parallel copy (24 top-level dirs > PAR_EXPAND_MAX_DIRS -> direct level-1 fan-out).
+        copy_tree_cow(src, dst)?
+
+        // Verify every file, executable mode, and symlink across all 24 subdirs.
+        for d in 0..24 {
+            let sub_dst = "$dst/pkg_$d"
+            for f in 0..64 {
+                assert read_file_fd_text("$sub_dst/file_$f.txt")? == "d=$d,f=$f"
+            }
+            assert read_file_fd_text("$sub_dst/nested/run.sh")? == "#!/bin/sh\necho $d\n"
+            assert read_file_fd_text("$sub_dst/rel_link.txt")? == "d=$d,f=0"
+
+            provide { std.mem.Arena } {
+                let crun = cstr_or_err("$sub_dst/nested/run.sh")?
+                let st_run = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+                let _ = Linux.lstat(crun, mut st_run) catch { e => fail errno_error("lstat(run)", e) }
+                assert (read_u32_le(st_run, STAT_MODE_OFF) & 0o111) == 0o111
+
+                let cesc = cstr_or_err("$sub_dst/abs_escape")?
+                let st_esc = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+                let _ = Linux.lstat(cesc, mut st_esc) catch { e => fail errno_error("lstat(esc)", e) }
+                assert (read_u32_le(st_esc, STAT_MODE_OFF) & S_IFMT) == S_IFLNK
+            }
+        }
+
+        // Mark several subdirs read-only (0555) to verify parallel wipe handles permissions.
+        for d in [0u64, 7u64, 15u64, 23u64] {
+            provide { std.mem.Arena } {
+                let cro = cstr_or_err("$dst/pkg_$d/nested")?
+                let _ = Linux.chmod(cro, 0o555) catch { e => fail errno_error("chmod(nested)", e) }
+                let cp = cstr_or_err("$dst/pkg_$d")?
+                let _ = Linux.chmod(cp, 0o555) catch { e => fail errno_error("chmod(pkg)", e) }
+            }
+        }
+
+        // Parallel wipe deletes 100% of dst while leaving src and host sentinel untouched.
+        wipe_dir_safe(dst)?
+        assert stat_path_kind(dst)? == 0
+        assert stat_path_kind("$sentinel/keep.txt")? == 2
+        assert read_file_fd_text("$sentinel/keep.txt")? == "host-sentinel-intact"
+
+        // Also exercise the 1-level expansion path (single `work/` dir holding 24 subdirs).
+        let session = std.path.join(base, "session")
+        let session_work = std.path.join(session, "work")
+        mkdir_p(session_work, 0o755)?
+        mkdir_p("$session/upper", 0o755)?
+        write_test_file("$session/upper/marker.txt", "ok")?
+        copy_tree_cow(src, "$session_work/copied")?
+        assert read_file_fd_text("$session_work/copied/pkg_12/file_33.txt")? == "d=12,f=33"
+        wipe_dir_safe(session)?
+        assert stat_path_kind(session)? == 0
+        assert read_file_fd_text("$sentinel/keep.txt")? == "host-sentinel-intact"
+    }
+}
+
+test "parallel worker pool propagates errors cleanly and reaps all workers" {
+    provide { Linux } {
+        let base = make_test_root("par-err")?
+        defer {
+            let _ = try wipe_dir_safe(base)
+        }
+
+        let src = std.path.join(base, "src")
+        let dst = std.path.join(base, "dst")
+        mkdir_p(src, 0o755)?
+        for d in 0..8 {
+            mkdir_p("$src/dir_$d", 0o755)?
+            write_test_file("$src/dir_$d/ok.txt", "ok-$d")?
+        }
+
+        // Make one subdir unreadable (0000) so at least one worker fails cleanly.
+        let blocked = "$src/dir_5/secret"
+        mkdir_p(blocked, 0o755)?
+        write_test_file("$blocked/x.txt", "no")?
+        provide { std.mem.Arena } {
+            let cb = cstr_or_err(blocked)?
+            let _ = Linux.chmod(cb, 0o000) catch { e => fail errno_error("chmod(0000)", e) }
+        }
+
+        let res = try copy_tree_cow(src, dst)
+        // Restore permissions so defer wipe cleans up reliably even as non-root.
+        provide { std.mem.Arena } {
+            let cb = cstr_or_err(blocked)?
+            let _ = Linux.chmod(cb, 0o755) catch { std.os.Errno { .. } => 0i32 }
+        }
+
+        // If running as unprivileged user, copy_tree_cow MUST report the worker error.
+        let uid = Linux.getuid()
+        if uid != 0 {
+            assert res.is_err()
+        }
+    }
+}
