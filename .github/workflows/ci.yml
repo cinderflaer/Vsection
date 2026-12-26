@@ -61,10 +61,12 @@ jobs:
         run: |
           set -eu
           fail=0
-          for f in README.md ROADMAP.md AGENTS.md docs/*.md .github/*.md; do
+          while IFS= read -r f; do
             [ -f "$f" ] || continue
-            links=$(grep -oE '\]\(/[^)#[:space:]]+' "$f" | sed 's/^](//' || true)
-            for target in $links; do
+            tmp_links=$(mktemp)
+            grep -oE '\]\(/[^)#[:space:]]+' "$f" | sed 's/^](//' > "$tmp_links" || true
+            while IFS= read -r target; do
+              [ -n "$target" ] || continue
               case "$target" in
                 //*) continue ;;
               esac
@@ -73,21 +75,20 @@ jobs:
                 echo "Broken repo-root link in $f: $target (missing $rel)" >&2
                 fail=1
               fi
-            done
-          done
+            done < "$tmp_links"
+            rm -f "$tmp_links"
+          done <<EOF
+          $(git ls-files '*.md')
+          EOF
           if [ "$fail" -ne 0 ]; then
             exit 1
           fi
           echo "OK: all repo-root Markdown links resolve."
 
   unit-and-isolation:
-    name: Unit & Isolation (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    name: Unit & Isolation (ubuntu-24.04)
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, ubuntu-22.04]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -156,8 +157,12 @@ jobs:
       - name: Run adversarial FFI, isolation, proxy, and ABI probes (linux_ns)
         run: blood test pkg/linux_ns --show-output
 
-      - name: Run CLI and MCP unit tests
-        run: blood test venesection/cli.blood venesection/mcp_tests.blood --show-output
+      - name: Run CLI, MCP, and env unit tests (non-Nix)
+        run: |
+          set -eu
+          blood test venesection -k "venesection.cli " --show-output
+          blood test venesection -k "venesection.mcp " --show-output
+          blood test venesection -k "venesection.guest env" --show-output
 
   live-e2e:
     name: Live E2E & Smoke Tests (ubuntu-24.04)

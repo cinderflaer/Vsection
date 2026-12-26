@@ -1387,7 +1387,7 @@ test "E2E mock-shim nspawn backend: run, up, ls --json, down, and session wipe" 
         let nspawn_shim = std.path.join(tmp.path(), "mock-nspawn.sh")
         make_exec_script(
             nspawn_shim,
-            "#!/bin/sh\nprintf '%s\\n' \"$$@\" > '$argv_log'\nfor a in \"$$@\"; do\n  if [ \"$$a\" = \"echo\" ]; then\n    echo NSPAWN_SHIM_OK\n    exit 0\n  fi\ndone\nexec sleep 60\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$$@\" > '$argv_log.tmp' && mv -f '$argv_log.tmp' '$argv_log'\nfor a in \"$$@\"; do\n  if [ \"$$a\" = \"echo\" ]; then\n    echo NSPAWN_SHIM_OK\n    exit 0\n  fi\ndone\nexec sleep 60\n",
         )
 
         let base_env = build_test_env(state_dir, cache_dir, home_dir)
@@ -1459,7 +1459,7 @@ test "E2E mock-shim vm backend: preflight failure, up spawns virtiofsd + qemu, l
         let qemu_shim = std.path.join(tmp.path(), "mock-qemu.sh")
         make_exec_script(
             qemu_shim,
-            "#!/bin/sh\nprintf '%s\\n' \"$$@\" > '$qemu_argv_log'\nexec sleep 60\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$$@\" > '$qemu_argv_log.tmp' && mv -f '$qemu_argv_log.tmp' '$qemu_argv_log'\nexec sleep 60\n",
         )
 
         let vfs_shim = std.path.join(tmp.path(), "mock-virtiofsd.sh")
