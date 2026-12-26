@@ -29,6 +29,7 @@ pub const O_RDONLY: i32 = 0
 pub const O_WRONLY: i32 = 1
 pub const O_RDWR: i32 = 2
 pub const O_CREAT: i32 = 64
+pub const O_EXCL: i32 = 128
 pub const O_TRUNC: i32 = 512
 pub const O_NONBLOCK: i32 = 2048
 pub const O_DIRECTORY: i32 = 65536
@@ -44,9 +45,13 @@ pub const DT_REG: u8 = 8
 pub const DT_LNK: u8 = 10
 
 pub const S_IFMT: u32 = 0o170000
+pub const S_IFIFO: u32 = 0o010000
+pub const S_IFCHR: u32 = 0o020000
 pub const S_IFDIR: u32 = 0o040000
-pub const S_IFLNK: u32 = 0o120000
+pub const S_IFBLK: u32 = 0o060000
 pub const S_IFREG: u32 = 0o100000
+pub const S_IFLNK: u32 = 0o120000
+pub const S_IFSOCK: u32 = 0o140000
 
 pub const AF_UNIX: i32 = 1
 pub const SOCK_STREAM: i32 = 1
@@ -66,6 +71,8 @@ pub const POLLIN: i16 = 1
 
 pub const STAT_BUF_SIZE: u64 = 144
 pub const STAT_MODE_OFF: u64 = 24
+pub const STAT_RDEV_OFF: u64 = 40
+pub const STAT_SIZE_OFF: u64 = 48
 pub const DIRENT_RECLEN_OFF: u64 = 16
 pub const DIRENT_TYPE_OFF: u64 = 18
 pub const DIRENT_NAME_OFF: u64 = 19
@@ -169,6 +176,12 @@ priv fn read_u32_le(buf: [u8], off: u64) -> u32 {
     let b2 = buf[off + 2].to_u32()
     let b3 = buf[off + 3].to_u32()
     b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv fn read_u64_le(buf: [u8], off: u64) -> u64 {
+    let lo = read_u32_le(buf, off).to_u64()
+    let hi = read_u32_le(buf, off + 4).to_u64()
+    lo | (hi << 32)
 }
 
 priv fn put_i32_le(mut buf: [u8], off: u64, val: i32) {

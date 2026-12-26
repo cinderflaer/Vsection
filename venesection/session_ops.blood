@@ -674,6 +674,110 @@ pub fn cmd_path(
     write_stdout("${rec.workdir_host}\n")?
 }
 
+priv fn pick_any_session(
+    layout: state.Layout,
+    requested: Option<str>,
+) -> state.SessionRecord needs { std.sys.Fs, linux_ns.Linux } fails { CliError } {
+    // O(1) fast path when the caller names an exact session ID (works for both live and stale sessions).
+    if requested is .Some(req_id) {
+        if try_load_session_direct(layout, req_id) is .Some(rec) {
+            return rec
+        }
+    }
+    let loaded = load_all_sessions(layout)
+    let local_proj = resolve_local_project_name()
+    let sel = try state.select_session(loaded.records, loaded.alive, requested, local_proj)
+    match sel {
+        .Ok(rec) => rec
+        .Err(e) => {
+            if requested.is_none() && loaded.records.len() == 1 {
+                loaded.records[0].clone()
+            } else {
+                fail cli_err(e.msg)
+            }
+        }
+    }
+}
+
+pub fn cmd_diff(
+    layout: state.Layout,
+    opts: DiffOptions,
+) needs { std.sys.Fs, std.sys.Stdio, linux_ns.Linux } fails { CliError } {
+    let rec = pick_any_session(layout, opts.session)?
+    let sdir = state.session_dir(layout, rec.id)
+    let entries: Vec<linux_ns.DiffEntry> = []
+
+    let scan_work = match opts.scope {
+        .Work => true
+        .All => true
+        .Upper => false
+    }
+    let scan_upper = match opts.scope {
+        .Upper => true
+        .All => true
+        .Work => false
+    }
+
+    if scan_work {
+        let wdir = std.path.join(sdir, "work")
+        let work_entries = linux_ns.scan_tree_safe(wdir, "work") catch {
+            e => fail cli_err("diff failed scanning work/: ${e.msg}")
+        }
+        for entry in work_entries {
+            entries.push(entry.clone())
+        }
+    }
+    if scan_upper {
+        let udir = std.path.join(sdir, "upper")
+        let upper_entries = linux_ns.scan_tree_safe(udir, "upper") catch {
+            e => fail cli_err("diff failed scanning upper/: ${e.msg}")
+        }
+        for entry in upper_entries {
+            entries.push(entry.clone())
+        }
+    }
+
+    linux_ns.sort_diff_entries(mut entries)
+
+    let out = ""
+    if opts.as_json {
+        out = std.json.encode(entries)
+        out.push("\n")
+    } else if entries.is_empty() {
+        out = "No changes.\n"
+    } else {
+        out.push("SCOPE\tKIND\tSIZE\tPATH\n")
+        for e in entries {
+            out.push("${e.scope}\t${e.kind}\t${e.size}\t${e.path}")
+            if e.link_target is .Some(tgt) {
+                out.push(" -> $tgt")
+            }
+            out.push("\n")
+        }
+    }
+    write_stdout(out)?
+}
+
+pub fn cmd_export(
+    layout: state.Layout,
+    opts: ExportOptions,
+) needs { std.sys.Fs, std.sys.Stdio, linux_ns.Linux } fails { CliError } {
+    let rec = pick_any_session(layout, opts.session)?
+    let sdir = state.session_dir(layout, rec.id)
+    let sub = if opts.upper { "upper" } else { "work" }
+    let scope: linux_ns.ExportScope = if opts.upper { .Upper } else { .Work }
+    let scope_root = std.path.join(sdir, sub)
+    let rep = linux_ns.export_from_scope(scope_root, opts.src_path, scope, opts.dest_path, opts.force) catch {
+        e => fail cli_err("export failed: ${e.msg}")
+    }
+    let msg = "Exported ${rep.files_copied} file(s), ${rep.dirs_created} dir(s) to ${opts.dest_path}"
+    if rep.skipped > 0 {
+        msg.push(" (skipped ${rep.skipped} non-regular/symlink)")
+    }
+    msg.push("\n")
+    write_stdout(msg)?
+}
+
 @derive(std.Json)
 priv struct SessionLsItem {
     pub id: str

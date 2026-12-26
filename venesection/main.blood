@@ -64,6 +64,16 @@ priv fn dispatch(cmd: Command) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
             cmd_path(layout, session)?
             0
         }
+        .Diff { opts } => {
+            let layout = resolve_layout_from_env()?
+            cmd_diff(layout, opts)?
+            0
+        }
+        .Export { opts } => {
+            let layout = resolve_layout_from_env()?
+            cmd_export(layout, opts)?
+            0
+        }
         .Ls { as_json } => {
             let layout = resolve_layout_from_env()?
             cmd_ls(layout, as_json)?

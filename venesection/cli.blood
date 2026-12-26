@@ -55,6 +55,27 @@ pub enum CacheCommand {
     Clear { confirmed: bool }
 }
 
+@derive(Copy)
+pub enum DiffScope {
+    Work
+    Upper
+    All
+}
+
+pub struct DiffOptions {
+    pub session: Option<str>
+    pub scope: DiffScope
+    pub as_json: bool
+}
+
+pub struct ExportOptions {
+    pub session: Option<str>
+    pub src_path: str
+    pub dest_path: str
+    pub upper: bool
+    pub force: bool
+}
+
 pub enum Command {
     Help
     Version
@@ -65,6 +86,8 @@ pub enum Command {
     Enter { session: Option<str> }
     Exec { opts: ExecOptions }
     Path { session: Option<str> }
+    Diff { opts: DiffOptions }
+    Export { opts: ExportOptions }
     Ls { as_json: bool }
     Down { session: Option<str>, all: bool }
     Run { opts: RunOptions }
@@ -91,6 +114,9 @@ pub fn usage_text() -> str {
     out.push("  enter [SESSION]                                Interactive root login shell (aliases: login, shell)\n")
     out.push("  exec [SESSION] [--cwd DIR] [--] <CMD...>       Run command inside session\n")
     out.push("  path [SESSION]                                 Print absolute host path to session work/\n")
+    out.push("  diff [SESSION] [--work|--upper|--all] [--json] Inspect changes in work/ or upper/ safely\n")
+    out.push("  export [SESSION] <SRC> <DEST> [--upper] [--force]\n")
+    out.push("                                                 Copy file/dir out safely (no symlink follow)\n")
     out.push("  ls [--json]                                    List active and stale sessions (alias: status)\n")
     out.push("  down [SESSION | --all]                         Terminate session and wipe overlay/work (aliases: destroy, rm)\n")
     out.push("  run [-c FILE] [--with P] [--clone URL]         One-shot: up -> enter/exec -> guaranteed down\n")
@@ -317,6 +343,96 @@ priv fn parse_exec(args: Vec<str>) -> Command fails { CliError } {
     }
 }
 
+priv fn parse_diff(args: Vec<str>) -> Command fails { CliError } {
+    let session: Option<str> = .None
+    let scope: DiffScope = .Work
+    let saw_scope = false
+    let as_json = false
+    for i in 1..args.len() {
+        let a = args[i]
+        if a == "--work" {
+            if saw_scope {
+                fail usage_err("cannot combine multiple scope flags (--work, --upper, --all)")
+            }
+            scope = .Work
+            saw_scope = true
+        } else if a == "--upper" {
+            if saw_scope {
+                fail usage_err("cannot combine multiple scope flags (--work, --upper, --all)")
+            }
+            scope = .Upper
+            saw_scope = true
+        } else if a == "--all" {
+            if saw_scope {
+                fail usage_err("cannot combine multiple scope flags (--work, --upper, --all)")
+            }
+            scope = .All
+            saw_scope = true
+        } else if a == "--json" {
+            as_json = true
+        } else if a == "-h" || a == "--help" {
+            return .Help
+        } else if a.starts_with("-") {
+            fail usage_err("unknown flag for diff: $a")
+        } else {
+            if session.is_some() {
+                fail usage_err("too many arguments for diff")
+            }
+            session = .Some(a.clone())
+        }
+    }
+    .Diff {
+        opts: DiffOptions {
+            session: session
+            scope: scope
+            as_json: as_json
+        }
+    }
+}
+
+priv fn parse_export(args: Vec<str>) -> Command fails { CliError } {
+    let upper = false
+    let force = false
+    let positionals: Vec<str> = []
+    for i in 1..args.len() {
+        let a = args[i]
+        if a == "--upper" {
+            upper = true
+        } else if a == "--force" || a == "-f" {
+            force = true
+        } else if a == "-h" || a == "--help" {
+            return .Help
+        } else if a.starts_with("-") {
+            fail usage_err("unknown flag for export: $a")
+        } else {
+            positionals.push(a.clone())
+        }
+    }
+    if positionals.len() == 2 {
+        return .Export {
+            opts: ExportOptions {
+                session: .None
+                src_path: positionals[0].clone()
+                dest_path: positionals[1].clone()
+                upper: upper
+                force: force
+            }
+        }
+    }
+    if positionals.len() == 3 {
+        return .Export {
+            opts: ExportOptions {
+                session: .Some(positionals[0].clone())
+                src_path: positionals[1].clone()
+                dest_path: positionals[2].clone()
+                upper: upper
+                force: force
+            }
+        }
+    }
+    fail usage_err("usage: venesection export [SESSION] <SRC_PATH> <DEST_PATH> [--upper] [--force]")
+}
+
 priv fn parse_ls(args: Vec<str>) -> Command fails { CliError } {
     let as_json = false
     for i in 1..args.len() {
@@ -466,6 +582,12 @@ pub fn parse_args(args: Vec<str>) -> Command fails { CliError } {
         }
         return .Path { session: parse_optional_session(args, "path")? }
     }
+    if cmd == "diff" {
+        return parse_diff(args)?
+    }
+    if cmd == "export" {
+        return parse_export(args)?
+    }
     if cmd == "ls" || cmd == "status" {
         return parse_ls(args)?
     }
@@ -594,4 +716,76 @@ test "cli parse subcommands and aliases" {
         }
         _ => assert false
     }
+}
+
+test "cli parse diff and export flags and error cases" {
+    let d1 = parse_args(["diff"])?
+    match d1 {
+        .Diff { opts } => {
+            assert opts.session.is_none()
+            assert !opts.as_json
+            match opts.scope {
+                .Work => assert true
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    let d2 = parse_args(["diff", "s1", "--upper", "--json"])?
+    match d2 {
+        .Diff { opts } => {
+            assert opts.session == .Some("s1")
+            assert opts.as_json
+            match opts.scope {
+                .Upper => assert true
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    let d3 = parse_args(["diff", "--all"])?
+    match d3 {
+        .Diff { opts } => {
+            match opts.scope {
+                .All => assert true
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    assert (try parse_args(["diff", "--work", "--upper"])).is_err()
+    assert (try parse_args(["diff", "--bogus"])).is_err()
+    assert (try parse_args(["diff", "s1", "s2"])).is_err()
+
+    let e1 = parse_args(["export", "out.txt", "/tmp/out.txt"])?
+    match e1 {
+        .Export { opts } => {
+            assert opts.session.is_none()
+            assert opts.src_path == "out.txt"
+            assert opts.dest_path == "/tmp/out.txt"
+            assert !opts.upper
+            assert !opts.force
+        }
+        _ => assert false
+    }
+
+    let e2 = parse_args(["export", "s1", "/etc/hosts", "/tmp/hosts", "--upper", "--force"])?
+    match e2 {
+        .Export { opts } => {
+            assert opts.session == .Some("s1")
+            assert opts.src_path == "/etc/hosts"
+            assert opts.dest_path == "/tmp/hosts"
+            assert opts.upper
+            assert opts.force
+        }
+        _ => assert false
+    }
+
+    assert (try parse_args(["export"])).is_err()
+    assert (try parse_args(["export", "only-one"])).is_err()
+    assert (try parse_args(["export", "a", "b", "c", "d"])).is_err()
+    assert (try parse_args(["export", "--bogus", "a", "b"])).is_err()
 }

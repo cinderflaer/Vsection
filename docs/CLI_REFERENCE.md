@@ -11,6 +11,8 @@
 | `venesection enter [SESSION]` | `login`, `shell` | Open an interactive `root@<hostname>` login shell (`<shell> -l`) in `workdir` |
 | `venesection exec [SESSION] [--cwd DIR] [--] <CMD...>` | — | Execute `<CMD...>` inside the session and exit with its exact code (`128 + sig` on signal) |
 | `venesection path [SESSION]` | — | Print the absolute host path to `<session>/work` |
+| `venesection diff [SESSION] [--work \| --upper \| --all] [--json]` | — | Safely inspect files, directories, symlinks, and overlayfs whiteouts in `work/` (default), `upper/`, or both without following guest symlinks (works on live and stale sessions) |
+| `venesection export [SESSION] <SRC_PATH> <DEST_PATH> [--upper] [--force]` | — | Safely copy a regular file or directory out of `work/` (default) or `upper/` (`--upper`) using `openat(..., O_NOFOLLOW)`. Rejects `..` traversal and symlinks in the source path; skips embedded symlinks/special files during directory export; requires `--force` to overwrite an existing destination |
 | `venesection ls [--json]` | `status` | List active and stale sessions (ID, `env_id`, status, PID, age, host `work/` path) |
 | `venesection down [SESSION \| --all]` | `destroy`, `rm` | Stop session anchor, reap all guest PIDs, and wipe 100% of `<session>` (`work/` + `upper/`); configured caches survive |
 | `venesection run [OPTIONS] [-- <CMD...>]` | — | One-shot `up` → `enter` (or `exec <CMD...>`) → guaranteed `down` wipe on exit |
@@ -37,10 +39,10 @@
 
 ## Session Auto-Selection Rules
 
-When `[SESSION]` is omitted on `enter`, `exec`, `path`, or `down`:
+When `[SESSION]` is omitted on `enter`, `exec`, `path`, `diff`, `export`, or `down`:
 1. If an explicit `[SESSION]` ID is passed, Venesection uses an O(1) direct `session.json` lookup (zero directory scan).
 2. If omitted and `./system.conf` exists, Venesection matches the sole live session whose project `name` matches `system.name`.
-3. Otherwise, if exactly one live session exists (or one stale session on `down`), Venesection selects it automatically; if multiple exist, it exits non-zero listing the active IDs.
+3. Otherwise, if exactly one live session exists (or one stale session on `diff`, `export`, or `down`), Venesection selects it automatically; if multiple exist, it exits non-zero listing the active IDs.
 
 ## Environment Variables
 

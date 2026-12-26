@@ -2,7 +2,6 @@
 
 What is still missing:
 
-- [ ] `venesection diff` / `venesection export` — inspect changes in `work/` or `upper/` and copy files out safely without following guest symlinks
 - [ ] Parallel directory wipe and CoW copy (`std.sys.Threads`) for 10k+ file trees (`node_modules`, Rust `target/`)
 - [ ] Rootless cgroups v2 resource limits (`[limits]` in `system.conf`: `memory_max`, `pids_max`, `cpu_quota`)
 - [ ] Non-root `--user` execution option for tools that refuse UID 0 (Chromium, Playwright, `makepkg`)

@@ -312,12 +312,77 @@ test "live e2e full suite against release binary" {
                 "--",
                 "sh",
                 "-c",
-                "set -e; ln -s '$sentinel_dir' /work/escape; printf 'cache-lives' > /root/.mycache/persisted.txt",
+                "set -e; ln -s '$sentinel_dir' /work/escape; mkdir -p /work/exp_dir/sub; printf 'nested-ok' > /work/exp_dir/sub/data.txt; ln -s '$sentinel_dir/keep.txt' /work/exp_dir/bad_link; printf 'cache-lives' > /root/.mycache/persisted.txt",
             ],
             work_proj,
             env,
         )
         assert exit_code_of(sym_and_cache) == 0
+
+        // 4b. Live `diff` and `export` (including adversarial symlink refusal & skipping)
+        let diff_work = run_bin(bin, ["diff", "sess1"], work_proj, env)
+        assert_cmd_ok("diff_work", diff_work)
+        assert diff_work.stdout.contains("work\tfile\t")
+        assert diff_work.stdout.contains("from_guest.txt")
+        assert diff_work.stdout.contains("escape -> $sentinel_dir")
+
+        let diff_upper = run_bin(bin, ["diff", "sess1", "--upper"], work_proj, env)
+        assert_cmd_ok("diff_upper", diff_upper)
+        assert diff_upper.stdout.contains("upper\tfile\t")
+        assert diff_upper.stdout.contains("etc/venesection-e2e-test")
+
+        let diff_all_json = run_bin(bin, ["diff", "sess1", "--all", "--json"], work_proj, env)
+        assert_cmd_ok("diff_all_json", diff_all_json)
+        let trimmed_json = diff_all_json.stdout.trim()
+        assert trimmed_json.starts_with("[") && trimmed_json.ends_with("]")
+        assert trimmed_json.contains("\"scope\":\"work\"")
+        assert trimmed_json.contains("\"scope\":\"upper\"")
+        assert trimmed_json.contains("\"kind\":\"symlink\"")
+        assert trimmed_json.contains("etc/venesection-e2e-test")
+
+        let exp_base = std.path.join(root, "exports")
+        std.sys.Fs.make_dir_all(exp_base) catch { std.sys.IoError { .. } => assert false }
+
+        // Export regular file with /work/ prefix
+        let exp_file = std.path.join(exp_base, "from_guest.txt")
+        let exp1 = run_bin(bin, ["export", "sess1", "/work/from_guest.txt", exp_file.clone()], work_proj, env)
+        assert_cmd_ok("export_file", exp1)
+        assert read_file_str(exp_file) == "hello-from-guest"
+
+        // Existing dest refused without --force, overwritten with --force
+        let exp_dup = run_bin(bin, ["export", "sess1", "from_host.txt", exp_file.clone()], work_proj, env)
+        assert exit_code_of(exp_dup) != 0
+        let exp_force = run_bin(bin, ["export", "sess1", "from_host.txt", exp_file.clone(), "--force"], work_proj, env)
+        assert_cmd_ok("export_force", exp_force)
+        assert read_file_str(exp_file) == "hello-from-xenoo"
+
+        // Export from --upper
+        let exp_upper_file = std.path.join(exp_base, "upper_marker.txt")
+        let exp_up = run_bin(bin, ["export", "sess1", "/etc/venesection-e2e-test", exp_upper_file.clone(), "--upper"], work_proj, env)
+        assert_cmd_ok("export_upper", exp_up)
+        assert read_file_str(exp_upper_file).trim() == "root-etc"
+
+        // Export directory skips embedded symlink safely and reports skip count
+        let exp_dir = std.path.join(exp_base, "exp_dir")
+        let exp_d = run_bin(bin, ["export", "sess1", "/work/exp_dir", exp_dir.clone()], work_proj, env)
+        assert_cmd_ok("export_dir", exp_d)
+        assert exp_d.stdout.contains("skipped 1")
+        assert read_file_str(std.path.join(exp_dir, "sub/data.txt")) == "nested-ok"
+        assert !(std.sys.Fs.exists(std.path.join(exp_dir, "bad_link")) catch { std.sys.IoError { .. } => true })
+
+        // Adversarial: direct export of guest symlink or traversal through it MUST fail!
+        let exp_esc_dir = std.path.join(exp_base, "pwn_dir")
+        let exp_esc1 = run_bin(bin, ["export", "sess1", "/work/escape", exp_esc_dir.clone()], work_proj, env)
+        assert exit_code_of(exp_esc1) != 0
+        assert !(std.sys.Fs.exists(exp_esc_dir) catch { std.sys.IoError { .. } => true })
+
+        let exp_esc_file = std.path.join(exp_base, "pwn_file")
+        let exp_esc2 = run_bin(bin, ["export", "sess1", "/work/escape/keep.txt", exp_esc_file.clone()], work_proj, env)
+        assert exit_code_of(exp_esc2) != 0
+        assert !(std.sys.Fs.exists(exp_esc_file) catch { std.sys.IoError { .. } => true })
+
+        let exp_trav = run_bin(bin, ["export", "sess1", "../session.json", exp_esc_file.clone()], work_proj, env)
+        assert exit_code_of(exp_trav) != 0
 
         let t_down = std.time.Timer.start()
         let down1 = run_bin(bin, ["down", "sess1"], work_proj, env)

@@ -383,3 +383,157 @@ test "wipe_dir_safe removes 0555 and 0000 dirs without following symlinks" {
         assert read_file_fd_text("$sentinel/keep.txt")? == "untouched"
     }
 }
+
+test "normalize_export_path validates paths and rejects traversal" {
+    let p1 = normalize_export_path("out.txt", false)?
+    assert p1.len() == 1 && p1[0] == "out.txt"
+
+    let p2 = normalize_export_path("/work/sub/out.txt", false)?
+    assert p2.len() == 2 && p2[0] == "sub" && p2[1] == "out.txt"
+
+    let p3 = normalize_export_path("/etc/hosts", true)?
+    assert p3.len() == 2 && p3[0] == "etc" && p3[1] == "hosts"
+
+    // Upper scope must NOT strip /work/ prefix
+    let p4 = normalize_export_path("/work/file.txt", true)?
+    assert p4.len() == 2 && p4[0] == "work" && p4[1] == "file.txt"
+
+    let p5 = normalize_export_path("./a//b/", false)?
+    assert p5.len() == 2 && p5[0] == "a" && p5[1] == "b"
+
+    assert (try normalize_export_path("", false)).is_err()
+    assert (try normalize_export_path("/", false)).is_err()
+    assert (try normalize_export_path("/work", false)).is_err()
+    assert (try normalize_export_path("/work/", false)).is_err()
+    assert (try normalize_export_path(".", false)).is_err()
+    assert (try normalize_export_path("../secret", false)).is_err()
+    assert (try normalize_export_path("/work/../etc/passwd", false)).is_err()
+    assert (try normalize_export_path("a/b/../../c", true)).is_err()
+    assert (try normalize_export_path("foo\0bar", false)).is_err()
+}
+
+test "scan_tree_safe lists files, dirs, and symlinks deterministically without following symlinks" {
+    provide { Linux } {
+        let base = make_test_root("scan")?
+        defer {
+            let _ = try wipe_dir_safe(base)
+        }
+
+        let work = std.path.join(base, "work")
+        let sentinel = std.path.join(base, "host_sentinel")
+        mkdir_p("$work/sub", 0o755)?
+        mkdir_p(sentinel, 0o755)?
+        write_test_file("$sentinel/hidden.txt", "do-not-scan")?
+        write_test_file("$work/z.txt", "hello")?
+        write_test_file("$work/a.txt", "0123456789")?
+        write_test_file("$work/sub/inner.txt", "ok")?
+        create_symlink(sentinel, "$work/escape_dir")?
+        create_symlink("a.txt", "$work/link_a")?
+
+        let entries = scan_tree_safe(work, "work")?
+        assert entries.len() == 6
+
+        // Sorted lexicographically by path:
+        assert entries[0].path == "a.txt" && entries[0].kind == "file" && entries[0].size == 10
+        assert entries[1].path == "escape_dir" && entries[1].kind == "symlink" && entries[1].link_target == .Some(sentinel)
+        assert entries[2].path == "link_a" && entries[2].kind == "symlink" && entries[2].link_target == .Some("a.txt")
+        assert entries[3].path == "sub" && entries[3].kind == "dir"
+        assert entries[4].path == "sub/inner.txt" && entries[4].kind == "file" && entries[4].size == 2
+        assert entries[5].path == "z.txt" && entries[5].kind == "file" && entries[5].size == 5
+
+        // Missing root returns empty
+        let empty = scan_tree_safe("$base/missing", "upper")?
+        assert empty.is_empty()
+
+        // Symlink root is refused
+        create_symlink(work, "$base/sym_root")?
+        assert (try scan_tree_safe("$base/sym_root", "work")).is_err()
+    }
+}
+
+test "export_from_scope handles safe exports and rejects all symlink attacks" {
+    provide { Linux } {
+        let base = make_test_root("export")?
+        defer {
+            let _ = try wipe_dir_safe(base)
+        }
+
+        let work = std.path.join(base, "work")
+        let sentinel = std.path.join(base, "host_sentinel")
+        let out_dir = std.path.join(base, "out")
+        mkdir_p("$work/pkg/sub", 0o755)?
+        mkdir_p(sentinel, 0o755)?
+        mkdir_p(out_dir, 0o755)?
+
+        write_test_file("$sentinel/secret.txt", "TOP-SECRET")?
+        write_file_create("$work/tool.sh", "#!/bin/sh\necho ok\n", 0o755)?
+        write_test_file("$work/pkg/a.txt", "alpha")?
+        write_test_file("$work/pkg/sub/b.txt", "beta")?
+        create_symlink("$sentinel/secret.txt", "$work/leaf_link.txt")?
+        create_symlink(sentinel, "$work/sym_dir")?
+        create_symlink("$sentinel/secret.txt", "$work/pkg/embedded_link.txt")?
+        create_symlink(sentinel, "$work/pkg/embedded_dir_link")?
+
+        // 1. Safe single file export with /work/ prefix + executable mode preserved
+        let dst_file = "$out_dir/tool.sh"
+        let r1 = export_from_scope(work, "/work/tool.sh", .Work, dst_file, false)?
+        assert r1.files_copied == 1 && r1.dirs_created == 0 && r1.skipped == 0
+        assert read_file_fd_text(dst_file)? == "#!/bin/sh\necho ok\n"
+        provide { std.mem.Arena } {
+            let cs = cstr_or_err(dst_file)?
+            let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+            let _ = Linux.lstat(cs, mut st) catch { e => fail errno_error("lstat", e) }
+            assert (read_u32_le(st, STAT_MODE_OFF) & 0o111) == 0o111
+        }
+
+        // 2. Existing destination rejected without --force, overwritten with --force
+        assert (try export_from_scope(work, "pkg/a.txt", .Work, dst_file, false)).is_err()
+        let r_force = export_from_scope(work, "pkg/a.txt", .Work, dst_file, true)?
+        assert r_force.files_copied == 1
+        assert read_file_fd_text(dst_file)? == "alpha"
+
+        // 3. --force over a destination symlink removes the symlink without touching host sentinel
+        let dst_sym = "$out_dir/sym_dest"
+        create_symlink("$sentinel/secret.txt", dst_sym)?
+        let r_sym_force = export_from_scope(work, "pkg/a.txt", .Work, dst_sym, true)?
+        assert r_sym_force.files_copied == 1
+        assert read_file_fd_text(dst_sym)? == "alpha"
+        assert read_file_fd_text("$sentinel/secret.txt")? == "TOP-SECRET"
+
+        // 4. Safe directory export skips embedded symlinks (no host symlink created, sentinel untouched)
+        let dst_pkg = "$out_dir/pkg"
+        let r_dir = export_from_scope(work, "/work/pkg", .Work, dst_pkg, false)?
+        assert r_dir.files_copied == 2
+        assert r_dir.dirs_created == 2
+        assert r_dir.skipped == 2
+        assert read_file_fd_text("$dst_pkg/a.txt")? == "alpha"
+        assert read_file_fd_text("$dst_pkg/sub/b.txt")? == "beta"
+        assert stat_path_kind("$dst_pkg/embedded_link.txt")? == 0
+        assert stat_path_kind("$dst_pkg/embedded_dir_link")? == 0
+        // Double-check with lstat (not just stat) in case of dangling symlink
+        provide { std.mem.Arena } {
+            let cl = cstr_or_err("$dst_pkg/embedded_link.txt")?
+            let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+            assert (try Linux.lstat(cl, mut st)).is_err()
+        }
+
+        // 5. Adversarial: .. traversal rejected
+        assert (try export_from_scope(work, "../host_sentinel/secret.txt", .Work, "$out_dir/pwn1", false)).is_err()
+        assert stat_path_kind("$out_dir/pwn1")? == 0
+
+        // 6. Adversarial: leaf file symlink rejected
+        let err_leaf = try export_from_scope(work, "leaf_link.txt", .Work, "$out_dir/pwn2", false)
+        assert err_leaf.is_err()
+        assert stat_path_kind("$out_dir/pwn2")? == 0
+
+        // 7. Adversarial: leaf directory symlink rejected
+        let err_sdir = try export_from_scope(work, "sym_dir", .Work, "$out_dir/pwn3", false)
+        assert err_sdir.is_err()
+        assert stat_path_kind("$out_dir/pwn3")? == 0
+
+        // 8. Adversarial: intermediate directory symlink rejected
+        let err_mid = try export_from_scope(work, "sym_dir/secret.txt", .Work, "$out_dir/pwn4", false)
+        assert err_mid.is_err()
+        assert stat_path_kind("$out_dir/pwn4")? == 0
+    }
+}
