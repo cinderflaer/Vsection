@@ -165,7 +165,7 @@ priv fn collect_lru_recursive(
             let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
             let sres = try Linux.fstatat(dirfd, cname, mut st, AT_SYMLINK_NOFOLLOW)
             if sres is .Err(e) {
-                if e.code == std.os.ENOENT {
+                if e.code == std.os.ENOENT || e.code == std.os.EACCES {
                     continue
                 }
                 fail errno_error("fstatat($rel_key)", e)
@@ -199,7 +199,7 @@ priv fn collect_lru_recursive(
             } else if ftype == S_IFDIR {
                 let child_fd = Linux.openat(dirfd, cname, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) catch {
                     e => {
-                        if e.code == std.os.ENOENT || e.code == ELOOP_ERRNO {
+                        if e.code == std.os.ENOENT || e.code == ELOOP_ERRNO || e.code == std.os.EACCES {
                             continue
                         }
                         fail errno_error("openat($rel_key)", e)
@@ -259,7 +259,30 @@ priv fn unlink_rel_segments_safe(root_fd: i32, segs: Vec<Vec<u8>>, flags: i32) -
         match cleaf_res {
             .Ok(cleaf) => {
                 let ures = try Linux.unlinkat(cur_fd, cleaf, flags)
-                ures.is_ok()
+                match ures {
+                    .Ok(_) => true
+                    .Err(e) => {
+                        if e.code == std.os.EACCES {
+                            let st = Vec.filled<u8>(STAT_BUF_SIZE, 0u8)
+                            let sres = try Linux.fstat(cur_fd, mut st)
+                            if sres.is_ok() {
+                                let orig_mode = read_u32_le(st, STAT_MODE_OFF) & 0o7777
+                                let chres = try Linux.fchmod(cur_fd, orig_mode | 0o700)
+                                if chres.is_ok() {
+                                    let retry = try Linux.unlinkat(cur_fd, cleaf, flags)
+                                    let _ = Linux.fchmod(cur_fd, orig_mode) catch { std.os.Errno { .. } => 0i32 }
+                                    retry.is_ok()
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                }
             }
             .Err(_) => false
         }

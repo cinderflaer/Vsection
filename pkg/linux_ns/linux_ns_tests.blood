@@ -857,3 +857,42 @@ test "evict_dir_lru evicts oldest-first, prunes empty subdirs, and leaves symlin
         assert stat_path_kind("$cache/z_tie.bin")? == 2
     }
 }
+
+test "evict_dir_lru evicts 0444 file inside 0555 dir and prunes emptied subdir (GOMODCACHE)" {
+    provide { Linux } {
+        let base = make_test_root("lru-ro-mod")?
+        defer {
+            let _ = try wipe_dir_safe(base)
+        }
+
+        let cache = std.path.join(base, "cache")
+        let ro_parent = std.path.join(cache, "mod")
+        let ro_sub = std.path.join(ro_parent, "v1")
+        mkdir_p(ro_sub, 0o755)?
+        write_bytes_len("$ro_sub/pkg.a", 2048, 77u8)?
+        write_bytes_len("$cache/keep.bin", 2048, 78u8)?
+
+        set_file_times("$ro_sub/pkg.a", 1000, 1000)?
+        set_file_times("$cache/keep.bin", 3000, 3000)?
+
+        provide { std.mem.Arena } {
+            let cf = cstr_or_err("$ro_sub/pkg.a")?
+            let _ = Linux.chmod(cf, 0o444) catch { e => fail errno_error("chmod(file)", e) }
+            let cs = cstr_or_err(ro_sub)?
+            let _ = Linux.chmod(cs, 0o555) catch { e => fail errno_error("chmod(ro_sub)", e) }
+            let cp = cstr_or_err(ro_parent)?
+            let _ = Linux.chmod(cp, 0o555) catch { e => fail errno_error("chmod(ro_parent)", e) }
+        }
+
+        let rep = evict_dir_lru(cache, 2048)?
+        assert rep.before_bytes == 4096
+        assert rep.after_bytes == 2048
+        assert rep.files_removed == 1
+        assert rep.bytes_freed == 2048
+        assert stat_path_kind("$ro_sub/pkg.a")? == 0
+        assert stat_path_kind(ro_sub)? == 0
+        assert stat_path_kind(ro_parent)? == 0
+        assert stat_path_kind("$cache/keep.bin")? == 2
+        assert stat_path_kind(cache)? == 1
+    }
+}
