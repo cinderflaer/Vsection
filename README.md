@@ -140,3 +140,13 @@ on_create = []
 
 - State directory: `$VENESECTION_STATE_DIR` or `${XDG_STATE_HOME:-~/.local/state}/venesection`
 - Cache directory: `$VENESECTION_CACHE_DIR` or `${XDG_CACHE_HOME:-~/.cache}/venesection`
+
+## Self-Hosting & Antigravity Plugin
+
+- **`system.conf`:** This repository ships its own pinned `system.conf` (Blood `0.0.23` SHA-256-verified in a 30-day shared `blood` cache + Clang 21 + `lld` + `git`/`rg`/`fd`/`jq`). Run `venesection up --copy .` and `venesection exec --cwd /work/venesection -- blood test` to test changes inside a clean Venesection sandbox.
+- **Antigravity plugin (`agy-plugin/`):** Ready-to-install Antigravity plugin bundle (`plugin.json`, `skills/venesection/SKILL.md`, `rules/AGENTS.md`, `assets/logo.svg`). Copy `agy-plugin/` to `~/.gemini/config/plugins/venesection/`.
+
+## Roadmap & License
+
+- See [ROADMAP.md](ROADMAP.md) for planned milestones.
+- Licensed under the [MIT License](LICENSE).

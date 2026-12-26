@@ -1,0 +1,13 @@
+{
+  "name": "venesection",
+  "displayName": "Venesection",
+  "version": "0.1.0",
+  "description": "Spawn 100% reproducible, rootless, throwaway Linux FHS workspaces for coding agents and ad-hoc app testing — keeping the host clean while preserving host MCP access and configurable persistent caches.",
+  "logo": "assets/logo.svg",
+  "repository": "https://github.com/cinderflaer/venesection",
+  "suggestedPrompts": [
+    "Create a reproducible system.conf for this project and start a Venesection workspace",
+    "Test this repo in a throwaway Venesection sandbox and wipe it when done",
+    "Inspect active Venesection sessions and prune expired caches"
+  ]
+}
