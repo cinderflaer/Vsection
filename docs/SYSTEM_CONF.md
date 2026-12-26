@@ -1,6 +1,6 @@
 # `system.conf` Specification
 
-`system.conf` is a single flat TOML file defining a 100% reproducible, zero-Nix Vsection workspace. Exact resolved store paths, hashes, and `cache.nixos.org-1` Ed25519 signatures are stored automatically in the companion `system.lock` file.
+`system.conf` is a single flat TOML file defining a reproducible, zero-Nix Vsection workspace. `vsection` stores exact resolved store paths, hashes, and `cache.nixos.org-1` Ed25519 signatures in the companion `system.lock` file.
 
 ## Full Schema
 
@@ -76,12 +76,12 @@ max_size = "2G"                 # optional LRU quota (B, K/KiB, M/MiB, G/GiB, T/
 Vsection ships a curated catalog in [`/pkg/conf/apps.blood`](/pkg/conf/apps.blood) (searchable via `vsection search [QUERY]`):
 
 - **Languages & runtimes:** `python`, `python@3.11`, `python@3.12`, `python@3.13`, `node` (`nodejs`), `node@20`, `node@22`, `node@24`, `clang`, `clang@18`..`clang@21`, `lld`, `lld@18`..`lld@21`, `llvm`, `gcc`, `rust` (expands to `rustc`, `cargo`, `clippy`, `rustfmt`), `go`
-- **Build & CLI tools:** any raw package attribute name (e.g. `git`, `ripgrep`, `fd`, `jq`, `curl`, `tar`, `gzip`, `pnpm`, `uv`, `ruff`) is also accepted directly.
+- **Build & CLI tools:** any raw package attribute name (e.g. `git`, `ripgrep`, `fd`, `jq`, `curl`, `tar`, `gzip`, `pnpm`, `uv`, `ruff`) also works.
 - Use `vsection add <app...>` and `vsection remove <app...>` to update `apps = [...]` and `system.lock` inline while preserving comments and formatting.
 
 ## Auto-Managed `system.lock`
 
-`system.lock` is generated and updated automatically by `vsection init`, `vsection add`, `vsection remove`, `vsection lock`, and `vsection update`. It records:
+`vsection init`, `vsection add`, `vsection remove`, `vsection lock`, and `vsection update` generate and update `system.lock`. It records:
 
 - Pinned channel and resolved package store paths for every entry in `apps`
 - Transitive closure references fetched from `cache.nixos.org`
@@ -91,13 +91,13 @@ Pass `--frozen` to `build`, `up`, or `run` (e.g. in CI) to require an exact, up-
 
 ## Validation & Reproducibility Rules
 
-- **Canonical `env_id`:** 16 lowercase hex chars from BLAKE3 over `(base, channel, resolved store closure)`. Two projects with the same inputs share one cached rootfs under `<cache_dir>/rootfs/<env_id>` while keeping isolated per-session `/etc/{hosts,passwd,group,profile}`. `mode`, `[vm]`, `user`, `network`, `allow_hosts`, and `[limits]` do **not** affect `env_id` — all 3 backends share the exact same FHS rootfs.
+- **Canonical `env_id`:** 16 lowercase hex chars from BLAKE3 over `(base, channel, resolved store closure)`. Two projects with the same inputs share one cached rootfs under `<cache_dir>/rootfs/<env_id>` while keeping isolated per-session `/etc/{hosts,passwd,group,profile}`. `mode`, `[vm]`, `user`, `network`, `allow_hosts`, and `[limits]` do **not** affect `env_id`. All 3 backends share the same FHS rootfs.
 - **Isolation backend (`mode` + `[vm]`):** Defaults to `"ns"` (rootless Linux namespaces + `overlayfs`, zero external daemons). `"nspawn"` shells out to `systemd-nspawn` (requires root privileges unless overridden with `VSECTION_NSPAWN_BIN` for testing). `"vm"` launches a KVM microVM via `qemu-system-<arch>` (`q35,accel=kvm` on `x86_64`, `virt,accel=kvm` on `aarch64`) with `virtiofsd` (`vhost-user-fs-pci` + `memory-backend-memfd`) sharing `rootfs`, `work`, `nixstore`, and every configured cache, plus QMP socket (`vm-qmp.sock`) and serial log (`vm-console.log`). `network = "allowlist"` is currently supported only with `mode = "ns"`.
 - **Outbound network modes (`network` + `allow_hosts`):** Accepts booleans (`true` = `"host"`, `false` = `"none"`) or explicit strings (`"host"`, `"none"`, `"allowlist"`). In `"allowlist"` mode, `allow_hosts` (or `[network].allow`) must be non-empty; entries support exact hosts (`github.com`, defaulting to ports `80`/`443`), wildcard subdomains (`*.nixos.org`, matching subdomains only), explicit ports (`registry.npmjs.org:443`), wildcard ports (`api.example.com:*`), and bracketed IPv6 (`[::1]:8443`). The guest runs inside an isolated `CLONE_NEWNET` namespace with only `lo` and a `127.0.0.1:3128` loopback bridge to the host-side pure-Blood HTTP/CONNECT proxy; private/loopback/link-local/metadata IPs are blocked unless explicitly named in `allow_hosts` (preventing DNS-rebinding SSRF).
 - **Non-root guest user (`user` / `--user`):** Defaults to `"root"` (zero-overhead fast path). When a non-root user is selected (`uid != 0 || gid != 0`), Vsection ensures `/etc/passwd`, `/etc/group`, and `/home/<name>` exist in the session's ephemeral `overlayfs` `upper/` (using `O_NOFOLLOW`), then creates a nested `CLONE_NEWUSER` mapping `<uid> 0 1` and `<gid> 0 1`. `[setup].on_create` hooks always run as `root`. `65535` (`overflowuid`) and IDs `> 2147483647` are rejected.
 - **Resource limits (`[limits]`):** When omitted, session creation uses the zero-overhead in-memory `spawn_anchor_direct` path. When set, Vsection enforces limits via direct delegated cgroup v2 (`VSECTION_CGROUP_ROOT`) or `systemd-run --user --scope` and fails explicitly if neither backend or a requested controller is available.
 - **Reserved guest targets:** `workdir`, `cache.target`, and `mount.target` cannot equal `/`, `/proc`, `/dev`, `/sys`, `/nix`, `/nix/store`, `/tmp`, or `/run`, cannot sit under `/proc/`, `/dev/`, `/sys/`, or `/nix/store/`, and cannot overlap each other. Subpaths under `/tmp/*` and `/run/*` are allowed.
-- **Cache TTL & `max_size` semantics:** `ttl` must be strictly positive (`> 0`) or `"forever"`. Ephemeral directories simply omit `[[cache]]`. When two projects declare the same `scope = "shared"` cache name with different TTLs, the **longest TTL wins** (`"forever"` beats any finite duration). Optional `max_size` enforces a soft byte quota via LRU eviction (oldest `max(atime, mtime)` first, tie-broken by path) during `cache prune` and auto-prune without following symlinks or counting hardlinks twice. Active sessions always protect their bound caches and rootfs from TTL expiry and LRU eviction.
+- **Cache TTL & `max_size` semantics:** `ttl` must be positive (`> 0`) or `"forever"`. Ephemeral directories omit `[[cache]]`. When two projects declare the same `scope = "shared"` cache name with different TTLs, the **longest TTL wins** (`"forever"` beats any finite duration). Optional `max_size` enforces a soft byte quota via LRU eviction (oldest `max(atime, mtime)` first, tie-broken by path) during `cache prune` and auto-prune without following symlinks or counting hardlinks twice. Active sessions protect their bound caches and rootfs from TTL expiry and LRU eviction.
 
 ## Starter Templates (`vsection init --template`)
 

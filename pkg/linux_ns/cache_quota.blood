@@ -113,8 +113,7 @@ priv fn usage_dirfd_recursive(
     total
 }
 
-/// Computes total regular-file bytes under `path`, deduplicating hardlinks by `(st_dev, st_ino)`.
-/// Never follows symlinks (`O_NOFOLLOW` / `AT_SYMLINK_NOFOLLOW`). Returns `0` if `path` does not exist.
+/// Deduplicates hardlinks by `(st_dev, st_ino)` and never follows symlinks (`O_NOFOLLOW`).
 pub fn dir_disk_usage_bytes(path: str) -> u64 needs { Linux } fails { Error } {
     let abi = host_abi()?
     provide { std.mem.Arena } {
@@ -295,9 +294,8 @@ priv fn unlink_rel_segments_safe(abi: ArchAbi, root_fd: i32, segs: Vec<Vec<u8>>,
     deleted
 }
 
-/// Evicts regular files from `root_dir` oldest-first by `max(atime, mtime)` (tie-broken by path)
-/// until regular-file usage is `<= max_bytes`. Never follows symlinks and never deletes `root_dir`.
-/// Newly emptied subdirectories are pruned bottom-up.
+/// Evicts oldest-first by `max(atime, mtime)` (path tie-break) without following symlinks.
+/// Prunes newly emptied subdirectories bottom-up and never deletes `root_dir`.
 pub fn evict_dir_lru(root_dir: str, max_bytes: u64) -> EvictReport needs { Linux } fails { Error } {
     if max_bytes == 0 {
         return EvictReport {

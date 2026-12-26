@@ -4,7 +4,7 @@ Vsection is a reproducible, rootless, disposable Linux FHS workspace runner writ
 
 ## Development Setup
 
-Vsection builds and runs on any Linux distribution with **zero Nix required** — you only need Blood `v0.0.24`, `clang`, and `lld`:
+Vsection builds and runs on any Linux distribution with **zero Nix required**. You need Blood `v0.0.24`, `clang`, and `lld`:
 
 ```sh
 git clone https://github.com/cinderflaer/Vsection.git

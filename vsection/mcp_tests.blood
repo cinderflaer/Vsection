@@ -102,7 +102,6 @@ test "mcp jsonrpc id preservation, errors, and notifications" {
     let null_id_raw = parse_json_doc(p3b.view_of()).field("id")?.raw()?
     assert std.text.from_utf8_slice(null_id_raw)? == "null"
 
-    // Parse errors (-32700).
     let bad_json = mcp_handle_line_with(std.bytes.of_str("{broken").view_of()) { s => stub_run_ok(s) }
     assert_error_code(bad_json, -32700, "null")
 
@@ -226,8 +225,7 @@ test "mcp initialize negotiation and tools/list schema validity" {
         assert found.contains(name)
     }
 
-    // Verify derived @derive(std.JsonSchema) properties, single-string types, constraints,
-    // no redundant root description, and required fields across all 16 tools.
+    // Check derived schema properties, constraints, and required fields for all 16 tools.
     let iter2 = parse_json_doc(lrb.view_of()).field("result")?.field("tools")?
     while true {
         let next = iter2.next_elem()?

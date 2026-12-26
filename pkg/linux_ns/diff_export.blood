@@ -308,8 +308,7 @@ priv fn scan_dirfd_recursive(
     }
 }
 
-/// Safely scans `root_dir` using `openat(..., O_NOFOLLOW | O_DIRECTORY)`, `getdents64`,
-/// `fstatat(..., AT_SYMLINK_NOFOLLOW)`, and `readlinkat`. Never follows guest symlinks.
+/// Walks with `O_NOFOLLOW` / `AT_SYMLINK_NOFOLLOW`; never follows guest symlinks.
 pub fn scan_tree_safe(root_dir: str, scope: str) -> Vec<DiffEntry> needs { Linux } fails { Error } {
     let abi = host_abi()?
     let out: Vec<DiffEntry> = []
@@ -336,10 +335,8 @@ pub fn scan_tree_safe(root_dir: str, scope: str) -> Vec<DiffEntry> needs { Linux
     out
 }
 
-/// Returns sorted relative paths of all overlayfs whiteout entries (`S_IFCHR`, `rdev == 0`)
-/// under `upper_dir`, using `O_NOFOLLOW` / `AT_SYMLINK_NOFOLLOW`.
-/// Recovers unreadable (`0000`) directories temporarily after verifying `S_IFDIR` and restores
-/// their original mode before returning.
+/// Returns sorted overlayfs whiteout paths (`S_IFCHR`, `rdev == 0`) using `O_NOFOLLOW`.
+/// Temporarily unlocks `0000` dirs after verifying `S_IFDIR`, then restores their mode.
 priv fn scan_whiteouts_dirfd(
     abi: ArchAbi,
     dirfd: i32,
@@ -422,8 +419,7 @@ pub fn scan_upper_whiteouts(upper_dir: str) -> Vec<str> needs { Linux } fails { 
     out
 }
 
-/// Normalizes and validates a guest export source path into safe relative path components.
-/// Rejects empty paths, NUL bytes, and any `..` segment.
+/// Rejects empty, NUL, and `..` segments in export source paths.
 pub fn normalize_export_path(raw: str, is_upper: bool) -> Vec<str> fails { Error } {
     if raw.is_empty() {
         fail Error { code: -1, msg: "export source path cannot be empty" }
@@ -527,7 +523,7 @@ priv fn export_dirfd_recursive(
                 export_reg_at(abi, src_fd, dst_fd, cname, child_label)?
                 report.files_copied += 1
             } else if ftype == S_IFDIR {
-                // Open child_src with O_NOFOLLOW BEFORE creating destination directory to prevent TOCTOU.
+                // Open source with O_NOFOLLOW before creating destination to avoid TOCTOU.
                 let child_src = Linux.openat(src_fd, cname, O_RDONLY | abi.o_directory | abi.o_nofollow | O_CLOEXEC, 0) catch {
                     e => {
                         if e.code == std.os.ENOENT || e.code == ELOOP_ERRNO {
@@ -610,8 +606,7 @@ priv fn open_parent_dirfd(
     }
 }
 
-/// Safely exports a regular file or directory from `scope_root` (`work/` or `upper/`) to `dest_path`.
-/// Walks every component using `openat(..., O_NOFOLLOW | O_CLOEXEC)`. Never follows or creates symlinks.
+/// Walks source via `openat(..., O_NOFOLLOW | O_CLOEXEC)`; never follows or creates symlinks.
 pub fn export_from_scope(
     scope_root: str,
     raw_src_path: str,
@@ -665,7 +660,7 @@ pub fn export_from_scope(
             fail Error { code: -1, msg: "refusing to export non-regular file '$raw_src_path'" }
         }
 
-        // Open source fd BEFORE checking/wiping destination so a racing/symlinked source never destroys dest.
+        // Open source before wiping destination so a racing/symlinked source leaves dest intact.
         let src_fd = if ftype == S_IFREG {
             Linux.openat(cur_fd, cleaf, O_RDONLY | abi.o_nofollow | O_CLOEXEC, 0) catch {
                 e => {

@@ -1,13 +1,13 @@
 namespace linux_ns
 
 priv fn copy_file_fd_data(src_fd: i32, dst_fd: i32, label: str) needs { Linux } fails { Error } {
-    // Fast path 1: O(1) kernel CoW reflink (Btrfs / XFS / bcachefs).
+    // Fast path: O(1) kernel CoW reflink (Btrfs / XFS / bcachefs).
     let clone_res = try Linux.ioctl_fd(dst_fd, std.ffi.CULong.from_u64(FICLONE), src_fd)
     if clone_res.is_ok() {
         return
     }
 
-    // Fast path 2: in-kernel copy_file_range (zero userspace copies, works cross-FS on Linux 5.3+).
+    // Fallback: in-kernel copy_file_range (Linux 5.3+).
     let use_fallback = false
     while true {
         let n_res = try Linux.copy_file_range(
@@ -81,7 +81,7 @@ priv fn copy_reg_at(
         e => fail errno_error("openat(dst, $label)", e)
     }
     let cres = try copy_file_fd_data(sfd, dfd, label)
-    // Preserve exact permission bits (e.g. executable scripts) regardless of umask.
+    // Preserve mode bits regardless of umask.
     let _ = Linux.fchmod(dfd, perm) catch { std.os.Errno { .. } => 0i32 }
     close_quiet(dfd)
     if cres is .Err(err) {
@@ -311,9 +311,7 @@ priv fn run_copy_items_parallel(
     let first_err: Option<Error> = .None
     let workers: Vec<WorkerProc> = []
 
-    // Spawn worker processes 1..num_workers via Linux.fork() (pure Blood, inherits `Linux`,
-    // zero persistent threads). Bucket 0 runs inline on the parent while workers run concurrently.
-    // Every worker MUST be reaped via waitpid before returning (strict fork-safety).
+    // Fork workers for buckets 1..N while parent runs bucket 0; all workers are reaped before return.
     for w in 1..num_workers {
         let batch = CopyBatch { items: std.mem.take(mut buckets[w]) }
         let fds = Vec.filled<i32>(2, -1)
@@ -347,10 +345,9 @@ priv fn run_copy_items_parallel(
         }
     }
 
-    // Run bucket 0 inline while child workers execute concurrently.
     record_first_err(mut first_err, run_copy_batch(abi, CopyBatch { items: std.mem.take(mut buckets[0]) }, skip_special))
 
-    // Unconditionally reap EVERY child worker (including after errors).
+    // Reap every child worker even on error.
     reap_workers(workers, mut first_err)
 
     if first_err is .Some(e) {
@@ -373,9 +370,8 @@ priv fn copy_dirfd_root(
         }
     }
 
-    // When top-level has 1..PAR_EXPAND_MAX_DIRS directories (e.g. project/{src,target}),
-    // expand one level so large subtrees balance across all workers without opening
-    // excessive fds on flat 10k-dir trees like node_modules/.
+    // Expand one level for small top-level trees so large subtrees balance across workers
+    // without opening excessive fds on flat dirs like node_modules/.
     if l1_dir_count >= 1 && l1_dir_count <= PAR_EXPAND_MAX_DIRS {
         let expanded_src_fds: Vec<i32> = []
         let expanded_restore_perms: Vec<Option<u32>> = []
@@ -470,7 +466,7 @@ priv fn copy_dirfd_root(
             try run_copy_items_parallel(abi, move items, sub_dir_count, skip_special)
         }
 
-        // All workers have been joined before we restore perms or close any expanded parent fds.
+        // Workers must finish before restoring perms or closing expanded parent fds.
         for fd in expanded_dst_fds {
             close_quiet(fd)
         }
@@ -501,11 +497,8 @@ priv fn copy_dirfd_root(
     run_copy_items_parallel(abi, move items, l1_dir_count, skip_special)?
 }
 
-/// Fast recursive copy using `*at` syscalls, `d_type`, Btrfs/XFS `FICLONE` CoW reflinks,
-/// and `copy_file_range` fallback. Fans out large multi-branch trees across a bounded
-/// `Linux.fork()` worker pool and reaps all workers via `waitpid` before returning (zero persistent
-/// threads, strictly fork-safe).
-/// Preserves symlinks and executable permissions; rejects special files.
+/// Copies trees via `*at`, `FICLONE` reflinks, and bounded fork workers reaped before return.
+/// Preserves symlinks and mode bits; rejects special files.
 pub fn copy_tree_cow(src: str, dst: str) needs { Linux } fails { Error } {
     let abi = host_abi()?
     let ftype: u32 = 0
@@ -599,11 +592,8 @@ pub fn copy_tree_cow(src: str, dst: str) needs { Linux } fails { Error } {
     fail Error { code: -1, msg: "unsupported file type for --copy at '$src'" }
 }
 
-/// Snapshot-safe recursive CoW copy for session `work/` and `upper/` trees.
-/// Uses `FICLONE` CoW reflinks (0 extra data blocks on Btrfs/XFS) with `copy_file_range` fallback,
-/// never follows symlinks (preserves them via `readlinkat`/`symlinkat`), recovers `0000`/`0555`
-/// directories cleanly while restoring original permissions, and skips special files (such as
-/// overlayfs `(0, 0)` char whiteouts, sockets, and FIFOs) instead of failing.
+/// Snapshot CoW copy: never follows symlinks, temporarily unlocks `0000`/`0555` dirs,
+/// and skips special files (overlayfs `(0, 0)` char whiteouts, sockets, FIFOs).
 pub fn copy_tree_snapshot(src: str, dst: str) needs { Linux } fails { Error } {
     let abi = host_abi()?
     let exists = false
@@ -656,12 +646,10 @@ pub fn copy_tree_snapshot(src: str, dst: str) needs { Linux } fails { Error } {
     }
 }
 
-/// Creates a directory (and any missing parents) with the given permission mode.
 pub fn mkdir_mode(path: str, mode: u32) needs { Linux } fails { Error } {
     mkdir_p(path, mode)?
 }
 
-/// Creates a symlink `linkpath -> target` without following symlinks at `linkpath`.
 pub fn symlink_path(target: str, linkpath: str) needs { Linux } fails { Error } {
     provide { std.mem.Arena } {
         let ctgt = cstr_or_err(target)?
@@ -672,8 +660,7 @@ pub fn symlink_path(target: str, linkpath: str) needs { Linux } fails { Error } 
     }
 }
 
-/// Creates a new regular file strictly with `O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`,
-/// writes `data`, and sets exact `mode` bits regardless of umask.
+/// Creates with `O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC` and applies exact `mode`.
 pub fn write_file_mode(path: str, data: [u8], mode: u32) needs { Linux } fails { Error } {
     let abi = host_abi()?
     provide { std.mem.Arena } {
@@ -690,7 +677,6 @@ pub fn write_file_mode(path: str, data: [u8], mode: u32) needs { Linux } fails {
     }
 }
 
-/// Reads the raw symlink target of `path` using `readlinkat` without following it.
 pub fn readlink_path(path: str) -> str needs { Linux } fails { Error } {
     let abi = host_abi()?
     let (dir, name) = split_dir_and_name(path)?

@@ -2,7 +2,7 @@
 
 ## Prerequisites (Zero Nix Required)
 
-- **OS & Architecture:** Linux `x86_64-linux` or `aarch64-linux` with unprivileged user namespaces (`CLONE_NEWUSER`) and userns `overlayfs` support. Works on any Linux distribution — **Ubuntu, Debian, Fedora, Arch Linux, or NixOS** — with **zero Nix installation required**.
+- **OS & Architecture:** Linux `x86_64-linux` or `aarch64-linux` with unprivileged user namespaces (`CLONE_NEWUSER`) and userns `overlayfs` support. Works on **Ubuntu, Debian, Fedora, Arch Linux, and NixOS** with **zero Nix installation required**.
 - **Runtime tools:** `curl` (used by `pkg/store` to fetch Hydra channel metadata and `cache.nixos.org` narinfos/NARs). `xz` is optional and only needed if a legacy `.nar.xz` archive is encountered; `.nar.zst` archives are decompressed in-process via Pure Blood `std.compress.zstd`.
 - **Build-from-source tools:** Blood `v0.0.24`, `clang` (18+), and `lld`.
 
@@ -53,10 +53,10 @@ Run `vsection run` from any folder without a `system.conf` to test an unfamiliar
 # Clone a remote repo into disposable /work with Node.js + pnpm
 vsection run --with node,pnpm --clone https://github.com/owner/repo -- sh -c 'pnpm install && pnpm test'
 
-# Copy a local directory (Btrfs FICLONE CoW — original untouched) with networking disabled
+# Copy a local directory (Btrfs FICLONE CoW; original untouched) with networking disabled
 vsection run --copy ./untrusted-app --no-net --with python -- python3 main.py
 
-# Serve a local web app (shared host netns exposes localhost ports automatically)
+# Serve a local web app (shared host netns exposes localhost ports)
 vsection run --with python -- python3 -m http.server 8080
 
 # Launch a Wayland GUI app on Hyprland / Wayland desktops
@@ -90,19 +90,19 @@ To customize your global scratch defaults, place a TOML config at `~/.config/vse
    ```sh
    WORK=$(vsection up --name myproj-dev --print-path)
    ```
-5. Edit files directly on the host in `$WORK` (all host MCP servers keep working natively), and execute commands inside the sandbox as `root`:
+5. Edit files on the host in `$WORK` (host MCP servers stay active), and execute commands inside the sandbox as `root`:
    ```sh
    vsection exec myproj-dev -- cargo test
    vsection enter myproj-dev
    ```
-6. Destroy the session when done (kills every guest PID atomically, wipes `work/` and `upper/` completely, keeps configured `[[cache]]` dirs):
+6. Destroy the session when done (kills all guest PIDs, wipes `work/` and `upper/`, keeps configured `[[cache]]` dirs):
    ```sh
    vsection down myproj-dev
    ```
 
 ## Workflow 3: Git Worktree Isolation (`--worktree`)
 
-Develop on a dedicated git branch in an isolated worktree mounted directly at `/work` inside the sandbox:
+Develop on a dedicated git branch in an isolated worktree mounted at `/work` inside the sandbox:
 
 ```sh
 vsection up --name feat-dev --worktree /path/to/repo --branch feat/my-change
@@ -130,13 +130,13 @@ vsection down vsection-dev
 cp -r agy-plugin "$HOME/.gemini/config/plugins/vsection"
 ```
 
-Once copied, Antigravity automatically loads the `vsection` skill and `rules/AGENTS.md`, routing throwaway repo tests and `system.conf` projects into Vsection sessions while keeping host MCP servers active.
+Once copied, Antigravity loads the `vsection` skill and `rules/AGENTS.md`, routing throwaway repo tests and `system.conf` projects into Vsection sessions while keeping host MCP servers active.
 
 ---
 
 ## Optional: NixOS & Home Manager Packaging
 
-Nix is **never** required to run Vsection. For NixOS and Home Manager users who prefer declarative system-level installation, [`/flake.nix`](/flake.nix) also exposes `packages.default`, `apps.default`, `nixosModules.default`, and `homeManagerModules.default`:
+Nix is not required to run Vsection. For NixOS and Home Manager users who prefer declarative system-level installation, [`/flake.nix`](/flake.nix) also exposes `packages.default`, `apps.default`, `nixosModules.default`, and `homeManagerModules.default`:
 
 ```sh
 nix build github:cinderflaer/Vsection#default

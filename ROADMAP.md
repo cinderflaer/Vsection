@@ -1,3 +1,3 @@
 # Roadmap
 
-All currently planned items are implemented. Future items will be listed here as needed.
+All planned items are complete. Add future items here as needed.

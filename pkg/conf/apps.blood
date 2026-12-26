@@ -36,7 +36,6 @@ priv fn single_entry(name: str, summary: str, attr: str) -> CatalogEntry {
 
 priv fn curated_catalog() -> Vec<CatalogEntry> {
     [
-        // Languages & toolchains
         single_entry("python", "Python 3 interpreter and stdlib", "python3"),
         single_entry("python@3.11", "Python 3.11 interpreter", "python311"),
         single_entry("python@3.12", "Python 3.12 interpreter", "python312"),
@@ -68,7 +67,6 @@ priv fn curated_catalog() -> Vec<CatalogEntry> {
         single_entry("java", "Java Development Kit (JDK)", "jdk"),
         single_entry("dotnet", ".NET SDK", "dotnet-sdk"),
 
-        // Package, build & dev tools
         single_entry("git", "Distributed version control system", "git"),
         single_entry("ripgrep", "Fast regex code search (alias: rg)", "ripgrep"),
         single_entry("fd", "Fast alternative to find", "fd"),
@@ -94,7 +92,6 @@ priv fn curated_catalog() -> Vec<CatalogEntry> {
         single_entry("shellcheck", "Shell script static analyzer", "shellcheck"),
         single_entry("shfmt", "Shell script formatter", "shfmt"),
 
-        // CLI & utilities
         single_entry("tar", "GNU tar archiver", "gnutar"),
         single_entry("gzip", "GNU gzip compression", "gzip"),
         single_entry("xz", "XZ Utils compression", "xz"),

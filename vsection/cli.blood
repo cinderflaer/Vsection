@@ -921,7 +921,6 @@ priv fn parse_mcp(args: Vec<str>) -> Command fails { CliError } {
     for i in 1..args.len() {
         let a = args[i]
         if a == "--stdio" {
-            // Optional explicit stdio transport alias.
         } else if a == "-h" || a == "--help" {
             return .Help
         } else {
@@ -1466,7 +1465,6 @@ test "cli parse snapshot and reset subcommands and reject invalid names" {
         _ => assert false
     }
 
-    // Invalid names & missing args rejected
     assert (try parse_args(["snapshot"])).is_err()
     assert (try parse_args(["snapshot", "create"])).is_err()
     assert (try parse_args(["snapshot", "rm"])).is_err()
@@ -1518,7 +1516,6 @@ test "cli parse --mode on up and run and reject invalid values" {
         _ => assert false
     }
 
-    // Invalid or missing --mode yields exit code 2
     let bad = try parse_args(["up", "--mode", "docker"])
     match bad {
         .Err(e) => assert e.code == 2

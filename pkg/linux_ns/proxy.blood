@@ -1396,7 +1396,6 @@ pub fn stop_proxy(pid: u64, start_ticks: u64) needs { Linux } {
     }
 }
 
-/// Brings up the loopback interface `lo` inside an isolated `CLONE_NEWNET` namespace.
 priv fn bring_up_loopback() needs { Linux } fails { Error } {
     let fd = Linux.socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0) catch {
         e => fail errno_error("socket(AF_INET DGRAM for lo)", e)
@@ -1417,8 +1416,7 @@ priv fn bring_up_loopback() needs { Linux } fails { Error } {
     }
 }
 
-/// Binds a TCP listener on `127.0.0.1:<port>` (port `0` for OS-assigned ephemeral port).
-/// Returns `(listen_fd, bound_port)`.
+/// Port `0` selects an ephemeral port; returns `(listen_fd, bound_port)`.
 priv fn bind_loopback_tcp(port: u16) -> (i32, u16) needs { Linux } fails { Error } {
     let fd = Linux.socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0) catch {
         e => fail errno_error("socket(AF_INET STREAM)", e)
@@ -1467,8 +1465,7 @@ priv fn bridge_guest_conn_to_proxy(client_fd: i32, proxy_sock_guest: str) needs 
     relay_bidirectional(client_fd, unix_fd)
 }
 
-/// Spawns a tiny pure-Blood HTTP/1.1 test server on `127.0.0.1:0` responding with `body`.
-/// Returns `(handle, port)`. Caller stops it with `stop_proxy(handle.pid, handle.start_ticks)`.
+/// Spawns a test HTTP/1.1 server on `127.0.0.1:0`; stop with `stop_proxy`.
 pub fn spawn_test_http_server(body: str) -> (AnchorHandle, u16) needs { Linux } fails { Error } {
     let fds = Vec.filled<i32>(2, -1)
     let _ = Linux.pipe(mut fds) catch {

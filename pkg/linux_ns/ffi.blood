@@ -1,7 +1,6 @@
 namespace linux_ns
 
-// Architecture-independent Linux constants (identical on x86_64 and aarch64).
-// Architecture-specific syscalls, open(2) flags, and struct stat offsets live in arch.blood.
+// Architecture-independent Linux constants; arch-specific values live in arch.blood.
 pub const CLONE_NEWNS: i32 = 0x20000
 pub const CLONE_NEWUTS: i32 = 0x4000000
 pub const CLONE_NEWUSER: i32 = 0x10000000
@@ -393,7 +392,7 @@ priv fn split_dir_and_name(path: str) -> (str, str) fails { Error } {
     (dir, name)
 }
 
-/// Binds an AF_UNIX socket even when `sock_path` exceeds Linux's 107-byte sun_path limit.
+/// Handles `sock_path` longer than Linux's 107-byte `sun_path` limit.
 priv fn bind_unix_socket(sock_fd: i32, sock_path: str) needs { Linux } fails { Error } {
     if sock_path.len() <= SOCKADDR_UN_PATH_MAX {
         let addr = make_sockaddr_un(sock_path)?
@@ -424,7 +423,7 @@ priv fn bind_unix_socket(sock_fd: i32, sock_path: str) needs { Linux } fails { E
     }
 }
 
-/// Connects an AF_UNIX socket even when `sock_path` exceeds Linux's 107-byte sun_path limit.
+/// Handles `sock_path` longer than Linux's 107-byte `sun_path` limit.
 priv fn connect_unix_socket(sock_fd: i32, sock_path: str) -> bool needs { Linux } {
     if sock_path.len() <= SOCKADDR_UN_PATH_MAX {
         let addr = make_sockaddr_un(sock_path) catch { Error { .. } => return false }
@@ -456,7 +455,7 @@ priv fn connect_unix_socket(sock_fd: i32, sock_path: str) -> bool needs { Linux 
     }
 }
 
-/// Creates relative path components under an already-existing `base_dir` without re-walking `base_dir`.
+/// Walks relative components under existing `base_dir` to avoid re-walking its prefix.
 priv fn mkdir_rel(base_dir: str, rel_path: str, mode: u32) needs { Linux } fails { Error } {
     let trimmed = rel_path.clone()
     while trimmed.starts_with("/") {
@@ -550,7 +549,6 @@ priv fn touch_file(path: str) needs { Linux } fails { Error } {
     }
 }
 
-/// Detects the Linux filesystem magic (`f_type`) at `path` via `statfs(2)`.
 pub fn detect_fs_magic(path: str) -> i64 needs { Linux } fails { Error } {
     provide { std.mem.Arena } {
         let cpath = cstr_or_err(path)?
@@ -562,7 +560,6 @@ pub fn detect_fs_magic(path: str) -> i64 needs { Linux } fails { Error } {
     }
 }
 
-/// Atomically renames a path within the same filesystem via `rename(2)`.
 pub fn rename_path(old_path: str, new_path: str) needs { Linux } fails { Error } {
     provide { std.mem.Arena } {
         let cold = cstr_or_err(old_path)?

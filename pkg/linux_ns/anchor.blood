@@ -54,9 +54,7 @@ priv fn parse_mount_opts_flags(opts: str) -> u64 {
     flags
 }
 
-/// Resolves `path` (including all symlinked ancestors) to the kernel's canonical `d_path()`
-/// via `open(O_PATH | O_CLOEXEC)` + `readlinkat("/proc/self/fd/<fd>")`.
-/// Matches the exact mountpoint string recorded by the kernel in `/proc/self/mountinfo`.
+/// Resolves `path` via `O_PATH` + `/proc/self/fd` to match kernel `mountinfo` `d_path()`.
 priv fn canonicalize_existing_path(path: str) -> str needs { Linux } fails { Error } {
     let fd = provide { std.mem.Arena } {
         let cpath = cstr_or_err(path)?
@@ -259,9 +257,8 @@ priv fn join_guest(merged: str, guest_abs: str) -> str {
 }
 
 priv fn seed_upper_dirs(upper: str, cfg: AnchorConfig) needs { Linux } fails { Error } {
-    // /nix/store lowerdir dirs are owned by unmapped host uid 0 (0555), so pre-seed
-    // writable upperdir directories owned by mapped guest uid 0 before mounting overlayfs.
-    // Using mkdir_rel avoids re-walking `upper`'s absolute prefix (~180 fewer syscalls).
+    // /nix/store lowerdir dirs are unmapped host uid 0 (0555); pre-seed writable upperdir dirs first.
+    // mkdir_rel skips re-walking `upper`'s prefix (~180 fewer syscalls).
     let base_dirs: Vec<str> = [
         "etc",
         "etc/ssl/certs",
@@ -288,7 +285,7 @@ priv fn seed_upper_dirs(upper: str, cfg: AnchorConfig) needs { Linux } fails { E
         mkdir_rel(upper, rel, 0o755)?
     }
 
-    // Write per-session /etc/{hosts,passwd,group,profile} into upper/etc/ so shared rootfs stays generic.
+    // Per-session /etc files go in upper/etc/ so the shared rootfs stays generic.
     let host = if cfg.hostname.is_empty() { "vsection" } else { cfg.hostname.clone() }
     let shell = if cfg.shell.is_empty() { "/bin/bash" } else { cfg.shell.clone() }
     let is_nonroot = cfg.user_uid != 0 || cfg.user_gid != 0
@@ -349,8 +346,7 @@ priv fn seed_upper_dirs(upper: str, cfg: AnchorConfig) needs { Linux } fails { E
 
 const EISDIR_ERRNO: i32 = 21
 
-/// Validates a relative overlayfs whiteout path into safe non-empty segments.
-/// Rejects empty paths, leading/trailing `/`, `//`, `.`, `..`, and NUL bytes.
+/// Rejects empty, absolute, `//`, `.`, `..`, and NUL whiteout path segments.
 priv fn validate_whiteout_segments(rel: str) -> Vec<str> fails { Error } {
     if rel.is_empty() || rel.starts_with("/") {
         fail Error { code: -1, msg: "invalid whiteout path: '$rel'" }
@@ -374,10 +370,8 @@ priv fn validate_whiteout_segments(rel: str) -> Vec<str> fails { Error } {
     out
 }
 
-/// Replays recorded overlayfs whiteouts on `merged` BEFORE mounting `/work`, caches,
-/// host mounts, `/dev`, `/proc`, or `/sys`. Walks every parent component with
-/// `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` and calls `unlinkat` (falling back to
-/// `AT_REMOVEDIR` on `EISDIR`, never recursive `rm -rf`).
+/// Replays whiteouts before bind-mounts using `O_DIRECTORY | O_NOFOLLOW` + `unlinkat`.
+/// Never uses recursive `rm -rf`.
 priv fn replay_overlay_whiteouts(merged: str, whiteouts: [str]) needs { Linux } fails { Error } {
     if whiteouts.is_empty() {
         return
@@ -469,7 +463,6 @@ priv fn replay_overlay_whiteouts(merged: str, whiteouts: [str]) needs { Linux } 
 }
 
 priv fn anchor_pid1_setup(session_dir: str, cfg: AnchorConfig) needs { Linux } fails { Error } {
-    // 1. Hostname + private mount propagation
     let hbytes = std.bytes.of_str(cfg.hostname)
     let _ = Linux.sethostname(hbytes, std.ffi.CSize.from_u64(hbytes.len())) catch {
         e => fail errno_error("sethostname", e)
@@ -478,7 +471,6 @@ priv fn anchor_pid1_setup(session_dir: str, cfg: AnchorConfig) needs { Linux } f
         e => fail errno_error("mount(MS_PRIVATE)", e)
     }
 
-    // 2. OverlayFS onto <session_dir>/merged (with userxattr + pre-seeded writable upperdir)
     let upper = std.path.join(session_dir, "upper")
     let ovl_work = std.path.join(session_dir, "ovl_work")
     let merged = std.path.join(session_dir, "merged")
@@ -491,35 +483,30 @@ priv fn anchor_pid1_setup(session_dir: str, cfg: AnchorConfig) needs { Linux } f
     let ovl_opts = "userxattr,lowerdir=$rootfs,upperdir=$upper,workdir=$ovl_work"
     mount_fs("overlay", merged, "overlay", 0, .Some(ovl_opts))?
 
-    // 2b. Replay recorded overlayfs whiteouts (on snapshot reset) BEFORE bind-mounting
-    //     /work, caches, host mounts, /dev, /proc, or /sys.
+    // Replay whiteouts before any bind-mounts over `merged`.
     replay_overlay_whiteouts(merged, cfg.replay_whiteouts)?
 
-    // 3. tmpfs on /tmp and /run BEFORE work/cache/user/gui mounts (already seeded in upper/)
+    // Mount tmpfs before work/cache/user/gui bind-mounts.
     let tmp_dir = std.path.join(merged, "tmp")
     mount_fs("tmpfs", tmp_dir, "tmpfs", MS_NOSUID | MS_NODEV, .Some("mode=1777"))?
 
     let run_dir = std.path.join(merged, "run")
     mount_fs("tmpfs", run_dir, "tmpfs", MS_NOSUID | MS_NODEV, .Some("mode=755"))?
 
-    // 4. Minimal /dev
     setup_dev(merged, cfg.gui)?
 
-    // 5. Read-only /nix/store (from Pure-Blood materialized store cache)
     let store_src = if cfg.store_host_dir.is_empty() { "/nix/store" } else { cfg.store_host_dir.clone() }
     if stat_path_kind(store_src)? == 1 {
         let nix_store_dst = std.path.join(merged, "nix/store")
         bind_mount_impl(store_src, nix_store_dst, true, true)?
     }
 
-    // 6. Host work/ -> guest workdir
     let work_dst = join_guest(merged, cfg.workdir_guest)
     if cfg.workdir_guest.starts_with("/tmp/") || cfg.workdir_guest.starts_with("/run/") {
         mkdir_rel(merged, cfg.workdir_guest, 0o755)?
     }
     bind_mount_impl(cfg.workdir_host, work_dst, false, false)?
 
-    // 7. Persistent caches
     for c in cfg.caches {
         let dst = join_guest(merged, c.guest_path)
         if c.guest_path.starts_with("/tmp/") || c.guest_path.starts_with("/run/") {
@@ -528,7 +515,6 @@ priv fn anchor_pid1_setup(session_dir: str, cfg: AnchorConfig) needs { Linux } f
         bind_mount_impl(c.host_path, dst, false, c.read_only)?
     }
 
-    // 8. Explicit host mounts (dir, regular file, or socket)
     for m in cfg.mounts {
         let kind = stat_path_kind(m.host_path)?
         let dst = join_guest(merged, m.guest_path)
@@ -545,7 +531,6 @@ priv fn anchor_pid1_setup(session_dir: str, cfg: AnchorConfig) needs { Linux } f
         bind_mount_impl(m.host_path, dst, false, m.read_only)?
     }
 
-    // 9. Optional Wayland GUI socket
     if cfg.gui {
         if cfg.wayland_host_sock is .Some(ws) {
             if !ws.is_empty() && stat_path_kind(ws)? == 2 {
@@ -556,7 +541,6 @@ priv fn anchor_pid1_setup(session_dir: str, cfg: AnchorConfig) needs { Linux } f
         }
     }
 
-    // 10. Optional /etc/resolv.conf when network is enabled
     if cfg.network && stat_path_kind("/etc/resolv.conf")? == 2 {
         let resolv_dst = std.path.join(merged, "etc/resolv.conf")
         provide { std.mem.Arena } {
@@ -570,8 +554,7 @@ priv fn anchor_pid1_setup(session_dir: str, cfg: AnchorConfig) needs { Linux } f
         bind_mount_impl("/etc/resolv.conf", resolv_dst, false, true)?
     }
 
-    // 10b. Allowlist proxy mode: bring up isolated loopback `lo` and bind-mount host proxy socket
-    //      into /run/vsection-proxy.sock (guest stays inside CLONE_NEWNET with zero direct egress).
+    // Allowlist proxy mode keeps guest in CLONE_NEWNET with only `lo` and the proxy socket.
     if !cfg.proxy_sock_host.is_empty() {
         bring_up_loopback()?
         let proxy_dst = std.path.join(merged, "run/vsection-proxy.sock")
@@ -579,12 +562,10 @@ priv fn anchor_pid1_setup(session_dir: str, cfg: AnchorConfig) needs { Linux } f
         bind_mount_impl(cfg.proxy_sock_host, proxy_dst, false, false)?
     }
 
-    // 11. Mount /proc for the new PID namespace BEFORE pivot_root/umount2 so the kernel's
-    //     unprivileged fs_fully_visible(proc) check sees the parent's unmasked /proc.
+    // Mount /proc before pivot_root so unprivileged fs_fully_visible(proc) sees parent /proc.
     let proc_dst = std.path.join(merged, "proc")
     mount_fs("proc", proc_dst, "proc", MS_NOSUID | MS_NOEXEC | MS_NODEV, .None)?
 
-    // 12. pivot_root(".", ".") + umount2(".", MNT_DETACH) + chdir("/")
     let abi = host_abi()?
     provide { std.mem.Arena } {
         let cmerged = cstr_or_err(merged)?
@@ -613,7 +594,6 @@ priv fn anchor_control_loop(sock_fd: i32, proxy_tcp_fd: i32) needs { Linux } {
     let active_children: u64 = 0
 
     while true {
-        // Reap any exited descendant processes.
         while true {
             let reaped = try Linux.waitpid(-1, mut st, WNOHANG)
             if reaped is .Ok(pid) {
@@ -705,7 +685,7 @@ priv fn run_anchor_main_inner(session_dir: str, config: AnchorConfig, ready_fd: 
     let host_uid = Linux.getuid()
     let host_gid = Linux.getgid()
 
-    // Bind host-visible control socket BEFORE unshare/pivot_root (works even when path > 107 bytes).
+    // Bind before unshare/pivot_root so host sees the socket (supports paths > 107 bytes).
     let sock_path = std.path.join(session_dir, "anchor.sock")
     let sock_fd: i32 = -1
     provide { std.mem.Arena } {
@@ -728,8 +708,7 @@ priv fn run_anchor_main_inner(session_dir: str, config: AnchorConfig, ready_fd: 
         }
     }
 
-    // Unshare user + PID (+ optional net) first; PID-1 child unshares mnt + uts after fork
-    // so the intermediate parent keeps host /proc to read the child's host start_ticks.
+    // Unshare mnt/uts after fork so the intermediate parent can read PID-1 host start_ticks.
     let ns_flags = CLONE_NEWUSER | CLONE_NEWPID
     if !config.network {
         ns_flags = ns_flags | CLONE_NEWNET
@@ -794,7 +773,7 @@ priv fn run_anchor_main_inner(session_dir: str, config: AnchorConfig, ready_fd: 
         // PID 1 in the new PID namespace: isolate mount and UTS namespaces from parent.
         close_quiet(inner_fds[0])
         close_quiet(ready_fd)
-        // Detach stdio in the daemon child so stdout-pipe callers (e.g. systemd-run) see EOF immediately.
+        // Detach stdio so stdout-pipe callers (e.g. systemd-run) see EOF immediately.
         let null_res = try Linux.open(c"/dev/null", O_RDWR, 0)
         if null_res is .Ok(devnull) {
             let _ = Linux.dup2(devnull, 0) catch { std.os.Errno { .. } => 0i32 }
@@ -844,7 +823,7 @@ priv fn run_anchor_main_inner(session_dir: str, config: AnchorConfig, ready_fd: 
         return 0
     }
 
-    // Intermediate parent: wait for PID-1 readiness, then notify spawner and exit.
+    // Wait for PID-1 readiness, then notify spawner and exit.
     close_quiet(sock_fd)
     close_quiet(inner_fds[1])
     let reply = read_all_fd(inner_fds[0], 4096) catch {
@@ -915,7 +894,7 @@ priv fn parse_anchor_ready_line(line: str) -> AnchorHandle fails { Error } {
     AnchorHandle { pid: pid, start_ticks: ticks }
 }
 
-/// Fast path: spawns the session anchor directly via in-memory fork without writing `anchor.json` or re-execing the CLI binary.
+/// Spawns the anchor via in-memory fork without writing `anchor.json` or re-execing.
 pub fn spawn_anchor_direct(session_dir: str, config: AnchorConfig) -> AnchorHandle needs { Linux } fails { Error } {
     let fds = Vec.filled<i32>(2, -1)
     let _ = Linux.pipe(mut fds) catch {
@@ -990,7 +969,7 @@ pub fn spawn_anchor(exe_path: str, session_dir: str, cfg_path: str) -> AnchorHan
     if pid == 0 {
         close_quiet(fds[0])
         let _ = Linux.setsid() catch { std.os.Errno { .. } => 0i32 }
-        // Redirect stdin/stdout/stderr to /dev/null so parent pipelines never block.
+        // Detach stdio so parent pipelines never block.
         provide { std.mem.Arena } {
             let null_res = try Linux.open(c"/dev/null", O_RDWR, 0)
             if null_res is .Ok(devnull) {
@@ -1106,7 +1085,7 @@ pub fn stop_anchor(sock_path: str, pid: u64, start_ticks: u64) needs { Linux } f
         return
     }
 
-    // Open a pidfd BEFORE sending SHUTDOWN so kernel notifies us immediately on exit (zero sleep!).
+    // Open pidfd before SHUTDOWN for immediate exit notification without polling sleeps.
     let abi = host_abi()?
     let pidfd: i32 = -1
     let pfd_res = try Linux.pidfd_open_sys(std.ffi.CLong.from_i64(abi.sys_pidfd_open), pid.to_i32(), 0)

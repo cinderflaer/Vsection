@@ -374,9 +374,7 @@ pub fn parse_pids_max_str(raw: str) -> u64 fails { Error } {
     parse_pos_u64(raw, "pids_max")?
 }
 
-/// Parses `cpu_quota` either as percentage (`"50%"`, `"150%"`, `"25.5%"`)
-/// or as explicit cgroup v2 `cpu.max` format (`"<quota_us> <period_us>"`).
-/// Returns `(quota_us, period_us)`.
+/// Parses percentage (`"50%"`, `"25.5%"`) or cgroup v2 `cpu.max` (`"<quota_us> <period_us>"`).
 pub fn parse_cpu_quota(raw: str) -> (u64, u64) fails { Error } {
     if raw.is_empty() {
         fail v_err("invalid cpu_quota '' (expected percentage like '150%' or '<quota_us> <period_us>')")
@@ -904,9 +902,8 @@ priv fn is_literal_ip_or_localhost(host_pattern: str) -> bool {
     true
 }
 
-/// Returns true only when an exact (non-wildcard) allowlist rule explicitly names
-/// `localhost` or a literal IPv4/IPv6 address and matches `port`.
-/// Arbitrary domain rules (e.g. `"github.com"`) return false to prevent DNS-rebinding SSRF.
+/// True only for an exact `localhost` or literal IP rule matching `port`.
+/// Domain rules return false to prevent DNS-rebinding SSRF.
 pub fn is_explicit_host_rule(allow: Vec<str>, host: str, port: u16) -> bool {
     let norm_host = normalize_query_host(host)
     if norm_host.is_empty() || port == 0 {

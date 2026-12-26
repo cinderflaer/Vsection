@@ -39,9 +39,7 @@ pub struct QemuVmSpec {
     pub shares: Vec<VirtiofsShare>
 }
 
-/// Sanitizes an arbitrary identifier into a systemd-compatible machine name fragment.
-/// Keeps only `[a-zA-Z0-9._-]` (replacing anything else with `-`), strips leading `.`/`-`,
-/// and caps length at 48 characters so `vsection-<fragment>` stays well under 64 bytes.
+/// Keeps `[a-zA-Z0-9._-]`, strips leading `.`/`-`, caps at 48 chars for systemd machine names.
 pub fn sanitize_machine_name(raw: str) -> str {
     let out = std.bytes.Bytes.new()
     let len = raw.len()
@@ -66,7 +64,6 @@ pub fn sanitize_machine_name(raw: str) -> str {
     if s.is_empty() { "session" } else { s }
 }
 
-/// Escapes commas in a QEMU QemuOpts string value (`,` -> `,,`).
 pub fn qemu_escape_opt(s: str) -> str {
     s.replace(",", ",,")
 }
@@ -124,8 +121,6 @@ pub fn validate_qemu_cmdline_params(hostname: str, workdir_guest: str) fails { E
     }
 }
 
-/// Builds the exact `systemd-nspawn` argv vector for a session.
-/// Pure function: zero I/O, testable without root or systemd-nspawn installed.
 pub fn build_nspawn_argv(spec: NspawnSpec) -> Vec<str> {
     let bin = if spec.bin.is_empty() { "systemd-nspawn" } else { spec.bin.clone() }
     let machine = sanitize_machine_name(spec.machine_id)
@@ -169,8 +164,6 @@ pub fn build_nspawn_argv(spec: NspawnSpec) -> Vec<str> {
     argv
 }
 
-/// Builds the exact Rust `virtiofsd` argv vector for a rootless shared directory.
-/// Pure function: zero I/O.
 pub fn build_virtiofsd_argv(bin: str, sock_path: str, shared_dir: str, read_only: bool) -> Vec<str> {
     let exe = if bin.is_empty() { "virtiofsd" } else { bin.clone() }
     let argv: Vec<str> = [
@@ -207,8 +200,7 @@ pub fn qemu_console_for_arch(arch: LinuxArch) -> str {
     }
 }
 
-/// Builds the exact `qemu-system-<arch>` microVM argv vector with KVM + `vhost-user-fs-pci` shares.
-/// Pure function: zero I/O, supports both x86_64 (`q35`, `ttyS0`) and aarch64 (`virt`, `ttyAMA0`).
+/// Supports x86_64 (`q35`, `ttyS0`) and aarch64 (`virt`, `ttyAMA0`).
 pub fn build_qemu_vm_argv(spec: QemuVmSpec) -> Vec<str> {
     let exe = if spec.bin.is_empty() { qemu_bin_name_for_arch(spec.arch) } else { spec.bin.clone() }
     let mem_mb_raw = spec.memory_bytes / (1024 * 1024)
@@ -328,7 +320,6 @@ priv fn execve_with_vecs(program: str, cmd_args: Vec<str>, env_vars: Vec<str>) n
     }
 }
 
-/// Spawns `program` with inherited stdio, waits for it to exit, and returns its exact exit code.
 pub fn spawn_foreground_command(
     program: str,
     cmd_args: Vec<str>,
@@ -345,8 +336,7 @@ pub fn spawn_foreground_command(
     wait_status_to_exit_code(st)
 }
 
-/// Spawns `program` detached in its own session (`setsid`), optionally redirecting stdout/stderr
-/// to `stdout_log` (otherwise `/dev/null`), and returns its PID + `/proc/<pid>/stat` start_ticks.
+/// Spawns detached via `setsid` and returns `(pid, start_ticks)`.
 pub fn spawn_daemon_command(
     program: str,
     cmd_args: Vec<str>,
@@ -396,7 +386,6 @@ pub fn spawn_daemon_command(
     AnchorHandle { pid: pid.to_u64(), start_ticks: ticks }
 }
 
-/// Waits briefly with adaptive backoff for a file or Unix socket to appear on disk.
 pub fn wait_for_file_exists(path: str, timeout_ms: u64) -> bool needs { Linux } {
     let elapsed_us: u64 = 0
     let max_us = timeout_ms * 1000
@@ -419,7 +408,6 @@ pub fn wait_for_file_exists(path: str, timeout_ms: u64) -> bool needs { Linux } 
     final_kind != 0
 }
 
-/// Best-effort QMP graceful shutdown sequence.
 pub fn send_qmp_quit(sock_path: str) needs { Linux } {
     if sock_path.is_empty() {
         return

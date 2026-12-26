@@ -1,10 +1,7 @@
 namespace vsection
 
-// Native Pure-Blood MCP stdio JSON-RPC 2.0 server (`vsection mcp`).
-//
-// Transport: newline-delimited JSON-RPC 2.0 over stdin/stdout.
-// Stdout invariant: ONLY valid single-line JSON-RPC 2.0 messages are written
-// to stdout. All diagnostics go to stderr.
+// Pure-Blood MCP stdio JSON-RPC 2.0 server (`vsection mcp`).
+// Stdout carries only single-line JSON-RPC messages; diagnostics go to stderr.
 
 pub fn mcp_max_line_bytes() -> u64 {
     1048576
@@ -1338,7 +1335,6 @@ priv fn mcp_run_self(spec: McpToolCallSpec) -> McpCallOutput needs { std.sys.Fs,
     McpCallOutput { text: text, is_error: true }
 }
 
-// Pure JSON-RPC 2.0 handler returning an optional single-line JSON response.
 // Returns `.None` for blank lines and notifications (requests without `"id"`).
 pub fn mcp_handle_line_with(
     raw_line: [u8],

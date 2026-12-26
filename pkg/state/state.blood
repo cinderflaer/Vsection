@@ -321,8 +321,7 @@ pub fn is_expired(ttl_secs: i64, last_used_at: u64, now: u64) -> bool {
 }
 
 pub fn parse_proc_stat_start_ticks(stat_line: str) -> u64 fails { Error } {
-    // Field 2 is `(comm)` and may contain spaces or nested `)` characters.
-    // Find the LAST `)` so field 3 (`state`) starts immediately after it.
+    // Field 2 `(comm)` can contain spaces or nested `)`; find the last `)`.
     let len = stat_line.len()
     let found = false
     let rparen_idx: u64 = 0
@@ -342,7 +341,6 @@ pub fn parse_proc_stat_start_ticks(stat_line: str) -> u64 fails { Error } {
     let pos = rparen_idx + 1
     let field_idx: u64 = 0
     while pos < len {
-        // Skip ASCII whitespace
         while pos < len {
             let b = stat_line.byte(pos)
             if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
@@ -391,13 +389,13 @@ pub fn select_session(
     }
 
     if non_empty_opt(requested) is .Some(req) {
-        // 1. Exact ID match (including dead sessions so `down` can clean them up).
+        // Exact ID match includes dead sessions so `down` can clean them up.
         for i in 0..sessions.len() {
             if sessions[i].id == req {
                 return sessions[i].clone()
             }
         }
-        // 2. Exact name match (prefer live sessions if multiple share the same name).
+        // Name match prefers live sessions if multiple share the name.
         let live_matches: Vec<u64> = []
         let any_matches: Vec<u64> = []
         for i in 0..sessions.len() {

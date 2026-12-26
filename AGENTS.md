@@ -34,9 +34,9 @@ VSECTION_BIN="$PWD/target/vsection" blood test --timeout 300 --show-output
 - Zero `.c`, `.h`, `.py`, `.js`, or runtime helper scripts in the repository.
 - Zero `std.Unsafe`; `pkg/conf`, `pkg/store`, and `pkg/state` MUST keep `caps: []` and zero `ffi`.
 - Zero `nix build`, `nix flake`, or `run_nix_cmd` invocations in `pkg/` or `vsection/`.
-- `pkg/linux_ns` MUST keep `c_sources: []` (direct glibc `extern service` only).
+- `pkg/linux_ns` MUST keep `c_sources: []` (glibc `extern service` only).
 - Every `.blood` file declares `namespace <pkg>` on line 1; follow Blood `v0.0.24` syntax (`pub`/`priv`, `//`/`///` comments only, no `let mut`, `for ... else`).
-- No wall-clock latency assertions in CI tests; assert exact functional outcomes and print timings informationally.
+- No wall-clock latency assertions in CI tests; assert exact functional outcomes and print timings as informational output.
 - No `..` segments in Markdown links; use repo-root paths (e.g. `/docs/BENCHMARKS.md`).
 
 ## CLI Subcommands

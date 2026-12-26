@@ -375,23 +375,19 @@ priv fn expect_nar_rejected(data: [u8]) {
 }
 
 test "nar adversarial rejections" {
-    // 1. Trailing garbage
     let trail = encode_nar_single_file(std.bytes.of_str("abc").view_of(), false)
     trail.push(0)
     expect_nar_rejected(trail.view_of())
 
-    // 2. Non-zero padding byte
     let badpad = encode_nar_single_file(std.bytes.of_str("a").view_of(), false)
     let last_idx = badpad.len() - 1
     badpad[last_idx] = 1
     expect_nar_rejected(badpad.view_of())
 
-    // 3. Truncated NAR
     let trunc = encode_nar_single_file(std.bytes.of_str("hello").view_of(), false)
     let short_vec = trunc.slice(0, trunc.len() - 4)
     expect_nar_rejected(short_vec.view_of())
 
-    // 4. Traversal entry name ".."
     let trav = std.bytes.Bytes.new()
     nar_write_str(mut trav, NAR_MAGIC)
     nar_write_str(mut trav, "(")
@@ -410,7 +406,6 @@ test "nar adversarial rejections" {
     nar_write_str(mut trav, ")")
     expect_nar_rejected(trav.view_of())
 
-    // 5. Unsorted directory entries ("z" before "a")
     let unsorted = std.bytes.Bytes.new()
     nar_write_str(mut unsorted, NAR_MAGIC)
     nar_write_str(mut unsorted, "(")

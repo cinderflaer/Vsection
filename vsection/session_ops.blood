@@ -1089,10 +1089,8 @@ pub fn create_session(
 ) -> state.SessionRecord needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, linux_ns.Linux } fails { CliError } {
     let now = now_unix_secs()
 
-    // 1. Auto-prune expired persistent caches & GC roots (throttled to once per 60s; explicit `cache prune` is immediate).
     maybe_auto_prune(layout, now)
 
-    // 2. Resolve project or scratch config + build/reuse rootfs.
     let resolved = resolve_config_for_session(layout, opts, now)?
     let cfg = resolved.cfg
     if cfg.mode == "nspawn" {
@@ -1105,7 +1103,6 @@ pub fn create_session(
     let env_id = built.env_id
     let store_host_dir = state.store_dir(layout)
 
-    // 3. Determine unique session ID.
     let session_id = if opts.name is .Some(n) {
         if !conf.validate_ident(n) {
             fail cli_err("invalid session name '$n'")
@@ -1143,7 +1140,6 @@ pub fn create_session(
         }
     }
 
-    // 4. Ensure persistent caches.
     let ensured_caches = ensure_caches_for_session(layout, cfg, now) catch {
         e => {
             rollback_wipe_dir(sdir)
@@ -1151,7 +1147,6 @@ pub fn create_session(
         }
     }
 
-    // 5. Validate explicit [[mount]] host paths.
     let home = std.sys.Env.var("HOME") ?? ""
     let bind_mounts: Vec<linux_ns.BindMount> = []
     for m in cfg.mounts {
@@ -1176,7 +1171,6 @@ pub fn create_session(
         })
     }
 
-    // 6. Populate work/ via --clone, --copy, or --worktree.
     let worktree_repo = ""
     if opts.clone_url is .Some(url) {
         clone_into_work(url, work_dir) catch {
@@ -1209,7 +1203,6 @@ pub fn create_session(
         })
     }
 
-    // 7. Resolve optional Wayland host socket for --gui.
     let wayland_sock: Option<str> = if cfg.gui {
         let xdg_rt = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
         let wl_disp = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
@@ -1228,7 +1221,7 @@ pub fn create_session(
         .None
     }
 
-    // 8. Non-default backends (`nspawn` and `vm`) bypass the rootless anchor entirely.
+    // Non-default backends bypass the rootless anchor.
     if cfg.mode == "nspawn" {
         let prereqs = preflight_nspawn() catch {
             e => {
@@ -1464,8 +1457,7 @@ pub fn create_session(
         return rec
     }
 
-    // 8b. If network = "allowlist", start the host-side Pure-Blood allowlist proxy BEFORE the anchor
-    //    so its Unix socket exists to bind-mount into guest /run/vsection-proxy.sock.
+    // Start the allowlist proxy before the anchor so its socket exists to bind-mount.
     let proxy_sock_host = ""
     let proxy_pid: Option<u64> = .None
     let proxy_start_ticks: Option<u64> = .None
@@ -1484,8 +1476,7 @@ pub fn create_session(
         proxy_port = .Some(linux_ns.GUEST_PROXY_PORT)
     }
 
-    // 9. Spawn the namespace anchor.
-    //    When no [limits] are set, keep the zero-overhead in-memory spawn_anchor_direct fast path.
+    // Without [limits], use the in-memory spawn_anchor_direct fast path.
     let user_spec = conf.parse_user_spec(cfg.user) catch {
         e => {
             if proxy_pid is .Some(ppid) {
@@ -1544,7 +1535,6 @@ pub fn create_session(
         }
     }
 
-    // 10. Write anchor_config.json and session.json immediately after anchor readiness.
     write_str_atomic(state.anchor_config_path(layout, session_id), std.json.encode(persisted_anchor)) catch {
         e => {
             rollback_stop_anchor(layout, session_id, handle.pid, handle.start_ticks)
@@ -1603,7 +1593,7 @@ pub fn create_session(
         }
     }
 
-    // 10. Execute [setup].on_create sequentially as root inside the live session.
+    // Run [setup].on_create sequentially as root inside the live session.
     let root_user = conf.default_root_user()
     let guest_env = build_guest_env(rec, root_user)
     for hook in cfg.on_create {
@@ -2485,8 +2475,7 @@ pub fn cmd_reset(
         std.json.Bad { .. } => fail cli_err("invalid anchor_config.json for '${rec.id}'")
     }
 
-    // 1. Pre-stage restored work/ and upper/ BEFORE stopping the live anchor so a copy failure
-    //    leaves the running session intact. The snapshot itself is kept immutable and reusable.
+    // Stage restored work/ and upper/ before stopping the anchor so copy failures keep the session alive.
     let pid = std.sys.Process.pid()
     let restore_work = std.path.join(sdir, ".restore-work-$pid")
     let restore_upper = std.path.join(sdir, ".restore-upper-$pid")
@@ -2509,8 +2498,7 @@ pub fn cmd_reset(
         }
     }
 
-    // 2. CRITICAL OVERLAYFS INVARIANT: stop the live session anchor FIRST so overlayfs is
-    //    completely unmounted before modifying upper/.
+    // Stop the anchor before modifying upper/ so overlayfs is fully unmounted.
     let sock_path = state.session_sock_path(layout, rec.id)
     linux_ns.stop_anchor(sock_path, rec.anchor_pid, rec.anchor_start_ticks) catch {
         e => {
@@ -2523,7 +2511,7 @@ pub fn cmd_reset(
         linux_ns.remove_cgroup_best_effort(rec.cgroup_path)
     }
 
-    // 3. Swap work/ and upper/ with rollback tracking and wipe ovl_work/ so overlayfs starts fresh.
+    // Swap work/ and upper/ with rollback tracking and wipe ovl_work/.
     let work_dir = std.path.join(sdir, "work")
     let upper_dir = std.path.join(sdir, "upper")
     let ovl_work_dir = std.path.join(sdir, "ovl_work")
@@ -2601,10 +2589,7 @@ pub fn cmd_reset(
     rollback_wipe_dir(old_work)
     rollback_wipe_dir(old_upper)
 
-    // 4. Restart the allowlist proxy if configured, then restart the session anchor using the
-    //    persisted AnchorConfig and CgroupLimits. Pass validated whiteouts transiently so
-    //    anchor_pid1_setup replays them on `merged` with O_NOFOLLOW BEFORE bind-mounting
-    //    /work, caches, host mounts, /dev, or /proc.
+    // Restart proxy and anchor; replay validated whiteouts before bind-mounts over `merged`.
     let new_proxy_pid = rec.proxy_pid
     let new_proxy_ticks = rec.proxy_start_ticks
     if !persisted.anchor_config.proxy_sock_host.is_empty() {

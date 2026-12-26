@@ -615,8 +615,7 @@ priv fn cleanup_tmp_item(path: str) needs { linux_ns.Linux } {
             return
         }
     } else if kind != 0 {
-        // File or symlink: wipe_dir_safe handles dirs, remove via unlink isn't exposed directly;
-        // use std.sys.Fs inside caller where needed.
+        // Regular file/symlink removal is handled by std.sys.Fs in the caller.
         return
     }
 }
@@ -725,7 +724,6 @@ pub fn ensure_store_materialized(
             }
         }
 
-        // Atomically commit into <cache_dir>/store/<basename>.
         let ren_res = try linux_ns.rename_path(tmp_dst, dst)
         if ren_res is .Err(e) {
             let raced_kind = linux_ns.stat_path_kind(dst) catch { linux_ns.Error { .. } => 0u8 }
@@ -1033,7 +1031,6 @@ pub fn ensure_rootfs_built(
     let meta_path = state.rootfs_meta_path(layout, env_id)
     let sdir = state.store_dir(layout)
 
-    // Warm rootfs fast-path: coalesce metadata writes (60s) and skip assembly!
     let r_kind = linux_ns.stat_path_kind(rdir) catch { linux_ns.Error { .. } => 0u8 }
     let s_kind = linux_ns.stat_path_kind(sdir) catch { linux_ns.Error { .. } => 0u8 }
     if r_kind == 1 && s_kind == 1 {
@@ -1062,7 +1059,6 @@ pub fn ensure_rootfs_built(
         return BuiltRootfs { env_id: env_id, store_path: rdir }
     }
 
-    // Cold path: materialize verified store items + assemble Pure-Blood FHS rootfs.
     ensure_store_materialized(layout, closure)?
 
     let rootfs_root = state.rootfs_root_dir(layout)

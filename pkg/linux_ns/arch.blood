@@ -44,7 +44,6 @@ pub const UTSNAME_BUF_SIZE: u64 = 390
 pub const UTSNAME_MACHINE_OFF: u64 = 260
 pub const UTSNAME_FIELD_LEN: u64 = 65
 
-/// Returns Linux kernel ABI constants for the given architecture.
 pub fn arch_abi(arch: LinuxArch) -> ArchAbi {
     match arch {
         .X86_64 => ArchAbi {
@@ -84,7 +83,6 @@ pub fn arch_abi(arch: LinuxArch) -> ArchAbi {
     }
 }
 
-/// Returns the Nix system triple corresponding to `arch`.
 pub fn nix_system_for_arch(arch: LinuxArch) -> str {
     match arch {
         .X86_64 => "x86_64-linux",
@@ -92,7 +90,6 @@ pub fn nix_system_for_arch(arch: LinuxArch) -> str {
     }
 }
 
-/// Parses a `utsname.machine` string into a supported `LinuxArch`.
 pub fn parse_utsname_machine(machine: str) -> LinuxArch fails { Error } {
     if machine == "x86_64" {
         .X86_64
@@ -106,7 +103,6 @@ pub fn parse_utsname_machine(machine: str) -> LinuxArch fails { Error } {
     }
 }
 
-/// Extracts the NUL-terminated `machine` string from a raw `uname(2)` buffer.
 pub fn read_utsname_machine(buf: [u8]) -> str fails { Error } {
     if buf.len() < UTSNAME_MACHINE_OFF + UTSNAME_FIELD_LEN {
         fail Error { code: -1, msg: "utsname buffer too small" }
@@ -121,7 +117,6 @@ pub fn read_utsname_machine(buf: [u8]) -> str fails { Error } {
     }
 }
 
-/// Detects the host Linux architecture at runtime via `uname(2)`.
 pub fn detect_host_arch() -> LinuxArch needs { Linux } fails { Error } {
     let buf = Vec.filled<u8>(UTSNAME_BUF_SIZE, 0u8)
     let _ = Linux.uname(mut buf) catch {
@@ -131,17 +126,14 @@ pub fn detect_host_arch() -> LinuxArch needs { Linux } fails { Error } {
     parse_utsname_machine(machine)?
 }
 
-/// Returns the host Linux architecture ABI table via `uname(2)`.
 pub fn host_abi() -> ArchAbi needs { Linux } fails { Error } {
     arch_abi(detect_host_arch()?)
 }
 
-/// Returns the host Nix system triple (`"x86_64-linux"` or `"aarch64-linux"`).
 pub fn host_nix_system() -> str needs { Linux } fails { Error } {
     nix_system_for_arch(detect_host_arch()?)
 }
 
-/// Decodes a raw Linux `struct stat` buffer using the given architecture ABI.
 pub fn parse_stat_fields(abi: ArchAbi, buf: [u8]) -> StatFields {
     StatFields {
         dev: read_u64_le(buf, abi.stat_dev_off),

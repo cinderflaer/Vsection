@@ -207,9 +207,7 @@ test "live e2e full suite against release binary" {
 
         let env = build_test_env(state_dir, cache_dir, home_dir)
 
-        // =========================================================================
-        // 1. Zero-Nix config migration check -> init (+ system.lock) -> search/add/remove -> build --frozen
-        // =========================================================================
+        // Config migration check, init (+ system.lock), search/add/remove, build --frozen.
         let legacy_conf = std.path.join(work_proj, "legacy.conf")
         let legacy_toml = "[system]\nname = \"old\"\n\n[nix]\nnixpkgs = \"github:NixOS/nixpkgs/nixos-unstable\"\n\n[packages]\ndevtools = [\"git\", \"jq\"]\n"
         write_file_str(legacy_conf, legacy_toml)
@@ -270,9 +268,7 @@ test "live e2e full suite against release binary" {
         assert exit_code_of(b2) == 0
         assert b1.stdout == b2.stdout
 
-        // =========================================================================
-        // 2. Host work/ <-> guest /work bidirectional R/W + root isolation
-        // =========================================================================
+        // Host work/ <-> guest /work bidirectional R/W and root isolation.
         let t_up = std.time.Timer.start()
         let up1 = run_bin(bin, ["up", "-c", main_conf.clone(), "--name", "sess1"], work_proj, env)
         let warm_up_ms = t_up.elapsed_ms()
@@ -330,9 +326,7 @@ test "live e2e full suite against release binary" {
         assert_cmd_ok("fhs_linker_and_cacert", fhs_probe)
         assert fhs_probe.stdout.contains("FHS_OK")
 
-        // =========================================================================
-        // 3. Background process persists across exec #1 -> exec #2, reaped on down
-        // =========================================================================
+        // Background process persists across exec calls and is reaped on down.
         let bg_start = run_bin(
             bin,
             [
@@ -374,9 +368,7 @@ test "live e2e full suite against release binary" {
         }
         assert linux_ns.is_anchor_alive(sess1_rec.anchor_pid, sess1_rec.anchor_start_ticks)
 
-        // =========================================================================
-        // 4. Symlink /work/escape -> host_sentinel untouched on down; cache survives; cache prune
-        // =========================================================================
+        // Symlink /work/escape -> host_sentinel untouched on down; cache survives and prunes.
         let sentinel_dir = std.path.join(root, "host_sentinel")
         std.sys.Fs.make_dir_all(sentinel_dir) catch { std.sys.IoError { .. } => assert false }
         let sentinel_file = std.path.join(sentinel_dir, "keep.txt")
@@ -397,7 +389,7 @@ test "live e2e full suite against release binary" {
         )
         assert exit_code_of(sym_and_cache) == 0
 
-        // 4b. Live `diff` and `export` (including adversarial symlink refusal & skipping)
+        // Export regular file, reject overwrite without --force, export --upper, skip embedded symlinks.
         let diff_work = run_bin(bin, ["diff", "sess1"], work_proj, env)
         assert_cmd_ok("diff_work", diff_work)
         assert diff_work.stdout.contains("work\tfile\t")
@@ -424,7 +416,6 @@ test "live e2e full suite against release binary" {
         let exp_base = std.path.join(root, "exports")
         std.sys.Fs.make_dir_all(exp_base) catch { std.sys.IoError { .. } => assert false }
 
-        // Export regular file with /work/ prefix
         let exp_file = std.path.join(exp_base, "from_guest.txt")
         let exp1 = run_bin(bin, ["export", "sess1", "/work/from_guest.txt", exp_file.clone()], work_proj, env)
         assert_cmd_ok("export_file", exp1)
@@ -437,7 +428,6 @@ test "live e2e full suite against release binary" {
         assert_cmd_ok("export_force", exp_force)
         assert read_file_str(exp_file) == "hello-from-xenoo"
 
-        // Export from --upper
         let exp_upper_file = std.path.join(exp_base, "upper_marker.txt")
         let exp_up = run_bin(bin, ["export", "sess1", "/etc/vsection-e2e-test", exp_upper_file.clone(), "--upper"], work_proj, env)
         assert_cmd_ok("export_upper", exp_up)
@@ -571,9 +561,7 @@ test "live e2e full suite against release binary" {
         assert exit_code_of(cprune2) == 0
         assert !(std.sys.Fs.exists(std.path.join(cache_dir, "caches/project/e2etest/mycache")) catch { std.sys.IoError { .. } => true })
 
-        // =========================================================================
-        // 5. Zero-config `run` (--with, --copy, --clone, --no-net), on_create rollback, stale ls+down
-        // =========================================================================
+        // Zero-config run (--with, --copy, --clone, --no-net), on_create rollback, stale ls+down.
         // 5a. Zero-config `run --with jq` (cold then warm timing!)
         let run1 = run_bin(
             bin,
@@ -699,9 +687,7 @@ test "live e2e full suite against release binary" {
         assert exit_code_of(down_stale) == 0
         assert !(std.sys.Fs.exists(std.path.join(state_dir, "sessions/sess_kill")) catch { std.sys.IoError { .. } => true })
 
-        // =========================================================================
-        // 6. Release-gate regressions: B1 (/dev/shm RO mount), M1 (shared env_id + distinct /etc), M2 (bad flake name)
-        // =========================================================================
+        // Release-gate regressions: /dev/shm RO mount, shared env_id /etc, bad flake name, cgroup limits.
         // 6a. B1: /dev/shm mode="ro" mount MUST fail guest write with EROFS and leave host file untouched
         let shm_file = "/dev/shm/vsection-e2e-ro-${std.sys.Process.pid()}-${std.time.wall_ns()}.txt"
         write_file_str(shm_file, "host-ro-immutable")
@@ -842,9 +828,7 @@ test "live e2e full suite against release binary" {
             assert dir_entry_count(std.path.join(state_dir, "sessions")) == 0
         }
 
-        // =========================================================================
-        // 7. Non-root `--user` execution (nested userns)
-        // =========================================================================
+        // Non-root --user execution (nested userns).
         // 7a. `run --user dev`: uid=1000, gid=1000, whoami=dev, HOME=/home/dev, /work R/W, mount refused
         let run_dev = run_bin(
             bin,
@@ -940,9 +924,7 @@ test "live e2e full suite against release binary" {
         let down_b = run_bin(bin, ["down", "sess_builder"], work_proj, env)
         assert_cmd_ok("down sess_builder", down_b)
 
-        // =========================================================================
-        // 8. Per-cache `max_size` LRU eviction & disk-usage reporting in `ls` / `cache ls`
-        // =========================================================================
+        // Per-cache max_size LRU eviction and disk-usage reporting in ls / cache ls.
         let quota_conf = std.path.join(work_proj, "quota.conf")
         let quota_toml = conf_text.clone()
         quota_toml.push("\n[[cache]]\nname = \"lrucache\"\ntarget = \"/root/.lru\"\nttl = \"7d\"\nscope = \"project\"\nmax_size = \"4K\"\n")
@@ -1009,9 +991,7 @@ test "live e2e full suite against release binary" {
         let wres = try write_stdout(timing_msg)
         assert wres.is_ok()
 
-        // =========================================================================
-        // 9. Starter system.conf templates (`init --template` / `--list-templates`)
-        // =========================================================================
+        // Starter system.conf templates (init --template / --list-templates).
         let existing_conf = std.path.join(work_proj, "system.conf")
         write_file_str(existing_conf, conf_text)
         let list_tpl = run_bin(bin, ["init", "--list-templates"], work_proj, env)
@@ -1058,9 +1038,7 @@ test "live e2e full suite against release binary" {
         assert go_cfg.apps.contains("golangci-lint")
         assert go_cfg.caches.len() == 2
 
-        // =========================================================================
-        // 10. Instant CoW session snapshots and rollback (`snapshot` / `reset`)
-        // =========================================================================
+        // Instant CoW session snapshots and rollback (snapshot / reset).
         let up_snap = run_bin(bin, ["up", "-c", main_conf.clone(), "--name", "sess_snap"], work_proj, env)
         assert_cmd_ok("up sess_snap", up_snap)
 
@@ -1202,7 +1180,6 @@ test "live e2e full suite against release binary" {
         assert_cmd_ok("snapshot ls empty", snap_ls_empty)
         assert snap_ls_empty.stdout.contains("No snapshots.")
 
-        // Tear down cleanly.
         let down_snap = run_bin(bin, ["down", "sess_snap"], work_proj, env)
         assert_cmd_ok("down sess_snap", down_snap)
         assert !(std.sys.Fs.exists(std.path.join(state_dir, "sessions/sess_snap")) catch { std.sys.IoError { .. } => true })
@@ -1654,20 +1631,17 @@ test "e2e live mcp server stdio lifecycle" {
             assert false
         }
 
-        // 1. initialize
         let b1 = std.bytes.of_str(resp_lines[0])
         let r1 = parse_json_doc(b1.view_of())
         assert r1.field("id")?.as_i64()? == 1
         assert r1.field("result")?.field("protocolVersion")?.as_str()? == "2025-03-26"
         assert r1.field("result")?.field("serverInfo")?.field("name")?.as_str()? == "vsection"
 
-        // 2. ping (id 2 confirms notification emitted nothing in between)
         let b2 = std.bytes.of_str(resp_lines[1])
         let r2 = parse_json_doc(b2.view_of())
         assert r2.field("id")?.as_i64()? == 2
         let _ = r2.field("result")?
 
-        // 3. tools/list -> all 12 tools
         let b3 = std.bytes.of_str(resp_lines[2])
         let r3 = parse_json_doc(b3.view_of())
         assert r3.field("id")?.as_i64()? == 3
@@ -1680,13 +1654,11 @@ test "e2e live mcp server stdio lifecycle" {
         }
         assert count == 16
 
-        // 4. vsection_up
         let b4 = std.bytes.of_str(resp_lines[3])
         let r4 = parse_json_doc(b4.view_of())
         assert r4.field("id")?.as_i64()? == 4
         assert !r4.field("result")?.field("isError")?.as_bool()?
 
-        // 5. vsection_exec
         let b5 = std.bytes.of_str(resp_lines[4])
         let r5 = parse_json_doc(b5.view_of())
         assert r5.field("id")?.as_i64()? == 5
@@ -1695,7 +1667,6 @@ test "e2e live mcp server stdio lifecycle" {
         assert exec_text.contains("MCP_EXEC_OK")
         assert exec_text.contains("0")
 
-        // 6. vsection_ls
         let b6 = std.bytes.of_str(resp_lines[5])
         let r6 = parse_json_doc(b6.view_of())
         assert r6.field("id")?.as_i64()? == 6
@@ -1703,13 +1674,11 @@ test "e2e live mcp server stdio lifecycle" {
         let ls_text = r6.field("result")?.field("content")?.index(0)?.field("text")?.as_str()?
         assert ls_text.contains("mcp-sess")
 
-        // 7. vsection_down
         let b7 = std.bytes.of_str(resp_lines[6])
         let r7 = parse_json_doc(b7.view_of())
         assert r7.field("id")?.as_i64()? == 7
         assert !r7.field("result")?.field("isError")?.as_bool()?
 
-        // 8. unknown tool -> JSON-RPC -32602
         let b8 = std.bytes.of_str(resp_lines[7])
         let r8 = parse_json_doc(b8.view_of())
         assert r8.field("id")?.as_i64()? == 8

@@ -249,8 +249,7 @@ pub fn join_and_exec(req: ExecRequest) -> u8 needs { Linux } fails { Error } {
     }
 
     if joiner_pid == 0 {
-        // Move into the session's cgroup v2 BEFORE entering mount/user namespaces
-        // (while host /sys/fs/cgroup is still visible).
+        // Enter cgroup v2 before setns while host /sys/fs/cgroup is still visible.
         if !req.cgroup_path.is_empty() {
             write_cgroup_procs(req.cgroup_path, 0) catch {
                 err => {
@@ -260,7 +259,7 @@ pub fn join_and_exec(req: ExecRequest) -> u8 needs { Linux } fails { Error } {
                 }
             }
         }
-        // Order matters: user namespace first!
+        // User namespace must be entered first.
         let _ = Linux.setns(user_fd, CLONE_NEWUSER) catch {
             std.os.Errno { .. } => {
                 Linux.exit_raw(126)

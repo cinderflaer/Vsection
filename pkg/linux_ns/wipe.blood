@@ -253,7 +253,7 @@ priv fn open_child_dir_writable(abi: ArchAbi, parent_fd: i32, cname: std.ffi.CSt
         }
         .Err(e) => {
             if e.code == std.os.EACCES {
-                // Verify via fstatat(AT_SYMLINK_NOFOLLOW) that target is truly a directory before fchmodat.
+                // Verify target is a directory with AT_SYMLINK_NOFOLLOW before fchmodat.
                 let st = Vec.filled<u8>(abi.stat_buf_size, 0u8)
                 let _ = Linux.fstatat(parent_fd, cname, mut st, AT_SYMLINK_NOFOLLOW) catch {
                     se => fail errno_error("fstatat($label)", se)
@@ -313,7 +313,7 @@ priv fn wipe_entry_at(
         }
 
         if !is_dir {
-            // Fast path: zero lstat, direct relative unlinkat (never follows symlinks).
+            // Direct unlinkat avoids lstat and never follows symlinks.
             let _ = Linux.unlinkat(dirfd, cname, 0) catch {
                 e => {
                     if e.code != std.os.ENOENT {
@@ -432,9 +432,7 @@ priv fn run_wipe_items_parallel(abi: ArchAbi, move items: Vec<WipeItem>, dir_cou
     let first_err: Option<Error> = .None
     let workers: Vec<WorkerProc> = []
 
-    // Spawn worker processes 1..num_workers via Linux.fork() (pure Blood, inherits `Linux`,
-    // zero persistent threads). Bucket 0 runs inline on the parent while workers run concurrently.
-    // Every worker MUST be reaped via waitpid before returning (strict fork-safety).
+    // Fork workers for buckets 1..N while parent runs bucket 0; all workers are reaped before return.
     for w in 1..num_workers {
         let batch = WipeBatch { items: std.mem.take(mut buckets[w]) }
         let fds = Vec.filled<i32>(2, -1)
@@ -468,10 +466,9 @@ priv fn run_wipe_items_parallel(abi: ArchAbi, move items: Vec<WipeItem>, dir_cou
         }
     }
 
-    // Run bucket 0 inline while child workers execute concurrently.
     record_first_err(mut first_err, run_wipe_batch(abi, WipeBatch { items: std.mem.take(mut buckets[0]) }))
 
-    // Unconditionally reap EVERY child worker (including after errors).
+    // Reap every child worker even on error.
     reap_workers(workers, mut first_err)
 
     if first_err is .Some(e) {
@@ -488,9 +485,8 @@ priv fn wipe_dirfd_root(abi: ArchAbi, root_fd: i32, root_label: str) needs { Lin
         }
     }
 
-    // When top-level has 1..PAR_EXPAND_MAX_DIRS directories (e.g. <session>/{work,upper,ovl_work,merged}
-    // or project/{src,target}), expand one level so large subtrees balance across all workers
-    // without opening excessive fds on flat 10k-dir trees like node_modules/.
+    // Expand one level for small top-level trees so large subtrees balance across workers
+    // without opening excessive fds on flat dirs like node_modules/.
     if l1_dir_count >= 1 && l1_dir_count <= PAR_EXPAND_MAX_DIRS {
         let expanded_fds: Vec<i32> = []
         let expanded_names: Vec<str> = []
@@ -555,7 +551,7 @@ priv fn wipe_dirfd_root(abi: ArchAbi, root_fd: i32, root_label: str) needs { Lin
             try run_wipe_items_parallel(abi, move items, sub_dir_count)
         }
 
-        // All workers have been joined before we close any expanded parent fds.
+        // Workers must finish before closing expanded parent fds.
         for fd in expanded_fds {
             close_quiet(fd)
         }
@@ -584,9 +580,7 @@ priv fn wipe_dirfd_root(abi: ArchAbi, root_fd: i32, root_label: str) needs { Lin
     run_wipe_items_parallel(abi, move items, l1_dir_count)?
 }
 
-/// Recursively deletes `path` using `lstat`, `O_NOFOLLOW`, and `*at` syscalls, NEVER following symlinks.
-/// Fans out large multi-branch trees across a bounded `Linux.fork()` worker pool and reaps all
-/// workers via `waitpid` before returning (zero persistent threads, strictly fork-safe).
+/// Deletes `path` via `O_NOFOLLOW`/`*at` without following symlinks, reaping fork workers before return.
 pub fn wipe_dir_safe(path: str) needs { Linux } fails { Error } {
     let abi = host_abi()?
     let is_dir = false

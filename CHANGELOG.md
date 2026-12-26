@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to Vsection are documented in this file.
+This file tracks notable changes to Vsection.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
@@ -48,6 +48,6 @@ Initial Pure-Blood (`v0.0.24`), zero-Nix release of Venesection.
 ### Fixed
 
 - **Multi-output Hydra runtime selection & `/lib64/ld-linux-x86-64.so.2`:** Added `store.select_primary_output` so `glibc`, `tzdata`, and `cacert` select their `out` output (instead of `-bin`) while `bashInteractive` and `coreutils` select `bin`. Updated FHS rootfs assembly to fall back across `root_packages` when locating the dynamic linker and to propagate symlink errors for `/lib64/ld-linux-*`, `/bin/sh`, `/usr/bin/env`, and CA certificates instead of silently discarding them.
-- **Rootfs cache invalidation:** Bumped `compute_env_id_from_closure` to `venesection-closure-v3` and included `bash_path`, `coreutils_path`, `glibc_path`, `cacert_path`, and `tzdata_path` so upgrades automatically rebuild stale cached rootfs directories.
+- **Rootfs cache invalidation:** Bumped `compute_env_id_from_closure` to `venesection-closure-v3` and included `bash_path`, `coreutils_path`, `glibc_path`, `cacert_path`, and `tzdata_path` so upgrades rebuild stale cached rootfs directories.
 - **Zero-warning `blood lint` cleanliness:** Replaced boolean flag parameters in `conf.scratch_config` with `@derive(Copy) pub struct ScratchOptions`, removed unused `std.sys.Process` from `resolve_config_for_session`, and eliminated all `silent_try_discard` diagnostics across the workspace.
 - **Blood `v0.0.24` adoption:** Migrated workspace toolchain to Blood `0.0.24` (`blood pkg update`, `leading-dot` rewrites, strict borrowed-view cloning in `copy.blood` and `wipe.blood`), replaced the 16 hand-written MCP JSON schema builders with `@derive(std.Json, std.JsonSchema)` argument structs, adopted zero-copy `std.text.into_bytes(move ...)`, and replaced manual segment-split path normalization checks with `std.path.is_normalized`.

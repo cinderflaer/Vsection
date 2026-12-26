@@ -321,7 +321,6 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
         ],
     )?
 
-    // Optional [system] table
     let sys_opt = root.get("system")
     if sys_opt is .Some(sys_tbl) {
         check_allowed_keys(
@@ -405,7 +404,6 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
         fail err("unsupported system.base '$base' (expected 'linux-fhs')")
     }
 
-    // [env]
     let env: Vec<EnvEntry> = []
     if root.get("env") is .Some(env_tbl) {
         let entries = table_entries(env_tbl, "env")?
@@ -421,7 +419,6 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
         }
     }
 
-    // Top-level apps = [...]
     let apps: Vec<str> = []
     if root.get("apps").is_some() {
         let raw_apps = opt_str_list(root, "root", "apps")?
@@ -431,7 +428,6 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
         }
     }
 
-    // [setup]
     let on_create: Vec<str> = []
     if root.get("setup") is .Some(setup_tbl) {
         check_allowed_keys(setup_tbl, "setup", ["on_create"])?
@@ -444,7 +440,6 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
         }
     }
 
-    // [[cache]]
     let caches: Vec<CacheSpec> = []
     let seen_caches: Set<str> = Set.new()
     if root.get("cache") is .Some(cache_val) {
@@ -486,7 +481,6 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
         }
     }
 
-    // [[mount]]
     let mounts: Vec<MountSpec> = []
     if root.get("mount") is .Some(mount_val) {
         let .Array { items } = mount_val else {
@@ -513,7 +507,6 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
         }
     }
 
-    // [limits]
     let limits = empty_limits()
     if root.get("limits") is .Some(lim_tbl) {
         check_allowed_keys(lim_tbl, "limits", ["memory_max", "pids_max", "cpu_quota"])?
@@ -545,7 +538,6 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
         }
     }
 
-    // [network] and/or top-level allow_hosts = [...]
     let network_allow: Vec<str> = []
     if root.get("allow_hosts").is_some() {
         let raw_top_allow = opt_str_list(root, "root", "allow_hosts")?
@@ -570,7 +562,6 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
         fail err("allow_hosts or [network].allow must be non-empty when network = \"allowlist\"")
     }
 
-    // [vm]
     let vm = default_vm_config()
     if root.get("vm") is .Some(vm_tbl) {
         check_allowed_keys(vm_tbl, "vm", ["vcpus", "memory", "kernel", "initrd", "virtiofsd"])?

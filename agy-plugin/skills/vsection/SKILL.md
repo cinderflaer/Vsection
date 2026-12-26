@@ -5,12 +5,12 @@ description: Spawn 100% reproducible, zero-Nix, rootless, disposable Linux FHS w
 
 # Vsection
 
-`vsection` (pure Blood `0.0.24`, installed at `~/.local/bin/vsection`, zero Nix required) resolves simple app lists directly from `cache.nixos.org` with Ed25519 signature verification (`pkg/store`), unpacks NARs into `<cache_dir>/store`, and launches unprivileged Linux namespace sessions (`user`, `mnt`, `uts`, `pid`, optional `net`) backed by kernel `overlayfs`.
+`vsection` (pure Blood `0.0.24`, installed at `~/.local/bin/vsection`, zero Nix required) resolves app lists from `cache.nixos.org` with Ed25519 signature verification (`pkg/store`), unpacks NARs into `<cache_dir>/store`, and launches unprivileged Linux namespace sessions (`user`, `mnt`, `uts`, `pid`, optional `net`) backed by kernel `overlayfs`.
 
-- **Host agent + host MCPs stay on the host:** Every active session exposes a normal user-owned directory `<session>/work` (`vsection path [SESSION]`). Open, read, and edit files there directly with host tools and MCPs — zero UID mismatch.
-- **Root access inside a clean `/`:** Inside `vsection exec` / `enter`, you run as `uid 0` (`root`) over an ephemeral overlayfs. Writes to `/etc`, `/usr`, `/var`, `/tmp`, `/root`, and `/work` never touch the host.
+- **Host agent + host MCPs stay on the host:** Active sessions expose a user-owned directory `<session>/work` (`vsection path [SESSION]`). Open, read, and edit files there with host tools and MCPs with zero UID mismatch.
+- **Root access inside a clean `/`:** Inside `vsection exec` / `enter`, you run as `uid 0` (`root`) over an ephemeral overlayfs. Writes to `/etc`, `/usr`, `/var`, `/tmp`, `/root`, and `/work` do not touch the host.
 - **Zero-Nix reproducible app lists:** `system.conf` lists `apps = [...]` with friendly aliases and `@version` tags (`node@22`, `python@3.12`, `clang@21`, `rust`); `system.lock` pins exact `cache.nixos.org-1` Ed25519-signed NARs.
-- **Complete wipe + surviving caches:** `vsection down` (or `vsection run` exit) atomically kills all guest PIDs via the PID-1 anchor and wipes the entire session directory (`O_NOFOLLOW`-safe). Only declared `[[cache]]` directories persist until their TTL expires.
+- **Complete wipe + surviving caches:** `vsection down` (or `vsection run` exit) kills all guest PIDs via the PID-1 anchor and wipes the session directory (`O_NOFOLLOW`-safe). Only declared `[[cache]]` directories persist until their TTL expires.
 
 ## Choose the Right Workflow
 
@@ -46,7 +46,7 @@ WORK=$(vsection up --name myproj-dev --print-path)
 vsection exec myproj-dev -- sh -c 'id -u && ls -la /work'
 vsection exec myproj-dev --cwd /work -- cargo test
 
-# 5. Tear down completely when finished (configured [[cache]] dirs survive!)
+# 5. Tear down when finished (configured [[cache]] dirs survive!)
 vsection down myproj-dev
 ```
 
@@ -75,8 +75,8 @@ vsection down feat-dev
 | `vsection enter [SESSION] [--user SPEC]` *(aliases: `login`, `shell`)* | Interactive login shell inside session |
 | `vsection exec [SESSION] [--cwd DIR] [--user SPEC] [--] <CMD...>` | Run command inside session and propagate exact exit code |
 | `vsection path [SESSION]` | Print absolute host path to `<session>/work` |
-| `vsection diff [SESSION] [--work\|--upper\|--all] [--json]` | Safely inspect `work/` / `upper/` without following symlinks |
-| `vsection export [SESSION] <SRC> <DEST> [--upper] [--force]` | Safely copy file/dir out (`O_NOFOLLOW`) |
+| `vsection diff [SESSION] [--work\|--upper\|--all] [--json]` | Inspect `work/` / `upper/` without following symlinks |
+| `vsection export [SESSION] <SRC> <DEST> [--upper] [--force]` | Copy file/dir out (`O_NOFOLLOW`) |
 | `vsection ls [--json]` *(alias: `status`)* | List live and stale sessions |
 | `vsection down [SESSION \| --all]` *(aliases: `destroy`)* | Stop anchor, kill all guest PIDs, wipe 100% of session dir |
 | `vsection snapshot [create\|ls\|rm] [SESSION] <NAME>` | Create/list/remove CoW snapshots |

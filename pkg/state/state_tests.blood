@@ -101,7 +101,6 @@ test "merge_shared_ttl and is_expired (Review Focus #3)" {
     assert merge_shared_ttl(-1, one_hour) == -1
     assert merge_shared_ttl(-1, -1) == -1
 
-    // Expiration boundaries
     assert !is_expired(-1, 1000, 999999999)
     assert !is_expired(3600, 1000, 1000)
     assert !is_expired(3600, 1000, 4600)
@@ -111,19 +110,15 @@ test "merge_shared_ttl and is_expired (Review Focus #3)" {
 }
 
 test "parse_proc_stat_start_ticks handles spaces and nested parens (Review Focus #4)" {
-    // Standard comm
     let s1 = "1234 (vsection) S 1 1234 1234 0 -1 4194304 100 0 0 0 10 5 0 0 20 0 1 0 987654321 10000 500 18446744073709551615"
     assert parse_proc_stat_start_ticks(s1)? == 987654321
 
-    // Comm with spaces
     let s2 = "5678 (my custom proc) R 1 2 3 0 -1 0 0 0 0 0 0 0 0 0 20 0 2 0 424242 0 0"
     assert parse_proc_stat_start_ticks(s2)? == 424242
 
-    // Comm with nested parentheses and trailing spaces inside parens
     let s3 = "9999 (foo (bar) ) S 1 2 3 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 11223344 0 0\n"
     assert parse_proc_stat_start_ticks(s3)? == 11223344
 
-    // Malformed lines fail
     let bad1 = try parse_proc_stat_start_ticks("1234 no_parens S 1 2 3")
     assert bad1.is_err()
     let bad2 = try parse_proc_stat_start_ticks("1234 (short) S 1 2 3")

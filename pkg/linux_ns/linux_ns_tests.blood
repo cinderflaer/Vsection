@@ -68,12 +68,9 @@ test "wipe_dir_safe never follows symlinks into host paths (Review Focus #1)" {
             let _ = Linux.chmod(cro, 0o500) catch { e => fail errno_error("chmod", e) }
         }
 
-        // Wipe the session directory
         wipe_dir_safe(session)?
 
-        // Session is 100% gone
         assert stat_path_kind(session)? == 0
-        // Host sentinel directory and file are 100% intact!
         assert stat_path_kind(sentinel_file)? == 2
         let content = read_file_fd_text(sentinel_file)?
         assert content == "host-untouched"
@@ -287,11 +284,9 @@ test "live rootless namespace anchor, overlayfs, pivot_root, setns, and shutdown
             }
         }
 
-        // Graceful shutdown via anchor.sock
         stop_anchor(sock_path, handle.pid, handle.start_ticks)?
         assert !is_anchor_alive(handle.pid, handle.start_ticks)
 
-        // Wipe session cleanly
         wipe_dir_safe(session_dir)?
         assert stat_path_kind(session_dir)? == 0
     }
@@ -588,8 +583,7 @@ test "parallel copy_tree_cow and wipe_dir_safe handle 24x64 (1536+) multi-branch
         mkdir_p(src, 0o755)?
         write_test_file("$sentinel/keep.txt", "host-sentinel-intact")?
 
-        // Build 24 top-level subdirs x 64 files = 1,536 regular files + nested dirs,
-        // executable scripts, relative symlinks, and absolute symlinks to the host sentinel.
+        // Build 24 subdirs x 64 files with scripts, relative symlinks, and host-sentinel symlinks.
         for d in 0..24 {
             let sub = "$src/pkg_$d"
             mkdir_p("$sub/nested", 0o755)?
@@ -1037,7 +1031,6 @@ test "proxy IP classification blocks loopback, private, link-local, metadata, an
     assert is_disallowed_ip_str("::127.0.0.1")
     assert is_disallowed_ip_str("2002:7f00:0001::")
 
-    // Public IPs are allowed
     assert !is_disallowed_ip_str("93.184.216.34")
     assert !is_disallowed_ip_str("1.1.1.1")
     assert !is_disallowed_ip_str("172.15.255.255")
@@ -1188,9 +1181,7 @@ test "detect_host_arch and utsname machine parsing" {
 test "parse_stat_fields decodes synthetic 128-byte aarch64 struct stat" {
     let abi = arch_abi(.AArch64)
     let buf = Vec.filled<u8>(abi.stat_buf_size, 0u8)
-    // dev = 0x0102030405060708 at offset 0
     put_i64_le(mut buf, 0, 0x0102030405060708i64)
-    // ino = 0x0000000000001234 at offset 8
     put_i64_le(mut buf, 8, 0x1234i64)
     // mode = S_IFREG | 0o755 at offset 16 (NOT offset 24!)
     put_i32_le(mut buf, 16, (S_IFREG | 0o755).to_i32())
@@ -1199,7 +1190,6 @@ test "parse_stat_fields decodes synthetic 128-byte aarch64 struct stat" {
     // rdev = 0x0000000000000801 at offset 32 (NOT offset 40!)
     put_i64_le(mut buf, 32, 0x0801i64)
     put_i64_le(mut buf, 40, 0xdeadbeefi64)
-    // size = 987654 at offset 48
     put_i64_le(mut buf, 48, 987654i64)
     // atime_sec=1700000001, atime_nsec=123456789 at 72/80
     put_i64_le(mut buf, 72, 1700000001i64)

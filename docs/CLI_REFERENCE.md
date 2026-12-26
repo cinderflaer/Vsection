@@ -4,31 +4,31 @@
 
 | Command | Aliases | Description |
 | :--- | :--- | :--- |
-| `vsection init [--name NAME] [--template T] [--apps a,b] [--channel C] [--no-lock] [PATH]` | — | Scaffold a zero-Nix `system.conf` (default `./system.conf`) and generate `system.lock` (unless `--no-lock`). `-t`/`--template` supports `blood`, `rust`, `go`, `python`, `node`; `--list-templates` prints available templates |
-| `vsection add [-c FILE] <APP...>` | — | Add apps (friendly aliases, `@version` tags, or raw package names) to `system.conf` and update `system.lock` |
+| `vsection init [--name NAME] [--template T] [--apps a,b] [--channel C] [--no-lock] [PATH]` | - | Scaffold a zero-Nix `system.conf` (default `./system.conf`) and generate `system.lock` (unless `--no-lock`). `-t`/`--template` supports `blood`, `rust`, `go`, `python`, `node`; `--list-templates` prints available templates |
+| `vsection add [-c FILE] <APP...>` | - | Add apps (friendly aliases, `@version` tags, or raw package names) to `system.conf` and update `system.lock` |
 | `vsection remove [-c FILE] <APP...>` | `rm` | Remove apps from `system.conf` and update `system.lock` |
-| `vsection search [--json] [QUERY]` | — | Search the curated app catalog (`pkg/conf/apps.blood`) |
-| `vsection update [-c FILE]` | — | Refresh `system.lock` from Hydra + `cache.nixos.org` (verifying `cache.nixos.org-1` Ed25519 signatures) |
-| `vsection lock [-c FILE]` | — | Sync `system.lock` from `system.conf` |
-| `vsection build [-c FILE] [--frozen]` | — | Build or reuse the cached FHS rootfs (`env_id=...`, `rootfs=...`). `--frozen` fails if `system.lock` is missing or out of sync |
-| `vsection up [OPTIONS]` | — | Spawn a disposable session, run `[setup].on_create`, and print session ID + host `work/` path |
+| `vsection search [--json] [QUERY]` | - | Search the curated app catalog (`pkg/conf/apps.blood`) |
+| `vsection update [-c FILE]` | - | Refresh `system.lock` from Hydra + `cache.nixos.org` (verifying `cache.nixos.org-1` Ed25519 signatures) |
+| `vsection lock [-c FILE]` | - | Sync `system.lock` from `system.conf` |
+| `vsection build [-c FILE] [--frozen]` | - | Build or reuse the cached FHS rootfs (`env_id=...`, `rootfs=...`). `--frozen` fails if `system.lock` is missing or out of sync |
+| `vsection up [OPTIONS]` | - | Spawn a disposable session, run `[setup].on_create`, and print session ID + host `work/` path |
 | `vsection enter [SESSION] [--user SPEC]` | `login`, `shell` | Open an interactive login shell (`<shell> -l`) in `workdir` (defaults to session user or `root`) |
-| `vsection exec [SESSION] [--cwd DIR] [--user SPEC] [--] <CMD...>` | — | Execute `<CMD...>` inside the session and exit with its exact code (`128 + sig` on signal) |
-| `vsection path [SESSION]` | — | Print the absolute host path to `<session>/work` |
-| `vsection diff [SESSION] [--work \| --upper \| --all] [--json]` | — | Safely inspect files, directories, symlinks, and overlayfs whiteouts in `work/` (default), `upper/`, or both without following guest symlinks (works on live and stale sessions) |
-| `vsection export [SESSION] <SRC_PATH> <DEST_PATH> [--upper] [--force]` | — | Safely copy a regular file or directory out of `work/` (default) or `upper/` (`--upper`) using `openat(..., O_NOFOLLOW)`. Rejects `..` traversal and symlinks in the source path; skips embedded symlinks/special files during directory export; requires `--force` to overwrite an existing destination |
+| `vsection exec [SESSION] [--cwd DIR] [--user SPEC] [--] <CMD...>` | - | Execute `<CMD...>` inside the session and exit with its exact code (`128 + sig` on signal) |
+| `vsection path [SESSION]` | - | Print the absolute host path to `<session>/work` |
+| `vsection diff [SESSION] [--work \| --upper \| --all] [--json]` | - | Inspect files, directories, symlinks, and overlayfs whiteouts in `work/` (default), `upper/`, or both without following guest symlinks (works on live and stale sessions) |
+| `vsection export [SESSION] <SRC_PATH> <DEST_PATH> [--upper] [--force]` | - | Copy a regular file or directory out of `work/` (default) or `upper/` (`--upper`) using `openat(..., O_NOFOLLOW)`. Rejects `..` traversal and symlinks in the source path; skips embedded symlinks/special files during directory export; requires `--force` to overwrite an existing destination |
 | `vsection ls [--json]` | `status` | List active and stale sessions (ID, `mode`, `env_id`, status, PID, disk size, age, host `work/` path; JSON includes `mode` and `size_bytes`) |
 | `vsection down [SESSION \| --all]` | `destroy` | Stop session anchor, reap all guest PIDs, and wipe 100% of `<session>` (`work/`, `upper/`, `snapshots/`); configured caches survive |
-| `vsection snapshot [create] [SESSION] <NAME>` | — | Create a symlink-safe CoW snapshot (`btrfs-cow`, `xfs-cow`, or `copy`) of `work/` and `upper/` and record overlayfs whiteouts in `meta.json` |
+| `vsection snapshot [create] [SESSION] <NAME>` | - | Create a symlink-safe CoW snapshot (`btrfs-cow`, `xfs-cow`, or `copy`) of `work/` and `upper/` and record overlayfs whiteouts in `meta.json` |
 | `vsection snapshot ls [SESSION] [--json]` | `list` | List snapshots for a session (name, backend, `work/` & `upper/` byte sizes, whiteout count, timestamp) |
-| `vsection snapshot rm [SESSION] <NAME>` | `remove` | Remove a snapshot safely without affecting the running session |
-| `vsection reset [SESSION] <NAME>` | — | Roll back a session to a snapshot (stops anchor to release `overlayfs`, restores `work/` and `upper/` via CoW copy, wipes `ovl_work/`, restarts anchor with persisted config/limits, and replays whiteouts inside the guest) |
-| `vsection run [OPTIONS] [-- <CMD...>]` | — | One-shot `up` → `enter` (or `exec <CMD...>`) → guaranteed `down` wipe on exit |
-| `vsection cache ls [--json]` | — | List persistent caches and cached rootfs GC roots with disk size, `max_size` quota, TTL, age, and expiry status (JSON includes `size_bytes` and `max_size_bytes`) |
-| `vsection cache prune [--dry-run]` | — | Delete expired caches/rootfs entries and LRU-evict inactive caches exceeding `max_size`, sparing anything bound by a live session |
-| `vsection cache rm <SCOPE/NAME>` | — | Delete one non-active cache (`shared/<name>` or `project/<proj>/<name>`) |
-| `vsection cache clear --yes` | — | Delete all non-active persistent caches |
-| `vsection mcp [--stdio]` | — | Run native Pure-Blood MCP server (JSON-RPC 2.0 NDJSON over stdio; **16 tools**: `vsection_up`, `vsection_exec`, `vsection_run`, `vsection_down`, `vsection_ls`, `vsection_path`, `vsection_diff`, `vsection_export`, `vsection_snapshot`, `vsection_reset`, `vsection_cache_ls`, `vsection_cache_prune`, `vsection_add`, `vsection_remove`, `vsection_search`, `vsection_update`) |
+| `vsection snapshot rm [SESSION] <NAME>` | `remove` | Remove a snapshot without affecting the running session |
+| `vsection reset [SESSION] <NAME>` | - | Roll back a session to a snapshot (stops anchor to release `overlayfs`, restores `work/` and `upper/` via CoW copy, wipes `ovl_work/`, restarts anchor with persisted config/limits, and replays whiteouts inside the guest) |
+| `vsection run [OPTIONS] [-- <CMD...>]` | - | One-shot `up` → `enter` (or `exec <CMD...>`) → guaranteed `down` wipe on exit |
+| `vsection cache ls [--json]` | - | List persistent caches and cached rootfs GC roots with disk size, `max_size` quota, TTL, age, and expiry status (JSON includes `size_bytes` and `max_size_bytes`) |
+| `vsection cache prune [--dry-run]` | - | Delete expired caches/rootfs entries and LRU-evict inactive caches exceeding `max_size`, sparing anything bound by a live session |
+| `vsection cache rm <SCOPE/NAME>` | - | Delete one non-active cache (`shared/<name>` or `project/<proj>/<name>`) |
+| `vsection cache clear --yes` | - | Delete all non-active persistent caches |
+| `vsection mcp [--stdio]` | - | Run native Pure-Blood MCP server (JSON-RPC 2.0 NDJSON over stdio; **16 tools**: `vsection_up`, `vsection_exec`, `vsection_run`, `vsection_down`, `vsection_ls`, `vsection_path`, `vsection_diff`, `vsection_export`, `vsection_snapshot`, `vsection_reset`, `vsection_cache_ls`, `vsection_cache_prune`, `vsection_add`, `vsection_remove`, `vsection_search`, `vsection_update`) |
 | `vsection --version` | `-V`, `version` | Print version (`vsection 0.0.3`) |
 | `vsection --help` | `-h`, `help` | Print top-level usage |
 
@@ -40,9 +40,9 @@
 | `--frozen` | `build`, `up`, `run` | Refuse to resolve missing/stale entries over the network; require exact `system.lock` |
 | `--name <SESSION>` | `up` | Assign an explicit session ID (`[a-zA-Z0-9._-]{1,64}`, cannot start with `.`) |
 | `--with <pkg1,pkg2>` | `up`, `run` | Append extra apps or package attributes to the session's rootfs closure |
-| `--clone <URL>` | `up`, `run` | `git clone <URL>` directly into disposable `<session>/work` before starting |
+| `--clone <URL>` | `up`, `run` | `git clone <URL>` into disposable `<session>/work` before starting |
 | `--copy <PATH>` | `up`, `run` | Copy local file or directory into disposable `<session>/work` (Btrfs `FICLONE` CoW reflink; host original untouched; preserves symlinks & executable bits) |
-| `--worktree <REPO>` | `up`, `run` | Create a git worktree of `<REPO>` directly inside disposable `<session>/work` and bind-mount `<REPO>/.git` so git commits/diffs work cleanly inside the sandbox |
+| `--worktree <REPO>` | `up`, `run` | Create a git worktree of `<REPO>` inside disposable `<session>/work` and bind-mount `<REPO>/.git` so git commits and diffs work inside the sandbox |
 | `--branch <NAME>` | `up`, `run` | Branch name to create/checkout when using `--worktree` |
 | `--mode <MODE>` | `up`, `run` | Select isolation backend: `ns` (default rootless namespaces), `nspawn` (`systemd-nspawn`, requires root), or `vm` (KVM microVM + `virtiofsd`); overrides `mode` in `system.conf` |
 | `--no-net` | `up`, `run` | Isolate network namespace (`CLONE_NEWNET`, loopback-only; alias for `--network none`) |
@@ -61,7 +61,7 @@
 When `[SESSION]` is omitted on `enter`, `exec`, `path`, `diff`, `export`, `snapshot`, `reset`, or `down`:
 1. If an explicit `[SESSION]` ID is passed, Vsection uses an O(1) direct `session.json` lookup (zero directory scan).
 2. If omitted and `./system.conf` exists, Vsection matches the sole live session whose project `name` matches `system.conf`'s `name`.
-3. Otherwise, if exactly one live session exists (or one stale session on `diff`, `export`, or `down`), Vsection selects it automatically; if multiple exist, it exits non-zero listing the active IDs.
+3. Otherwise, if one live session exists (or one stale session on `diff`, `export`, or `down`), Vsection selects it; if multiple exist, it exits non-zero listing the active IDs.
 
 ## Environment Variables
 

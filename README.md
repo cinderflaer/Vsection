@@ -7,7 +7,7 @@
 [![Sandbox: Rootless Userns + OverlayFS](https://img.shields.io/badge/Sandbox-Rootless%20Userns%20%2B%20OverlayFS-2f855a)](#architecture)
 [![Platform: Linux x86_64 | aarch64](https://img.shields.io/badge/Platform-Linux%20x86__64%20%7C%20aarch64-4a5568)](#requirements--verified-distributions)
 
-Vsection is a reproducible, rootless, disposable Linux FHS workspace runner written in **100% Pure Blood (`v0.0.24`)** with **zero Nix requirement**. Instead of letting coding agents or ad-hoc experiments pile up caches, stray packages, and scratch folders on your host machine, Vsection resolves a simple app list in `system.conf`, fetches Ed25519-verified binary packages directly from `cache.nixos.org` via its own pure-Blood `pkg/store` client, exposes `<session>/work/` directly to host agents and MCP servers with zero UID friction, gives you `uid 0` (`root`) inside, and wipes 100% of the session on teardown while preserving configured persistent caches on their TTLs. The repository holds only `.blood` source files (`5` packages, `35` source/test `.blood` files, `41` total `.blood` files, `0` `.c`/`.h` files, `0` `std.Unsafe`).
+Vsection is a reproducible, rootless, disposable Linux FHS workspace runner written in **100% Pure Blood (`v0.0.24`)** with **zero Nix requirement**. Coding agents and ad-hoc experiments stay out of your host filesystem: Vsection resolves an app list in `system.conf`, fetches Ed25519-verified binary packages from `cache.nixos.org` via its pure-Blood `pkg/store` client, exposes `<session>/work/` on the host for agents and MCP servers with zero UID friction, gives you `uid 0` (`root`) inside, and wipes 100% of the session on teardown while keeping configured persistent caches until their TTL expires. The repository holds only `.blood` source files (`5` packages, `35` source/test `.blood` files, `41` total `.blood` files, `0` `.c`/`.h` files, `0` `std.Unsafe`).
 
 > **Status:** `v0.0.3` release (`95/95` unit & live rootless E2E tests, self-hosting inside its own zero-Nix [`/system.conf`](/system.conf), GitHub Actions CI matrix in [`/.github/workflows/ci.yml`](/.github/workflows/ci.yml) and release pipeline in [`/.github/workflows/release.yml`](/.github/workflows/release.yml)).
 
@@ -15,7 +15,7 @@ Vsection is a reproducible, rootless, disposable Linux FHS workspace runner writ
 
 ### Zero-Nix `system.conf`
 
-Vsection uses a clean flat app-list format — no Nix syntax, no flake URIs, no manual hashes:
+Vsection uses a flat app-list format with no Nix syntax, flake URIs, or manual hashes:
 
 ```toml
 name = "myapp"
@@ -38,7 +38,7 @@ ttl = "14d"
 scope = "shared"
 ```
 
-Manage apps and locks right from the CLI:
+Manage apps and locks from the CLI:
 
 ```sh
 vsection init --name myapp --apps git,node@22,python@3.12
@@ -51,7 +51,7 @@ vsection build --frozen            # verify lockfile without network resolution
 
 ### Zero-Config Throwaway Testing ("Check Out This App & Test It")
 
-Run from any folder with no `system.conf` — Vsection resolves `--with` packages directly from `cache.nixos.org` (with Ed25519 signature verification and in-process `.nar.zst` decompression via Pure Blood `std.compress.zstd`) and wipes 100% of the session on exit:
+Run from any folder with no `system.conf`. Vsection resolves `--with` packages from `cache.nixos.org` (with Ed25519 signature verification and in-process `.nar.zst` decompression via Pure Blood `std.compress.zstd`) and wipes 100% of the session on exit:
 
 ```sh
 vsection run --with node,pnpm --clone https://github.com/owner/repo -- sh -c 'pnpm install && pnpm test'
@@ -62,7 +62,7 @@ vsection run --gui -- bash
 
 ### Git Worktree Isolation (`--worktree`)
 
-Develop on an isolated git worktree mounted directly at `/work` inside the sandbox while keeping your host checkout clean:
+Develop on an isolated git worktree mounted at `/work` inside the sandbox while keeping your host checkout untouched:
 
 ```sh
 vsection up --name feat-dev --worktree /path/to/repo --branch feat/my-change
@@ -76,8 +76,8 @@ vsection down feat-dev
 # Start a disposable session and print its host work/ path for host agents/editors
 WORK=$(vsection up --name demo-dev --print-path)
 
-# Edit files directly on the host in "$WORK" (all host MCPs work untouched),
-# while running builds, tests, or root operations inside the clean Linux rootfs:
+# Edit files on the host in "$WORK" (all host MCPs work untouched),
+# while running builds, tests, or root operations inside the Linux rootfs:
 vsection exec demo-dev -- sh -c 'id && uname -n && ls -la /work'
 vsection enter demo-dev
 
@@ -88,7 +88,7 @@ vsection cache ls
 
 ### Build & Install
 
-Prebuilt SHA-256-verified tarballs for `x86_64-linux` and `aarch64-linux` are published on [GitHub Releases](https://github.com/cinderflaer/Vsection/releases) for `v0.0.3` (see [`/docs/GETTING_STARTED.md`](/docs/GETTING_STARTED.md#install-prebuilt-release-binary-v003) for the copy-paste install snippet).
+Prebuilt SHA-256-verified tarballs for `x86_64-linux` and `aarch64-linux` ship on [GitHub Releases](https://github.com/cinderflaer/Vsection/releases) for `v0.0.3` (see [`/docs/GETTING_STARTED.md`](/docs/GETTING_STARTED.md#install-prebuilt-release-binary-v003) for the copy-paste install snippet).
 
 ```sh
 # Or build from source on any Linux distro (requires Blood 0.0.24, clang, lld, curl)
@@ -104,7 +104,7 @@ mkdir -p "$HOME/.local/bin"
 install -m 755 target/vsection "$HOME/.local/bin/vsection"
 ```
 
-Optional NixOS and Home Manager packaging (`packages.default`, `nixosModules.default`, `homeManagerModules.default`) is also available in [`/flake.nix`](/flake.nix) — see [`/docs/GETTING_STARTED.md`](/docs/GETTING_STARTED.md).
+Optional NixOS and Home Manager packaging (`packages.default`, `nixosModules.default`, `homeManagerModules.default`) lives in [`/flake.nix`](/flake.nix). See [`/docs/GETTING_STARTED.md`](/docs/GETTING_STARTED.md).
 
 ### Self-Hosting, MCP Server & Antigravity Plugin
 
@@ -124,7 +124,7 @@ Optional NixOS and Home Manager packaging (`packages.default`, `nixosModules.def
     }
   }
   ```
-- **Antigravity plugin ([`/agy-plugin/`](/agy-plugin/plugin.json)):** Install into Antigravity so coding agents automatically route throwaway tests and `system.conf` projects through `vsection`:
+- **Antigravity plugin ([`/agy-plugin/`](/agy-plugin/plugin.json)):** Install into Antigravity so coding agents route throwaway tests and `system.conf` projects through `vsection`:
   ```sh
   cp -r agy-plugin "$HOME/.gemini/config/plugins/vsection"
   ```
@@ -137,7 +137,7 @@ Host: Linux `7.3.10` `x86_64` (AMD Ryzen 5 7600 6-Core Processor, Btrfs). Binary
 
 | Operation | Median | Min | Max |
 | :--- | ---: | ---: | ---: |
-| **Cold `build --frozen`** (first rootfs assembly) | **`761.41 ms`** | — | — |
+| **Cold `build --frozen`** (first rootfs assembly) | **`761.41 ms`** | - | - |
 | **Warm `build --frozen`** (cached rootfs hit) | **`1.34 ms`** | `1.11 ms` | `1.64 ms` |
 | **Warm `up --frozen`** (userns + overlayfs + pivot_root) | **`4.31 ms`** | `3.98 ms` | `5.07 ms` |
 | **Warm `exec`** (`setns` + `fork` + `/bin/true`) | **`2.15 ms`** | `1.92 ms` | `2.27 ms` |
@@ -168,7 +168,7 @@ flowchart LR
 - `curl` (for fetching narinfos/NARs from `cache.nixos.org` and Hydra channel metadata)
 - Optional `xz` (only for legacy `.nar.xz` archives; `.nar.zst` is decompressed in-process via Pure Blood `std.compress.zstd`)
 - **Zero Nix installation required** on any Linux distro
-- Blood `0.0.24` (only to build Vsection from source; provided automatically by [`/system.conf`](/system.conf))
+- Blood `0.0.24` (only to build Vsection from source; [`/system.conf`](/system.conf) installs it)
 
 Verified end-to-end across Linux distributions (`Ubuntu 24.04.5 LTS`, `Debian 13 Trixie`, `Fedora 43 Cloud` SELinux Enforcing, `Arch Linux`, `NixOS 26.05`).
 
