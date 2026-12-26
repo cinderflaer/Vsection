@@ -133,16 +133,16 @@ Optional NixOS and Home Manager packaging (`packages.default`, `nixosModules.def
 
 Full breakdown and reproducible harness: [`/docs/BENCHMARKS.md`](/docs/BENCHMARKS.md).
 
-Host: Linux `7.3.10` `x86_64` (AMD Ryzen 5 7600 6-Core Processor, Btrfs). Binary: `venesection 0.0.1` (`3,142,584 B` / `3.00 MiB`, `--release --opt 3`, **`15.72 MB`** peak child RSS), 10-iteration medians after 1 warmup iteration using isolated `VENESECTION_STATE_DIR` and `VENESECTION_CACHE_DIR` with [`/system.conf`](/system.conf) + [`/system.lock`](/system.lock) (`9` apps, `126` store items):
+Host: Linux `7.3.10` `x86_64` (AMD Ryzen 5 7600 6-Core Processor, Btrfs). Binary: `venesection 0.0.1` (`3,153,208 B` / `3.01 MiB`, `--release --opt 3`, **`15.90 MB`** peak child RSS), 10-iteration medians after 1 warmup iteration using isolated `VENESECTION_STATE_DIR` and `VENESECTION_CACHE_DIR` with [`/system.conf`](/system.conf) + [`/system.lock`](/system.lock) (`9` apps, `126` store items):
 
 | Operation | Median | Min | Max |
 | :--- | ---: | ---: | ---: |
-| **Cold `build --frozen`** (first rootfs assembly) | **`780.31 ms`** | — | — |
-| **Warm `build --frozen`** (cached rootfs hit) | **`1.42 ms`** | `1.22 ms` | `1.65 ms` |
-| **Warm `up --frozen`** (userns + overlayfs + pivot_root) | **`14.13 ms`** | `13.39 ms` | `14.94 ms` |
-| **Warm `exec`** (`setns` + `fork` + `/bin/true`) | **`2.27 ms`** | `2.02 ms` | `2.50 ms` |
-| **Warm `down`** (`pidfd_open` stop + full wipe) | **`5.54 ms`** | `5.13 ms` | `6.05 ms` |
-| **Warm `run --frozen`** (full spawn + exec + wipe) | **`20.44 ms`** | `19.47 ms` | `23.15 ms` |
+| **Cold `build --frozen`** (first rootfs assembly) | **`761.41 ms`** | — | — |
+| **Warm `build --frozen`** (cached rootfs hit) | **`1.34 ms`** | `1.11 ms` | `1.64 ms` |
+| **Warm `up --frozen`** (userns + overlayfs + pivot_root) | **`4.31 ms`** | `3.98 ms` | `5.07 ms` |
+| **Warm `exec`** (`setns` + `fork` + `/bin/true`) | **`2.15 ms`** | `1.92 ms` | `2.27 ms` |
+| **Warm `down`** (`pidfd_open` stop + full wipe) | **`4.75 ms`** | `4.55 ms` | `6.36 ms` |
+| **Warm `run --frozen`** (full spawn + exec + wipe) | **`9.85 ms`** | `9.17 ms` | `10.17 ms` |
 
 ## Architecture
 

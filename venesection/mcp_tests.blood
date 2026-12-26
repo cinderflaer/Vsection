@@ -226,14 +226,26 @@ test "mcp initialize negotiation and tools/list schema validity" {
         assert found.contains(name)
     }
 
-    // Verify derived @derive(std.JsonSchema) properties and required fields on representative tools.
+    // Verify derived @derive(std.JsonSchema) properties, single-string types, constraints,
+    // no redundant root description, and required fields across all 16 tools.
     let iter2 = parse_json_doc(lrb.view_of()).field("result")?.field("tools")?
     while true {
         let next = iter2.next_elem()?
         let .Some(t) = next else { break }
         let name = t.field("name")?.as_str()?
         let schema = t.field("inputSchema")?
+        assert !schema.field("additionalProperties")?.as_bool()?
+        assert (try schema.field("description")).is_err()
+
         let props = schema.field("properties")?
+        let piter = props
+        while true {
+            let pn = piter.next_field()?
+            let .Some(pf) = pn else { break }
+            let tcur = pf.value.field("type")?
+            assert tcur.kind()? == .Str
+        }
+
         let req_cur = schema.field("required")?
         let reqs: Vec<str> = []
         let riter = req_cur
@@ -242,30 +254,74 @@ test "mcp initialize negotiation and tools/list schema validity" {
             let .Some(rv) = rn else { break }
             reqs.push(rv.as_str()?)
         }
-        if name == "venesection_exec" {
+        if name == "venesection_up" {
+            assert reqs.is_empty()
+            assert props.field("network")?.field("type")?.as_str()? == "string"
+            let net_enum: Vec<str> = []
+            let ne_iter = props.field("network")?.field("enum")?
+            while true {
+                let n = ne_iter.next_elem()?
+                let .Some(v) = n else { break }
+                net_enum.push(v.as_str()?)
+            }
+            assert net_enum == ["host", "none", "allowlist"]
+            let mode_enum: Vec<str> = []
+            let me_iter = props.field("mode")?.field("enum")?
+            while true {
+                let n = me_iter.next_elem()?
+                let .Some(v) = n else { break }
+                mode_enum.push(v.as_str()?)
+            }
+            assert mode_enum == ["ns", "nspawn", "vm"]
+            assert props.field("pids_max")?.field("minimum")?.as_i64()? == 1
+        } else if name == "venesection_exec" {
             assert reqs == ["command"]
             assert props.field("command")?.field("type")?.as_str()? == "array"
             assert props.field("command")?.field("items")?.field("type")?.as_str()? == "string"
+            assert props.field("command")?.field("minItems")?.as_i64()? == 1
+            assert props.field("timeout_secs")?.field("minimum")?.as_i64()? == 0
             let _ = props.field("session")?
             let _ = props.field("cwd")?
             let _ = props.field("user")?
-            let _ = props.field("timeout_secs")?
         } else if name == "venesection_run" {
             assert reqs == ["command"]
+            assert props.field("command")?.field("minItems")?.as_i64()? == 1
+            assert props.field("timeout_secs")?.field("minimum")?.as_i64()? == 0
+            assert props.field("pids_max")?.field("minimum")?.as_i64()? == 1
+            let _ = props.field("network")?.field("enum")?
+            let _ = props.field("mode")?.field("enum")?
             let _ = props.field("with_packages")?
             let _ = props.field("allow_hosts")?
             let _ = props.field("worktree")?
             let _ = props.field("frozen")?
+        } else if name == "venesection_diff" {
+            let scope_enum: Vec<str> = []
+            let se_iter = props.field("scope")?.field("enum")?
+            while true {
+                let n = se_iter.next_elem()?
+                let .Some(v) = n else { break }
+                scope_enum.push(v.as_str()?)
+            }
+            assert scope_enum == ["work", "upper", "all"]
         } else if name == "venesection_export" {
             assert reqs == ["src_path", "dest_path"]
             assert props.field("src_path")?.field("type")?.as_str()? == "string"
             assert props.field("dest_path")?.field("type")?.as_str()? == "string"
         } else if name == "venesection_snapshot" {
             assert reqs == ["action"]
+            let act_enum: Vec<str> = []
+            let ae_iter = props.field("action")?.field("enum")?
+            while true {
+                let n = ae_iter.next_elem()?
+                let .Some(v) = n else { break }
+                act_enum.push(v.as_str()?)
+            }
+            assert act_enum == ["create", "ls", "rm"]
         } else if name == "venesection_reset" {
             assert reqs == ["name"]
         } else if name == "venesection_add" || name == "venesection_remove" {
             assert reqs == ["apps"]
+            assert props.field("apps")?.field("minItems")?.as_i64()? == 1
         } else if name == "venesection_ls" || name == "venesection_cache_ls" {
             assert reqs.is_empty()
         }

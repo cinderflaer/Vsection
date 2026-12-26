@@ -7,8 +7,8 @@ All numbers below are measured directly on hardware — never estimated or extra
 - **Host:** Linux `7.3.10` `x86_64` (AMD Ryzen 5 7600 6-Core Processor), Btrfs.
 - **Binary:** Pure Blood `v0.0.24`, compiled with `blood build venesection.main --release --opt 3 -o target/venesection`:
   - **Version:** `venesection 0.0.1`
-  - **Binary size:** `3.00 MiB` (`3,142,584 bytes`)
-  - **Peak child RSS:** `15.72 MB` (`16,100 KB`, measured via `resource.getrusage(RUSAGE_CHILDREN).ru_maxrss` across `build --frozen` + `run --frozen`)
+  - **Binary size:** `3.01 MiB` (`3,153,208 bytes`)
+  - **Peak child RSS:** `15.90 MB` (`16,284 KB`, measured via `resource.getrusage(RUSAGE_CHILDREN).ru_maxrss` across `build --frozen` + `run --frozen`)
   - **Test suite:** `93/93` passing (`VENESECTION_BIN="$PWD/target/venesection" blood test --timeout 300 --show-output`), `0` lint findings (`blood lint`), `0` `.c`/`.h`/`.py`/`.js` files, `0` `std.Unsafe`.
 
 ## `v0.0.1` Latency Measurements
@@ -17,12 +17,12 @@ All numbers below are measured directly on hardware — never estimated or extra
 
 | Operation | Median | Min | Max |
 | :--- | ---: | ---: | ---: |
-| `cold_build` (`build --frozen`, first rootfs assembly) | **`780.31 ms`** | — | — |
-| `warm_build` (`build --frozen`, cached rootfs hit) | **`1.42 ms`** | `1.22 ms` | `1.65 ms` |
-| `warm_up` (`up --frozen`, userns + overlayfs + pivot_root) | **`14.13 ms`** | `13.39 ms` | `14.94 ms` |
-| `warm_exec` (`setns` + `fork` + `/bin/true`) | **`2.27 ms`** | `2.02 ms` | `2.50 ms` |
-| `warm_down` (`pidfd_open` stop + complete wipe) | **`5.54 ms`** | `5.13 ms` | `6.05 ms` |
-| `warm_run` (`run --frozen`, full `up` + `exec /bin/true` + `down`) | **`20.44 ms`** | `19.47 ms` | `23.15 ms` |
+| `cold_build` (`build --frozen`, first rootfs assembly) | **`761.41 ms`** | — | — |
+| `warm_build` (`build --frozen`, cached rootfs hit) | **`1.34 ms`** | `1.11 ms` | `1.64 ms` |
+| `warm_up` (`up --frozen`, userns + overlayfs + pivot_root) | **`4.31 ms`** | `3.98 ms` | `5.07 ms` |
+| `warm_exec` (`setns` + `fork` + `/bin/true`) | **`2.15 ms`** | `1.92 ms` | `2.27 ms` |
+| `warm_down` (`pidfd_open` stop + complete wipe) | **`4.75 ms`** | `4.55 ms` | `6.36 ms` |
+| `warm_run` (`run --frozen`, full `up` + `exec /bin/true` + `down`) | **`9.85 ms`** | `9.17 ms` | `10.17 ms` |
 
 ## Key Engineering Choices
 

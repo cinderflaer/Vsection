@@ -337,24 +337,117 @@ pub struct McpUpdateArgs {
     pub cwd: Option<str>
 }
 
-priv fn mcp_object_schema(move schema: std.json.Value) -> std.json.Value {
+priv fn json_str_list(items: Vec<str>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for s in items {
+        out.push(.Str { value: s.clone() })
+    }
+    .List { items: out.items }
+}
+
+priv fn mcp_normalize_type_value(move v: std.json.Value) -> std.json.Value {
+    match move v {
+        .List { items } => {
+            if items.len() == 2 {
+                let first = items[0].clone()
+                let second = items[1].clone()
+                if second is .Str { value } && value == "null" && first is .Str { value: _ } {
+                    return first
+                }
+                if first is .Str { value } && value == "null" && second is .Str { value: _ } {
+                    return second
+                }
+            }
+            .List { items: items }
+        }
+        other => other
+    }
+}
+
+priv fn mcp_normalize_property(tool_name: str, prop_name: str, move prop: std.json.Value) -> std.json.Value {
+    match move prop {
+        .Object { keys, values } => {
+            let out_keys: Vec<str> = []
+            let out_values: Vec<std.json.Value> = []
+            for i in 0..keys.len() {
+                let k = keys[i]
+                out_keys.push(k.clone())
+                if k == "type" {
+                    out_values.push(mcp_normalize_type_value(values[i].clone()))
+                } else {
+                    out_values.push(values[i].clone())
+                }
+            }
+            if (tool_name == "venesection_up" || tool_name == "venesection_run") && prop_name == "network" {
+                out_keys.push("enum")
+                out_values.push(json_str_list(["host", "none", "allowlist"]))
+            } else if (tool_name == "venesection_up" || tool_name == "venesection_run") && prop_name == "mode" {
+                out_keys.push("enum")
+                out_values.push(json_str_list(["ns", "nspawn", "vm"]))
+            } else if tool_name == "venesection_diff" && prop_name == "scope" {
+                out_keys.push("enum")
+                out_values.push(json_str_list(["work", "upper", "all"]))
+            } else if tool_name == "venesection_snapshot" && prop_name == "action" {
+                out_keys.push("enum")
+                out_values.push(json_str_list(["create", "ls", "rm"]))
+            } else if (tool_name == "venesection_up" || tool_name == "venesection_run") && prop_name == "pids_max" {
+                out_keys.push("minimum")
+                out_values.push(.Number { value: std.json.Number { text: "1" } })
+            } else if (tool_name == "venesection_exec" || tool_name == "venesection_run") && prop_name == "timeout_secs" {
+                out_keys.push("minimum")
+                out_values.push(.Number { value: std.json.Number { text: "0" } })
+            } else if (tool_name == "venesection_exec" || tool_name == "venesection_run") && prop_name == "command" {
+                out_keys.push("minItems")
+                out_values.push(.Number { value: std.json.Number { text: "1" } })
+            } else if (tool_name == "venesection_add" || tool_name == "venesection_remove") && prop_name == "apps" {
+                out_keys.push("minItems")
+                out_values.push(.Number { value: std.json.Number { text: "1" } })
+            }
+            .Object { keys: out_keys.items, values: out_values.items }
+        }
+        other => other
+    }
+}
+
+priv fn mcp_normalize_properties(tool_name: str, move props: std.json.Value) -> std.json.Value {
+    match move props {
+        .Object { keys, values } => {
+            let out_keys: Vec<str> = []
+            let out_values: Vec<std.json.Value> = []
+            for i in 0..keys.len() {
+                let k = keys[i]
+                out_keys.push(k.clone())
+                out_values.push(mcp_normalize_property(tool_name, k, values[i].clone()))
+            }
+            .Object { keys: out_keys.items, values: out_values.items }
+        }
+        other => other
+    }
+}
+
+priv fn mcp_object_schema(tool_name: str, move schema: std.json.Value) -> std.json.Value {
     match move schema {
         .Object { keys, values } => {
             let has_required = false
             let has_additional = false
+            let out_keys: Vec<str> = []
+            let out_values: Vec<std.json.Value> = []
             for i in 0..keys.len() {
                 let k = keys[i]
+                if k == "description" {
+                    continue
+                }
                 if k == "required" {
                     has_required = true
                 } else if k == "additionalProperties" {
                     has_additional = true
                 }
-            }
-            let out_keys: Vec<str> = []
-            let out_values: Vec<std.json.Value> = []
-            for i in 0..keys.len() {
-                out_keys.push(keys[i].clone())
-                out_values.push(values[i].clone())
+                out_keys.push(k.clone())
+                if k == "properties" {
+                    out_values.push(mcp_normalize_properties(tool_name, values[i].clone()))
+                } else {
+                    out_values.push(values[i].clone())
+                }
             }
             if !has_required {
                 let empty_req: Vec<std.json.Value> = []
@@ -377,7 +470,7 @@ priv fn write_mcp_tool(
     description: str,
     move schema: std.json.Value,
 ) {
-    let final_schema = mcp_object_schema(move schema)
+    let final_schema = mcp_object_schema(name, move schema)
     let schema_json = std.json.encode(final_schema)
     w.begin_object()
     w.field_str("name", name)
