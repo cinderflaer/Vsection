@@ -44,6 +44,10 @@ pub struct UpOptions {
     pub pids_max: Option<u64>
     pub cpu_quota_us: Option<u64>
     pub cpu_period_us: Option<u64>
+    pub env_args: Vec<str>
+    pub env_files: Vec<str>
+    pub publish: Vec<conf.PublishSpec>
+    pub ttl_secs: Option<u64>
 }
 
 pub struct ExecOptions {
@@ -51,11 +55,17 @@ pub struct ExecOptions {
     pub cwd: Option<str>
     pub user: Option<str>
     pub cmd: Vec<str>
+    pub env_args: Vec<str>
+    pub env_files: Vec<str>
+    pub timeout_ms: Option<u64>
+    pub timeout_raw: str
 }
 
 pub struct RunOptions {
     pub up: UpOptions
     pub cmd: Vec<str>
+    pub timeout_ms: Option<u64>
+    pub timeout_raw: str
 }
 
 pub struct AnchorArgs {
@@ -120,6 +130,11 @@ pub enum Command {
     Reset { session: Option<str>, name: str }
     Run { opts: RunOptions }
     Cache { sub: CacheCommand }
+    Doctor { as_json: bool, offline: bool }
+    Completions { shell: str }
+    Fork { session: Option<str>, name: str }
+    Stats { session: Option<str>, as_json: bool }
+    Outdated { conf_path: str, as_json: bool }
     Mcp
     Anchor { args: AnchorArgs }
     Join { req_path: str }
@@ -142,22 +157,26 @@ pub fn usage_text() -> str {
     out.push("  remove [-c FILE] <APP...>                      Remove apps from system.conf and update system.lock (alias: rm)\n")
     out.push("  search [--json] [QUERY]                        Search curated app catalog\n")
     out.push("  update [-c FILE]                               Refresh system.lock from Hydra + cache.nixos.org\n")
+    out.push("  outdated [-c FILE] [--json]                    Check for newer store paths in channel\n")
     out.push("  lock [-c FILE]                                 Sync system.lock from system.conf\n")
     out.push("  build [-c FILE] [--frozen]                     Build and cache reproducible FHS rootfs\n")
     out.push("  up [-c FILE] [--name NAME] [--with P]          Spawn disposable session (or scratch mode)\n")
     out.push("     [--clone URL] [--copy PATH] [--worktree REPO [--branch BR]]\n")
     out.push("     [--frozen] [--no-net] [--mode ns|nspawn|vm]\n")
     out.push("     [--network host|none|allowlist] [--allow-host HOST[:PORT]]\n")
-    out.push("     [--gui] [--user SPEC] [--keep-on-fail] [--print-path]\n")
+    out.push("     [-e|--env KEY[=VAL]] [--env-file PATH] [-p|--publish [IP:]HP:GP]\n")
+    out.push("     [--ttl DUR] [--gui] [--user SPEC] [--keep-on-fail] [--print-path]\n")
     out.push("     [--memory-max SIZE] [--pids-max N] [--cpu-quota Q]\n")
     out.push("  enter [SESSION] [--user SPEC]                  Interactive login shell (aliases: login, shell)\n")
-    out.push("  exec [SESSION] [--cwd DIR] [--user SPEC] [--] <CMD...>\n")
-    out.push("                                                 Run command inside session\n")
+    out.push("  exec [SESSION] [--cwd DIR] [--user SPEC] [-e KEY[=VAL]] [--env-file PATH]\n")
+    out.push("       [--timeout DUR] [--] <CMD...>           Run command inside session\n")
     out.push("  path [SESSION]                                 Print absolute host path to session work/\n")
     out.push("  diff [SESSION] [--work|--upper|--all] [--json] Inspect changes in work/ or upper/ safely\n")
     out.push("  export [SESSION] <SRC> <DEST> [--upper] [--force]\n")
     out.push("                                                 Copy file/dir out safely (no symlink follow)\n")
     out.push("  ls [--json]                                    List active and stale sessions (alias: status)\n")
+    out.push("  stats [SESSION] [--json]                       Show session disk, cgroup, RSS, and TTL stats\n")
+    out.push("  fork [SRC_SESSION] <NEW_NAME>                  Fork an existing ns session into a new session\n")
     out.push("  down [SESSION | --all]                         Terminate session and wipe overlay/work (alias: destroy)\n")
     out.push("  snapshot [create] [SESSION] <NAME>             Create CoW snapshot of work/ and upper/\n")
     out.push("  snapshot ls [SESSION] [--json]                 List snapshots for a session\n")
@@ -166,12 +185,15 @@ pub fn usage_text() -> str {
     out.push("  run [-c FILE] [--with P] [--clone URL]         One-shot: up -> enter/exec -> guaranteed down\n")
     out.push("      [--copy PATH] [--worktree REPO [--branch BR]] [--frozen]\n")
     out.push("      [--no-net] [--network MODE] [--allow-host H]\n")
-    out.push("      [--gui] [--user SPEC] [--mode ns|nspawn|vm]\n")
+    out.push("      [-e|--env KEY[=VAL]] [--env-file PATH] [-p|--publish [IP:]HP:GP]\n")
+    out.push("      [--timeout DUR] [--gui] [--user SPEC] [--mode ns|nspawn|vm]\n")
     out.push("      [--memory-max SIZE] [--pids-max N] [--cpu-quota Q] [-- <CMD...>]\n")
     out.push("  cache ls [--json]                              List persistent caches and build GC roots\n")
-    out.push("  cache prune [--dry-run]                        Remove expired caches and GC roots\n")
+    out.push("  cache prune [--dry-run]                        Remove expired sessions, caches, and GC roots\n")
     out.push("  cache rm <SCOPE/NAME>                          Remove one persistent cache\n")
     out.push("  cache clear --yes                              Remove all non-active persistent caches\n")
+    out.push("  doctor [--json] [--offline]                    Check host kernel, userns, overlayfs, and tools\n")
+    out.push("  completions <bash|zsh|fish>                    Generate shell completion script\n")
     out.push("  mcp [--stdio]                                  Run native Pure-Blood MCP server over stdio\n")
     out
 }
@@ -372,8 +394,14 @@ priv fn parse_up_or_run(args: Vec<str>, is_run: bool) -> Command fails { CliErro
         pids_max: .None
         cpu_quota_us: .None
         cpu_period_us: .None
+        env_args: []
+        env_files: []
+        publish: []
+        ttl_secs: .None
     }
     let cmd: Vec<str> = []
+    let timeout_ms: Option<u64> = .None
+    let timeout_raw = ""
     let i: u64 = 1
     while i < args.len() {
         let a = args[i]
@@ -488,6 +516,48 @@ priv fn parse_up_or_run(args: Vec<str>, is_run: bool) -> Command fails { CliErro
             }
             opts.cpu_quota_us = .Some(q)
             opts.cpu_period_us = .Some(p)
+        } else if a == "-e" || a == "--env" {
+            i += 1
+            let v = require_value(args, i, a)?
+            let _ = conf.parse_env_arg(v) catch {
+                e => fail usage_err(e.msg)
+            }
+            opts.env_args.push(v)
+        } else if a == "--env-file" {
+            i += 1
+            let v = require_value(args, i, "--env-file")?
+            if v.is_empty() {
+                fail usage_err("empty path for --env-file")
+            }
+            opts.env_files.push(v)
+        } else if a == "-p" || a == "--publish" {
+            i += 1
+            let v = require_value(args, i, a)?
+            let spec = conf.parse_publish_spec(v) catch {
+                e => fail usage_err(e.msg)
+            }
+            opts.publish.push(spec)
+        } else if a == "--ttl" {
+            if is_run {
+                fail usage_err("unknown argument for run: --ttl")
+            }
+            i += 1
+            let v = require_value(args, i, "--ttl")?
+            let secs = conf.parse_session_ttl_secs(v) catch {
+                e => fail usage_err(e.msg)
+            }
+            opts.ttl_secs = .Some(secs)
+        } else if a == "--timeout" {
+            if !is_run {
+                fail usage_err("unknown argument for up: --timeout")
+            }
+            i += 1
+            let v = require_value(args, i, "--timeout")?
+            let ms = conf.parse_timeout_ms(v) catch {
+                e => fail usage_err(e.msg)
+            }
+            timeout_ms = .Some(ms)
+            timeout_raw = v
         } else {
             let label = if is_run { "run" } else { "up" }
             fail usage_err("unknown argument for $label: $a")
@@ -522,8 +592,13 @@ priv fn parse_up_or_run(args: Vec<str>, is_run: bool) -> Command fails { CliErro
             opts.network_mode = .Some("allowlist")
         }
     }
+    if !opts.publish.is_empty() {
+        conf.validate_publish_specs(opts.publish) catch {
+            e => fail usage_err(e.msg)
+        }
+    }
     if is_run {
-        .Run { opts: RunOptions { up: opts, cmd: cmd } }
+        .Run { opts: RunOptions { up: opts, cmd: cmd, timeout_ms: timeout_ms, timeout_raw: timeout_raw } }
     } else {
         .Up { opts: opts }
     }
@@ -574,6 +649,10 @@ priv fn parse_exec(args: Vec<str>) -> Command fails { CliError } {
     let session: Option<str> = .None
     let cwd: Option<str> = .None
     let user: Option<str> = .None
+    let env_args: Vec<str> = []
+    let env_files: Vec<str> = []
+    let timeout_ms: Option<u64> = .None
+    let timeout_raw = ""
     let cmd: Vec<str> = []
     let saw_dashdash = false
     let positionals: Vec<str> = []
@@ -599,6 +678,28 @@ priv fn parse_exec(args: Vec<str>) -> Command fails { CliError } {
                 e => fail usage_err(e.msg)
             }
             user = .Some(v)
+        } else if a == "-e" || a == "--env" {
+            i += 1
+            let v = require_value(args, i, a)?
+            let _ = conf.parse_env_arg(v) catch {
+                e => fail usage_err(e.msg)
+            }
+            env_args.push(v)
+        } else if a == "--env-file" {
+            i += 1
+            let v = require_value(args, i, "--env-file")?
+            if v.is_empty() {
+                fail usage_err("empty path for --env-file")
+            }
+            env_files.push(v)
+        } else if a == "--timeout" {
+            i += 1
+            let v = require_value(args, i, "--timeout")?
+            let ms = conf.parse_timeout_ms(v) catch {
+                e => fail usage_err(e.msg)
+            }
+            timeout_ms = .Some(ms)
+            timeout_raw = v
         } else if a == "-h" || a == "--help" {
             return .Help
         } else if a.starts_with("-") && positionals.is_empty() {
@@ -642,6 +743,10 @@ priv fn parse_exec(args: Vec<str>) -> Command fails { CliError } {
             cwd: cwd
             user: user
             cmd: cmd
+            env_args: env_args
+            env_files: env_files
+            timeout_ms: timeout_ms
+            timeout_raw: timeout_raw
         }
     }
 }
@@ -917,6 +1022,112 @@ priv fn parse_cache(args: Vec<str>) -> Command fails { CliError } {
     fail usage_err("unknown cache subcommand: $sub (expected ls, prune, rm, clear)")
 }
 
+priv fn parse_doctor(args: Vec<str>) -> Command fails { CliError } {
+    let as_json = false
+    let offline = false
+    for i in 1..args.len() {
+        let a = args[i]
+        if a == "--json" {
+            as_json = true
+        } else if a == "--offline" {
+            offline = true
+        } else if a == "-h" || a == "--help" {
+            return .Help
+        } else {
+            fail usage_err("unknown argument for doctor: $a")
+        }
+    }
+    .Doctor { as_json: as_json, offline: offline }
+}
+
+priv fn parse_completions(args: Vec<str>) -> Command fails { CliError } {
+    if args.len() == 2 && (args[1] == "-h" || args[1] == "--help") {
+        return .Help
+    }
+    if args.len() != 2 {
+        fail usage_err("usage: vsection completions <bash|zsh|fish>")
+    }
+    let sh = args[1]
+    if sh != "bash" && sh != "zsh" && sh != "fish" {
+        fail usage_err("unsupported shell '$sh' (expected bash, zsh, or fish)")
+    }
+    .Completions { shell: sh.clone() }
+}
+
+priv fn parse_fork(args: Vec<str>) -> Command fails { CliError } {
+    if args.len() == 2 && (args[1] == "-h" || args[1] == "--help") {
+        return .Help
+    }
+    let positionals: Vec<str> = []
+    for i in 1..args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            return .Help
+        } else if a.starts_with("-") {
+            fail usage_err("unknown flag for fork: $a")
+        } else {
+            positionals.push(a.clone())
+        }
+    }
+    if positionals.len() == 1 {
+        let nm = positionals[0]
+        if !conf.validate_ident(nm) {
+            fail usage_err("invalid session name '$nm' (expected 1..64 chars matching [a-zA-Z0-9._-], not starting with '.')")
+        }
+        return .Fork { session: .None, name: nm.clone() }
+    }
+    if positionals.len() == 2 {
+        let nm = positionals[1]
+        if !conf.validate_ident(nm) {
+            fail usage_err("invalid session name '$nm' (expected 1..64 chars matching [a-zA-Z0-9._-], not starting with '.')")
+        }
+        return .Fork { session: .Some(positionals[0].clone()), name: nm.clone() }
+    }
+    fail usage_err("usage: vsection fork [SRC_SESSION] <NEW_NAME>")
+}
+
+priv fn parse_stats(args: Vec<str>) -> Command fails { CliError } {
+    let session: Option<str> = .None
+    let as_json = false
+    for i in 1..args.len() {
+        let a = args[i]
+        if a == "--json" {
+            as_json = true
+        } else if a == "-h" || a == "--help" {
+            return .Help
+        } else if a.starts_with("-") {
+            fail usage_err("unknown flag for stats: $a")
+        } else {
+            if session.is_some() {
+                fail usage_err("too many arguments for stats")
+            }
+            session = .Some(a.clone())
+        }
+    }
+    .Stats { session: session, as_json: as_json }
+}
+
+priv fn parse_outdated(args: Vec<str>) -> Command fails { CliError } {
+    let conf_path = "./system.conf"
+    let as_json = false
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            return .Help
+        } else if a == "-c" || a == "--config" {
+            i += 1
+            conf_path = require_value(args, i, a)?
+        } else if a == "--json" {
+            as_json = true
+        } else {
+            fail usage_err("unknown argument for outdated: $a")
+        }
+        i += 1
+    }
+    .Outdated { conf_path: conf_path, as_json: as_json }
+}
+
 priv fn parse_mcp(args: Vec<str>) -> Command fails { CliError } {
     for i in 1..args.len() {
         let a = args[i]
@@ -1030,6 +1241,21 @@ pub fn parse_args(args: Vec<str>) -> Command fails { CliError } {
     }
     if cmd == "cache" {
         return parse_cache(args)?
+    }
+    if cmd == "doctor" {
+        return parse_doctor(args)?
+    }
+    if cmd == "completions" {
+        return parse_completions(args)?
+    }
+    if cmd == "fork" {
+        return parse_fork(args)?
+    }
+    if cmd == "stats" {
+        return parse_stats(args)?
+    }
+    if cmd == "outdated" {
+        return parse_outdated(args)?
     }
     if cmd == "mcp" {
         return parse_mcp(args)?
@@ -1563,4 +1789,187 @@ test "cli parse mcp command and flags" {
         .Err(e) => assert e.code == 2
         .Ok(_) => assert false
     }
+}
+
+test "cli parse v004 subcommands doctor, completions, fork, stats, outdated" {
+    let d1 = parse_args(["doctor"])?
+    match d1 {
+        .Doctor { as_json, offline } => {
+            assert !as_json
+            assert !offline
+        }
+        _ => assert false
+    }
+    let d2 = parse_args(["doctor", "--json", "--offline"])?
+    match d2 {
+        .Doctor { as_json, offline } => {
+            assert as_json
+            assert offline
+        }
+        _ => assert false
+    }
+    assert (try parse_args(["doctor", "--bogus"])).is_err()
+
+    let c1 = parse_args(["completions", "bash"])?
+    match c1 {
+        .Completions { shell } => assert shell == "bash"
+        _ => assert false
+    }
+    let c2 = parse_args(["completions", "zsh"])?
+    match c2 {
+        .Completions { shell } => assert shell == "zsh"
+        _ => assert false
+    }
+    let c3 = parse_args(["completions", "fish"])?
+    match c3 {
+        .Completions { shell } => assert shell == "fish"
+        _ => assert false
+    }
+    assert (try parse_args(["completions"])).is_err()
+    assert (try parse_args(["completions", "tcsh"])).is_err()
+    assert (try parse_args(["completions", "bash", "extra"])).is_err()
+
+    let f1 = parse_args(["fork", "dev2"])?
+    match f1 {
+        .Fork { session, name } => {
+            assert session.is_none()
+            assert name == "dev2"
+        }
+        _ => assert false
+    }
+    let f2 = parse_args(["fork", "dev1", "dev2"])?
+    match f2 {
+        .Fork { session, name } => {
+            assert session == .Some("dev1")
+            assert name == "dev2"
+        }
+        _ => assert false
+    }
+    assert (try parse_args(["fork"])).is_err()
+    assert (try parse_args(["fork", "../evil"])).is_err()
+    assert (try parse_args(["fork", "a", "b", "c"])).is_err()
+    assert (try parse_args(["fork", "--bogus", "dev2"])).is_err()
+
+    let s1 = parse_args(["stats"])?
+    match s1 {
+        .Stats { session, as_json } => {
+            assert session.is_none()
+            assert !as_json
+        }
+        _ => assert false
+    }
+    let s2 = parse_args(["stats", "dev1", "--json"])?
+    match s2 {
+        .Stats { session, as_json } => {
+            assert session == .Some("dev1")
+            assert as_json
+        }
+        _ => assert false
+    }
+    assert (try parse_args(["stats", "a", "b"])).is_err()
+    assert (try parse_args(["stats", "--bogus"])).is_err()
+
+    let o1 = parse_args(["outdated"])?
+    match o1 {
+        .Outdated { conf_path, as_json } => {
+            assert conf_path == "./system.conf"
+            assert !as_json
+        }
+        _ => assert false
+    }
+    let o2 = parse_args(["outdated", "-c", "app.conf", "--json"])?
+    match o2 {
+        .Outdated { conf_path, as_json } => {
+            assert conf_path == "app.conf"
+            assert as_json
+        }
+        _ => assert false
+    }
+    assert (try parse_args(["outdated", "-c"])).is_err()
+    assert (try parse_args(["outdated", "--bogus"])).is_err()
+}
+
+test "cli parse v004 flags -e, --env-file, -p, --ttl, --timeout on up, exec, run" {
+    let u = parse_args([
+        "up",
+        "-e", "FOO=bar",
+        "--env", "SECRET_KEY",
+        "--env-file", ".env",
+        "--env-file", ".env.local",
+        "-p", "8080:3000",
+        "--publish", "0.0.0.0:9090:9000",
+        "--ttl", "2h",
+    ])?
+    match u {
+        .Up { opts } => {
+            assert opts.env_args == ["FOO=bar", "SECRET_KEY"]
+            assert opts.env_files == [".env", ".env.local"]
+            assert opts.publish.len() == 2
+            assert opts.publish[0].host_ip == "127.0.0.1"
+            assert opts.publish[0].host_port == 8080
+            assert opts.publish[0].guest_port == 3000
+            assert opts.publish[1].host_ip == "0.0.0.0"
+            assert opts.publish[1].host_port == 9090
+            assert opts.publish[1].guest_port == 9000
+            assert opts.ttl_secs == .Some(7200)
+        }
+        _ => assert false
+    }
+
+    let ex = parse_args([
+        "exec",
+        "s1",
+        "-e", "A=1",
+        "--env", "B",
+        "--env-file", ".env",
+        "--timeout", "30s",
+        "--",
+        "env",
+    ])?
+    match ex {
+        .Exec { opts } => {
+            assert opts.session == .Some("s1")
+            assert opts.env_args == ["A=1", "B"]
+            assert opts.env_files == [".env"]
+            assert opts.timeout_ms == .Some(30000)
+            assert opts.timeout_raw == "30s"
+            assert opts.cmd == ["env"]
+        }
+        _ => assert false
+    }
+
+    let rn = parse_args([
+        "run",
+        "-e", "K=V",
+        "--env-file", ".env",
+        "-p", "18080:8080",
+        "--timeout", "500ms",
+        "--",
+        "true",
+    ])?
+    match rn {
+        .Run { opts } => {
+            assert opts.up.env_args == ["K=V"]
+            assert opts.up.env_files == [".env"]
+            assert opts.up.publish.len() == 1
+            assert opts.timeout_ms == .Some(500)
+            assert opts.timeout_raw == "500ms"
+            assert opts.cmd == ["true"]
+        }
+        _ => assert false
+    }
+
+    // Invalid forms rejected.
+    assert (try parse_args(["up", "-e", "1BAD=x"])).is_err()
+    assert (try parse_args(["up", "-e"])).is_err()
+    assert (try parse_args(["up", "--env-file"])).is_err()
+    assert (try parse_args(["up", "-p", "0:80"])).is_err()
+    assert (try parse_args(["up", "-p", "8080:80", "-p", "8080:81"])).is_err()
+    assert (try parse_args(["up", "--ttl", "forever"])).is_err()
+    assert (try parse_args(["up", "--ttl", "0s"])).is_err()
+    assert (try parse_args(["up", "--timeout", "10s"])).is_err()
+    assert (try parse_args(["run", "--ttl", "1h", "--", "true"])).is_err()
+    assert (try parse_args(["run", "--timeout", "0s", "--", "true"])).is_err()
+    assert (try parse_args(["exec", "--timeout", "bad", "--", "true"])).is_err()
+    assert (try parse_args(["exec", "-e", "BAD KEY=1", "--", "true"])).is_err()
 }

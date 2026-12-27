@@ -469,7 +469,107 @@ pub fn resolve_user_spec(rec: state.SessionRecord, override_opt: Option<str>) ->
     }
 }
 
-pub fn build_guest_env(rec: state.SessionRecord, user: conf.UserSpec) -> Vec<str> needs { std.sys.Env } {
+priv fn write_session_json_0600(path: str, text: str) needs { std.sys.Fs, linux_ns.Linux } fails { CliError } {
+    let tmp = "$path.tmp.${linux_ns.current_pid()}"
+    remove_if_present(tmp)
+    let bytes = std.bytes.of_str(text)
+    linux_ns.write_file_mode(tmp, bytes.view_of(), 0o600) catch {
+        e => {
+            remove_if_present(tmp)
+            fail cli_err("failed to write '$path': ${e.msg}")
+        }
+    }
+    linux_ns.rename_path(tmp, path) catch {
+        e => {
+            remove_if_present(tmp)
+            fail cli_err("failed to commit '$path': ${e.msg}")
+        }
+    }
+}
+
+pub fn resolve_runtime_env(
+    passthrough_keys: Vec<str>,
+    env_files: Vec<str>,
+    env_args: Vec<str>,
+) -> Vec<conf.EnvEntry> needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let out: Vec<conf.EnvEntry> = []
+    for k in passthrough_keys {
+        if std.sys.Env.var(k) is .Some(v) {
+            out.push(conf.EnvEntry { key: k.clone(), value: v })
+        }
+    }
+    for path in env_files {
+        let raw = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { kind, .. } => fail cli_err("failed to read --env-file '$path': $kind")
+            std.Malformed { .. } => fail cli_err("--env-file '$path' is not valid UTF-8")
+        }
+        let entries = conf.parse_env_file(raw) catch {
+            e => fail cli_err("invalid --env-file '$path': ${e.msg}")
+        }
+        for e in entries {
+            out.push(e.clone())
+        }
+    }
+    for arg in env_args {
+        let parsed = conf.parse_env_arg(arg) catch {
+            e => fail usage_err(e.msg)
+        }
+        match parsed {
+            .Set(entry) => out.push(entry)
+            .Passthrough(k) => {
+                if std.sys.Env.var(k) is .Some(v) {
+                    out.push(conf.EnvEntry { key: k, value: v })
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn upsert_env_pair(mut keys: Vec<str>, mut vals: Vec<str>, k: str, v: str) {
+    let replaced = for j in 0..keys.len() {
+        if keys[j] == k {
+            vals[j] = v.clone()
+            break true
+        }
+    } else {
+        false
+    }
+    if !replaced {
+        keys.push(k.clone())
+        vals.push(v.clone())
+    }
+}
+
+priv fn upsert_conf_env(mut entries: Vec<conf.EnvEntry>, entry: conf.EnvEntry) {
+    let replaced = for i in 0..entries.len() {
+        if entries[i].key == entry.key {
+            entries[i].value = entry.value.clone()
+            break true
+        }
+    } else {
+        false
+    }
+    if !replaced {
+        entries.push(entry.clone())
+    }
+}
+
+priv fn remove_str_item(mut items: Vec<str>, target: str) {
+    let out: Vec<str> = []
+    for s in items {
+        if s != target {
+            out.push(s.clone())
+        }
+    }
+    items = out
+}
+
+pub fn build_guest_env_with_overrides(
+    rec: state.SessionRecord,
+    user: conf.UserSpec,
+    extra_env: Vec<conf.EnvEntry>,
+) -> Vec<str> needs { std.sys.Env } {
     let keys: Vec<str> = [
         "HOME",
         "USER",
@@ -523,20 +623,19 @@ pub fn build_guest_env(rec: state.SessionRecord, user: conf.UserSpec) -> Vec<str
         rec.env_vals.len()
     }
     for i in 0..n {
-        let k = rec.env_keys[i]
-        let v = rec.env_vals[i]
-        let replaced = for j in 0..keys.len() {
-            if keys[j] == k {
-                vals[j] = v.clone()
-                break true
-            }
-        } else {
-            false
+        upsert_env_pair(mut keys, mut vals, rec.env_keys[i], rec.env_vals[i])
+    }
+
+    // Resolve env_passthrough live from host env so secret values are never persisted to session.json.
+    for k in rec.env_passthrough {
+        if std.sys.Env.var(k) is .Some(v) {
+            upsert_env_pair(mut keys, mut vals, k, v)
         }
-        if !replaced {
-            keys.push(k.clone())
-            vals.push(v.clone())
-        }
+    }
+
+    // Apply in-memory overrides from exec/run --env-file and -e flags.
+    for e in extra_env {
+        upsert_env_pair(mut keys, mut vals, e.key, e.value)
     }
 
     let out: Vec<str> = []
@@ -544,6 +643,10 @@ pub fn build_guest_env(rec: state.SessionRecord, user: conf.UserSpec) -> Vec<str
         out.push("${keys[i]}=${vals[i]}")
     }
     out
+}
+
+pub fn build_guest_env(rec: state.SessionRecord, user: conf.UserSpec) -> Vec<str> needs { std.sys.Env } {
+    build_guest_env_with_overrides(rec, user, [])
 }
 
 pub fn rollback_wipe_dir(path: str) needs { linux_ns.Linux } {
@@ -790,6 +893,7 @@ pub fn destroy_session_by_record(
                 linux_ns.stop_proxy(ppid, pticks)
             }
         }
+        stop_helpers_best_effort(rec.helper_pids, rec.helper_start_ticks)
         if !rec.cgroup_path.is_empty() {
             linux_ns.remove_cgroup_best_effort(rec.cgroup_path)
         }
@@ -829,9 +933,16 @@ priv struct JoinRequestPayload {
     pub user_uid: u32
     pub user_gid: u32
     pub user_home: str
+    pub timeout_ms: i64
+    @std.Json(omit_empty)
+    pub timeout_raw: str
 }
 
-priv fn payload_from_exec_request(req: linux_ns.ExecRequest) -> JoinRequestPayload {
+priv fn payload_from_exec_request(
+    req: linux_ns.ExecRequest,
+    timeout_ms: i64,
+    timeout_raw: str,
+) -> JoinRequestPayload {
     JoinRequestPayload {
         anchor_pid: req.anchor_pid
         anchor_start_ticks: req.anchor_start_ticks
@@ -845,6 +956,8 @@ priv fn payload_from_exec_request(req: linux_ns.ExecRequest) -> JoinRequestPaylo
         user_uid: req.user_uid
         user_gid: req.user_gid
         user_home: req.user_home.clone()
+        timeout_ms: timeout_ms
+        timeout_raw: timeout_raw.clone()
     }
 }
 
@@ -865,7 +978,7 @@ priv fn payload_to_exec_request(move p: JoinRequestPayload) -> linux_ns.ExecRequ
     }
 }
 
-pub fn run_join_cmd(req_path: str) -> u8 needs { std.sys.Fs, linux_ns.Linux } fails { CliError } {
+pub fn run_join_cmd(req_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, linux_ns.Linux } fails { CliError } {
     let kind = linux_ns.lstat_path_kind(req_path) catch {
         e => fail cli_err("failed to stat join request '$req_path': ${e.msg}")
     }
@@ -880,16 +993,25 @@ pub fn run_join_cmd(req_path: str) -> u8 needs { std.sys.Fs, linux_ns.Linux } fa
     let payload = std.json.decode<JoinRequestPayload>(raw) catch {
         std.json.Bad { .. } => fail cli_err("invalid join request JSON")
     }
-    linux_ns.join_and_exec(payload_to_exec_request(move payload)) catch {
+    let timeout_ms = payload.timeout_ms
+    let timeout_raw = payload.timeout_raw.clone()
+    let outcome = linux_ns.join_and_exec_with_timeout(payload_to_exec_request(move payload), timeout_ms) catch {
         e => fail cli_err("join failed: ${e.msg}")
     }
+    if outcome.timed_out {
+        std.sys.Stdio.eprintln("vsection: command timed out after $timeout_raw")
+        return 124
+    }
+    outcome.exit_code
 }
 
-priv fn run_join_request(
+priv fn run_join_request_with_timeout(
     session_dir: str,
     req: linux_ns.ExecRequest,
+    timeout_ms: i64,
+    timeout_raw: str,
     err_prefix: str,
-) -> u8 needs { std.sys.Env, std.sys.Fs, linux_ns.Linux } fails { CliError } {
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, linux_ns.Linux } fails { CliError } {
     let already_bridged = std.sys.Env.var("VSECTION_CGROUP_BRIDGED") == .Some("1")
     if !req.cgroup_path.is_empty() && !already_bridged {
         let self_cg = linux_ns.read_proc_cgroup_path(linux_ns.current_pid())
@@ -898,7 +1020,7 @@ priv fn run_join_request(
                 e => fail cli_err("failed to resolve /proc/self/exe for systemd-run: ${e.kind}")
             }
             let req_path = std.path.join(session_dir, ".join-${linux_ns.current_pid()}.json")
-            let encoded = std.json.encode(payload_from_exec_request(req))
+            let encoded = std.json.encode(payload_from_exec_request(req, timeout_ms, timeout_raw))
             linux_ns.write_file_mode(req_path, std.text.into_bytes(move encoded).view_of(), 0o600) catch {
                 e => fail cli_err("failed to write join request '$req_path': ${e.msg}")
             }
@@ -912,9 +1034,22 @@ priv fn run_join_request(
             }
         }
     }
-    linux_ns.join_and_exec(req) catch {
+    let outcome = linux_ns.join_and_exec_with_timeout(req, timeout_ms) catch {
         e => fail cli_err("$err_prefix: ${e.msg}")
     }
+    if outcome.timed_out {
+        std.sys.Stdio.eprintln("vsection: command timed out after $timeout_raw")
+        return 124
+    }
+    outcome.exit_code
+}
+
+priv fn run_join_request(
+    session_dir: str,
+    req: linux_ns.ExecRequest,
+    err_prefix: str,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, linux_ns.Linux } fails { CliError } {
+    run_join_request_with_timeout(session_dir, req, 0, "", err_prefix)?
 }
 
 priv fn systemd_env_from_host() -> Vec<str> needs { std.sys.Env } {
@@ -945,7 +1080,7 @@ priv fn rollback_stop_anchor(layout: state.Layout, session_id: str, pid: u64, st
     }
 }
 
-priv fn maybe_auto_prune(layout: state.Layout, now: u64) needs { std.sys.Fs, linux_ns.Linux } {
+priv fn maybe_auto_prune(layout: state.Layout, now: u64) needs { std.sys.Fs, std.sys.Process, linux_ns.Linux } {
     let stamp_path = std.path.join(layout.cache_dir, ".last_prune")
     let raw_opt: Option<str> = try std.sys.Fs.read_text(stamp_path)
     if raw_opt is .Some(raw) {
@@ -956,6 +1091,7 @@ priv fn maybe_auto_prune(layout: state.Layout, now: u64) needs { std.sys.Fs, lin
             }
         }
     }
+    let _ = reap_expired_sessions(layout, now, false) catch { CliError { .. } => [] }
     let loaded = load_all_sessions(layout)
     let active = collect_active_refs(loaded)
     let _ = prune_caches(layout, active.cache_keys, active.env_ids, now, false) catch {
@@ -1083,16 +1219,81 @@ priv fn start_anchor_with_limits(
     (h, cg_dir)
 }
 
-pub fn create_session(
+priv fn create_session_internal(
     layout: state.Layout,
     opts: UpOptions,
-) -> state.SessionRecord needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, linux_ns.Linux } fails { CliError } {
+    persist_cli_env: bool,
+) -> (state.SessionRecord, Vec<conf.EnvEntry>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, linux_ns.Linux } fails { CliError } {
     let now = now_unix_secs()
 
     maybe_auto_prune(layout, now)
 
     let resolved = resolve_config_for_session(layout, opts, now)?
     let cfg = resolved.cfg
+
+    // Merge and validate publish specs.
+    let merged_publish: Vec<conf.PublishSpec> = []
+    for p in cfg.publish {
+        merged_publish.push(p.clone())
+    }
+    for p in opts.publish {
+        merged_publish.push(p.clone())
+    }
+    if !merged_publish.is_empty() {
+        conf.validate_publish_specs(merged_publish) catch {
+            e => fail cli_err(e.msg)
+        }
+        if cfg.mode != "ns" {
+            fail cli_err("--publish is only supported with mode = \"ns\"")
+        }
+    }
+
+    // Resolve runtime env:
+    // For `up` (`persist_cli_env = true`), persist explicit `--env-file` and `-e KEY=VAL` into
+    // `cfg.env` and record `-e KEY` passthrough keys in `env_passthrough` (never persisting values).
+    // For `run` (`persist_cli_env = false`), keep CLI `-e`/`--env-file` strictly in-memory.
+    let env_passthrough: Vec<str> = cfg.env_passthrough.clone()
+    let extra_env: Vec<conf.EnvEntry> = []
+    if persist_cli_env {
+        for path in opts.env_files {
+            let raw = std.sys.Fs.read_text(path) catch {
+                std.sys.IoError { kind, .. } => fail cli_err("failed to read --env-file '$path': $kind")
+                std.Malformed { .. } => fail cli_err("--env-file '$path' is not valid UTF-8")
+            }
+            let entries = conf.parse_env_file(raw) catch {
+                e => fail cli_err("invalid --env-file '$path': ${e.msg}")
+            }
+            for e in entries {
+                remove_str_item(mut env_passthrough, e.key)
+                upsert_conf_env(mut cfg.env, e)
+            }
+        }
+        for arg in opts.env_args {
+            let parsed = conf.parse_env_arg(arg) catch {
+                e => fail usage_err(e.msg)
+            }
+            match parsed {
+                .Set(entry) => {
+                    remove_str_item(mut env_passthrough, entry.key)
+                    upsert_conf_env(mut cfg.env, entry)
+                }
+                .Passthrough(k) => {
+                    if !env_passthrough.contains(k) {
+                        env_passthrough.push(k)
+                    }
+                }
+            }
+        }
+    } else {
+        extra_env = resolve_runtime_env([], opts.env_files, opts.env_args)?
+    }
+
+    let eff_ttl: Option<u64> = if opts.ttl_secs.is_some() {
+        opts.ttl_secs
+    } else {
+        cfg.ttl_secs
+    }
+
     if cfg.mode == "nspawn" {
         let _ = preflight_nspawn()?
     } else if cfg.mode == "vm" {
@@ -1270,12 +1471,12 @@ pub fn create_session(
             helper_start_ticks: []
             vm_qmp_sock: ""
             worktree_repo: worktree_repo.clone()
-            ttl_secs: .None
-            last_used_at: .None
+            ttl_secs: eff_ttl
+            last_used_at: .Some(now)
             publish_specs: []
-            env_passthrough: []
+            env_passthrough: env_passthrough.clone()
         }
-        let guest_env = build_guest_env(rec, user_spec)
+        let guest_env = build_guest_env_with_overrides(rec, user_spec, extra_env)
         let nspawn_spec = linux_ns.NspawnSpec {
             bin: prereqs.bin.clone()
             machine_id: session_id.clone()
@@ -1307,13 +1508,13 @@ pub fn create_session(
         }
         rec.anchor_pid = handle.pid
         rec.anchor_start_ticks = handle.start_ticks
-        write_str_atomic(state.session_json_path(layout, session_id), state.encode_session(rec)) catch {
+        write_session_json_0600(state.session_json_path(layout, session_id), state.encode_session(rec)) catch {
             e => {
                 rollback_destroy_session(layout, rec)
                 fail e
             }
         }
-        return rec
+        return (rec, extra_env)
     }
 
     if cfg.mode == "vm" {
@@ -1451,18 +1652,18 @@ pub fn create_session(
             helper_start_ticks: helper_ticks
             vm_qmp_sock: qmp_sock
             worktree_repo: worktree_repo
-            ttl_secs: .None
-            last_used_at: .None
+            ttl_secs: eff_ttl
+            last_used_at: .Some(now)
             publish_specs: []
-            env_passthrough: []
+            env_passthrough: env_passthrough.clone()
         }
-        write_str_atomic(state.session_json_path(layout, session_id), state.encode_session(rec)) catch {
+        write_session_json_0600(state.session_json_path(layout, session_id), state.encode_session(rec)) catch {
             e => {
                 rollback_destroy_session(layout, rec)
                 fail e
             }
         }
-        return rec
+        return (rec, extra_env)
     }
 
     // Start the allowlist proxy before the anchor so its socket exists to bind-mount.
@@ -1496,6 +1697,19 @@ pub fn create_session(
             fail cli_err("invalid system.user '${cfg.user}': ${e.msg}")
         }
     }
+    let port_forwards: Vec<linux_ns.PortForwardSpec> = []
+    let publish_specs: Vec<str> = []
+    for idx in 0..merged_publish.len() {
+        let p = merged_publish[idx]
+        port_forwards.push(linux_ns.PortForwardSpec {
+            host_ip: p.host_ip.clone()
+            host_port: p.host_port
+            guest_port: p.guest_port
+            sock_name: "p$idx.sock"
+        })
+        publish_specs.push(conf.format_publish_spec(p))
+    }
+
     let anchor_cfg = linux_ns.AnchorConfig {
         session_dir: sdir.clone()
         rootfs_path: rootfs_path.clone()
@@ -1515,7 +1729,7 @@ pub fn create_session(
         replay_whiteouts: []
         proxy_sock_host: proxy_sock_host
         store_host_dir: store_host_dir
-        port_forwards: []
+        port_forwards: port_forwards.clone()
     }
 
     let cg_limits = linux_ns.CgroupLimits {
@@ -1544,8 +1758,34 @@ pub fn create_session(
         }
     }
 
+    let helper_pids: Vec<u64> = []
+    let helper_ticks: Vec<u64> = []
+    let port_socks_dir = std.path.join(sdir, "port_socks")
+    for pf in port_forwards {
+        let sock_path = std.path.join(port_socks_dir, pf.sock_name)
+        let ph = linux_ns.spawn_port_forwarder(pf.host_ip, pf.host_port, sock_path) catch {
+            e => {
+                stop_helpers_best_effort(helper_pids, helper_ticks)
+                rollback_stop_anchor(layout, session_id, handle.pid, handle.start_ticks)
+                if proxy_pid is .Some(ppid) {
+                    if proxy_start_ticks is .Some(pticks) {
+                        linux_ns.stop_proxy(ppid, pticks)
+                    }
+                }
+                if !cgroup_path.is_empty() {
+                    linux_ns.remove_cgroup_best_effort(cgroup_path)
+                }
+                rollback_work_and_dir(worktree_repo, work_dir, sdir)
+                fail cli_err("failed to start port forwarder ${pf.host_ip}:${pf.host_port}->${pf.guest_port}: ${e.msg}")
+            }
+        }
+        helper_pids.push(ph.pid)
+        helper_ticks.push(ph.start_ticks)
+    }
+
     write_str_atomic(state.anchor_config_path(layout, session_id), std.json.encode(persisted_anchor)) catch {
         e => {
+            stop_helpers_best_effort(helper_pids, helper_ticks)
             rollback_stop_anchor(layout, session_id, handle.pid, handle.start_ticks)
             if proxy_pid is .Some(ppid) {
                 if proxy_start_ticks is .Some(pticks) {
@@ -1590,16 +1830,16 @@ pub fn create_session(
         proxy_start_ticks: proxy_start_ticks
         proxy_port: proxy_port
         mode: ""
-        helper_pids: []
-        helper_start_ticks: []
+        helper_pids: helper_pids
+        helper_start_ticks: helper_ticks
         vm_qmp_sock: ""
         worktree_repo: worktree_repo
-        ttl_secs: .None
-        last_used_at: .None
-        publish_specs: []
-        env_passthrough: []
+        ttl_secs: eff_ttl
+        last_used_at: .Some(now)
+        publish_specs: publish_specs
+        env_passthrough: env_passthrough
     }
-    write_str_atomic(state.session_json_path(layout, session_id), state.encode_session(rec)) catch {
+    write_session_json_0600(state.session_json_path(layout, session_id), state.encode_session(rec)) catch {
         e => {
             rollback_destroy_session(layout, rec)
             fail e
@@ -1608,7 +1848,7 @@ pub fn create_session(
 
     // Run [setup].on_create sequentially as root inside the live session.
     let root_user = conf.default_root_user()
-    let guest_env = build_guest_env(rec, root_user)
+    let guest_env = build_guest_env_with_overrides(rec, root_user, extra_env)
     for hook in cfg.on_create {
         let req = linux_ns.ExecRequest {
             anchor_pid: rec.anchor_pid
@@ -1643,7 +1883,14 @@ pub fn create_session(
         }
     }
 
-    rec
+    (rec, extra_env)
+}
+
+pub fn create_session(
+    layout: state.Layout,
+    opts: UpOptions,
+) -> state.SessionRecord needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, linux_ns.Linux } fails { CliError } {
+    create_session_internal(layout, opts, true)?.0
 }
 
 priv fn try_load_session_direct(
@@ -1697,12 +1944,32 @@ pub fn cmd_up(
     write_stdout(out)?
 }
 
+priv fn touch_session_last_used(
+    layout: state.Layout,
+    rec: state.SessionRecord,
+    now: u64,
+) needs { std.sys.Fs, linux_ns.Linux } {
+    if rec.ttl_secs is .Some(t) {
+        if t > 0 {
+            let updated = rec.clone()
+            updated.last_used_at = .Some(now)
+            write_session_json_0600(
+                state.session_json_path(layout, rec.id),
+                state.encode_session(updated),
+            ) catch {
+                CliError { .. } => return
+            }
+        }
+    }
+}
+
 pub fn cmd_enter(
     layout: state.Layout,
     session_opt: Option<str>,
     user_opt: Option<str>,
-) -> u8 needs { std.sys.Env, std.sys.Fs, linux_ns.Linux } fails { CliError } {
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, linux_ns.Linux } fails { CliError } {
     let rec = pick_live_session(layout, session_opt)?
+    touch_session_last_used(layout, rec, now_unix_secs())
     let mode = state.effective_mode(rec)
     if mode == "vm" {
         let log_path = state.session_vm_console_log_path(layout, rec.id)
@@ -1746,8 +2013,9 @@ pub fn cmd_enter(
 pub fn cmd_exec(
     layout: state.Layout,
     opts: ExecOptions,
-) -> u8 needs { std.sys.Env, std.sys.Fs, linux_ns.Linux } fails { CliError } {
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, linux_ns.Linux } fails { CliError } {
     let rec = pick_live_session(layout, opts.session)?
+    touch_session_last_used(layout, rec, now_unix_secs())
     let mode = state.effective_mode(rec)
     if mode == "vm" {
         if std.sys.Env.var("VSECTION_QEMU_BIN") is .Some(ov) {
@@ -1767,6 +2035,7 @@ pub fn cmd_exec(
     }
     let user_spec = resolve_user_spec(rec, opts.user)?
     let cwd = if opts.cwd is .Some(d) { d.clone() } else { rec.workdir_guest.clone() }
+    let extra_env = resolve_runtime_env([], opts.env_files, opts.env_args)?
     if mode == "nspawn" {
         let prereqs = preflight_nspawn()?
         if prereqs.is_shim {
@@ -1802,14 +2071,18 @@ pub fn cmd_exec(
         workdir: cwd
         program: prog
         args: prog_args
-        env: build_guest_env(rec, user_spec)
+        env: build_guest_env_with_overrides(rec, user_spec, extra_env)
         cgroup_path: rec.cgroup_path.clone()
         user_name: user_spec.name.clone()
         user_uid: user_spec.uid
         user_gid: user_spec.gid
         user_home: user_spec.home.clone()
     }
-    run_join_request(state.session_dir(layout, rec.id), req, "exec failed")?
+    let timeout_ms: i64 = match opts.timeout_ms {
+        .Some(ms) => ms.to_i64()
+        .None => 0
+    }
+    run_join_request_with_timeout(state.session_dir(layout, rec.id), req, timeout_ms, opts.timeout_raw, "exec failed")?
 }
 
 pub fn cmd_path(
@@ -1935,6 +2208,10 @@ priv struct SessionLsItem {
     pub alive: bool
     pub created_at: u64
     pub size_bytes: u64
+    @std.Json(omit_empty)
+    pub ttl_remaining_secs: Option<u64>
+    @std.Json(omit_empty)
+    pub publish: Vec<str>
 }
 
 pub fn cmd_ls(
@@ -1966,6 +2243,8 @@ pub fn cmd_ls(
                 alive: loaded.alive[i]
                 created_at: r.created_at
                 size_bytes: sizes[i]
+                ttl_remaining_secs: state.session_ttl_remaining(r, now)
+                publish: r.publish_specs.clone()
             })
         }
         out = std.json.encode(items)
@@ -1985,7 +2264,15 @@ pub fn cmd_ls(
             } else {
                 "0s"
             }
-            out.push("${r.id}\t$mode\t${r.env_id}\t$st\t${r.anchor_pid}\t$size_s\t$age_s\t${r.workdir_host}\n")
+            out.push("${r.id}\t$mode\t${r.env_id}\t$st\t${r.anchor_pid}\t$size_s\t$age_s\t${r.workdir_host}")
+            if !r.publish_specs.is_empty() {
+                let ps = std.text.join(r.publish_specs, ",")
+                out.push("\tports=$ps")
+            }
+            if state.session_ttl_remaining(r, now) is .Some(rem) {
+                out.push("\tttl=${rem}s")
+            }
+            out.push("\n")
         }
     }
     write_stdout(out)?
@@ -2040,11 +2327,14 @@ pub fn cmd_down(
 pub fn cmd_run(
     layout: state.Layout,
     opts: RunOptions,
-) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, linux_ns.Linux } fails { CliError } {
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, linux_ns.Linux } fails { CliError } {
     let now = now_unix_secs()
     let resolved = resolve_config_for_session(layout, opts.up, now)?
     let cfg = resolved.cfg
     if cfg.mode == "nspawn" {
+        if !cfg.publish.is_empty() || !opts.up.publish.is_empty() {
+            fail cli_err("--publish is only supported with mode = \"ns\"")
+        }
         let prereqs = preflight_nspawn()?
         let built = ensure_rootfs_built(layout, cfg, resolved.conf_path, opts.up.frozen, now)?
         let store_host_dir = state.store_dir(layout)
@@ -2114,6 +2404,7 @@ pub fn cmd_run(
         let user_spec = conf.parse_user_spec(cfg.user) catch {
             e => fail cli_err("invalid system.user '${cfg.user}': ${e.msg}")
         }
+        let extra_env = resolve_runtime_env([], opts.up.env_files, opts.up.env_args)?
         let env_keys: Vec<str> = []
         let env_vals: Vec<str> = []
         for ev in cfg.env {
@@ -2152,7 +2443,7 @@ pub fn cmd_run(
             ttl_secs: .None
             last_used_at: .None
             publish_specs: []
-            env_passthrough: []
+            env_passthrough: cfg.env_passthrough.clone()
         }
         let run_cmd: Vec<str> = if opts.cmd.is_empty() {
             [cfg.shell.clone(), "-l"]
@@ -2172,7 +2463,7 @@ pub fn cmd_run(
             mounts: bind_mounts
             network: cfg.network
             user_name: user_spec.name.clone()
-            env: build_guest_env(dummy_rec, user_spec)
+            env: build_guest_env_with_overrides(dummy_rec, user_spec, extra_env)
             cmd: run_cmd
         }
         linux_ns.validate_nspawn_paths(nspawn_spec) catch {
@@ -2189,7 +2480,7 @@ pub fn cmd_run(
         if !prereqs.is_shim {
             fail cli_err("one-shot `vsection run --mode vm` requires a guest agent/SSH; use `vsection up --mode vm` and inspect vm-console.log / QMP socket, or use default mode = \"ns\"")
         }
-        let rec = create_session(layout, opts.up)?
+        let (rec, _) = create_session_internal(layout, opts.up, false)?
         defer {
             rollback_destroy_session(layout, rec)
         }
@@ -2203,12 +2494,13 @@ pub fn cmd_run(
         }
     }
 
-    let rec = create_session(layout, opts.up)?
+    let (rec, extra_env) = create_session_internal(layout, opts.up, false)?
     defer {
         rollback_destroy_session(layout, rec)
     }
 
     let user_spec = resolve_user_spec(rec, opts.up.user)?
+    let guest_env = build_guest_env_with_overrides(rec, user_spec, extra_env)
     let req = if opts.cmd.is_empty() {
         linux_ns.ExecRequest {
             anchor_pid: rec.anchor_pid
@@ -2217,7 +2509,7 @@ pub fn cmd_run(
             workdir: rec.workdir_guest.clone()
             program: rec.shell.clone()
             args: ["-l"]
-            env: build_guest_env(rec, user_spec)
+            env: guest_env
             cgroup_path: rec.cgroup_path.clone()
             user_name: user_spec.name.clone()
             user_uid: user_spec.uid
@@ -2237,7 +2529,7 @@ pub fn cmd_run(
             workdir: rec.workdir_guest.clone()
             program: prog
             args: prog_args
-            env: build_guest_env(rec, user_spec)
+            env: guest_env
             cgroup_path: rec.cgroup_path.clone()
             user_name: user_spec.name.clone()
             user_uid: user_spec.uid
@@ -2246,7 +2538,11 @@ pub fn cmd_run(
         }
     }
 
-    run_join_request(state.session_dir(layout, rec.id), req, "run failed")?
+    let timeout_ms: i64 = match opts.timeout_ms {
+        .Some(ms) => ms.to_i64()
+        .None => 0
+    }
+    run_join_request_with_timeout(state.session_dir(layout, rec.id), req, timeout_ms, opts.timeout_raw, "run failed")?
 }
 
 priv fn validate_whiteout_rel_path(rel: str) -> bool {
@@ -2515,7 +2811,7 @@ pub fn cmd_reset(
         }
     }
 
-    // Stop the anchor before modifying upper/ so overlayfs is fully unmounted.
+    // Stop the anchor and any host port forwarders before modifying upper/ so overlayfs is fully unmounted.
     let sock_path = state.session_sock_path(layout, rec.id)
     linux_ns.stop_anchor(sock_path, rec.anchor_pid, rec.anchor_start_ticks) catch {
         e => {
@@ -2524,6 +2820,7 @@ pub fn cmd_reset(
             fail cli_err("reset failed to stop anchor for '${rec.id}': ${e.msg}")
         }
     }
+    stop_helpers_best_effort(rec.helper_pids, rec.helper_start_ticks)
     if !rec.cgroup_path.is_empty() {
         linux_ns.remove_cgroup_best_effort(rec.cgroup_path)
     }
@@ -2633,6 +2930,7 @@ pub fn cmd_reset(
         valid_whiteouts.push(rel.clone())
     }
     let reset_anchor_cfg = persisted.anchor_config
+    let reset_port_forwards = reset_anchor_cfg.port_forwards.clone()
     reset_anchor_cfg.replay_whiteouts = valid_whiteouts
 
     let cg_limits = cgroup_limits_of(persisted)
@@ -2651,6 +2949,30 @@ pub fn cmd_reset(
             }
             fail e
         }
+    }
+
+    let new_helper_pids: Vec<u64> = []
+    let new_helper_ticks: Vec<u64> = []
+    let port_socks_dir = std.path.join(sdir, "port_socks")
+    for pf in reset_port_forwards {
+        let pf_sock = std.path.join(port_socks_dir, pf.sock_name)
+        let ph = linux_ns.spawn_port_forwarder(pf.host_ip, pf.host_port, pf_sock) catch {
+            e => {
+                stop_helpers_best_effort(new_helper_pids, new_helper_ticks)
+                rollback_stop_anchor(layout, rec.id, handle.pid, handle.start_ticks)
+                if new_proxy_pid is .Some(ppid) {
+                    if new_proxy_ticks is .Some(pticks) {
+                        linux_ns.stop_proxy(ppid, pticks)
+                    }
+                }
+                if !new_cg_path.is_empty() {
+                    linux_ns.remove_cgroup_best_effort(new_cg_path)
+                }
+                fail cli_err("reset failed to restart port forwarder ${pf.host_ip}:${pf.host_port}->${pf.guest_port}: ${e.msg}")
+            }
+        }
+        new_helper_pids.push(ph.pid)
+        new_helper_ticks.push(ph.start_ticks)
     }
 
     let new_rec = state.SessionRecord {
@@ -2678,8 +3000,8 @@ pub fn cmd_reset(
         proxy_start_ticks: new_proxy_ticks
         proxy_port: rec.proxy_port
         mode: rec.mode.clone()
-        helper_pids: rec.helper_pids.clone()
-        helper_start_ticks: rec.helper_start_ticks.clone()
+        helper_pids: new_helper_pids
+        helper_start_ticks: new_helper_ticks
         vm_qmp_sock: rec.vm_qmp_sock.clone()
         worktree_repo: rec.worktree_repo.clone()
         ttl_secs: rec.ttl_secs
@@ -2687,8 +3009,9 @@ pub fn cmd_reset(
         publish_specs: rec.publish_specs.clone()
         env_passthrough: rec.env_passthrough.clone()
     }
-    write_str_atomic(state.session_json_path(layout, rec.id), state.encode_session(new_rec)) catch {
+    write_session_json_0600(state.session_json_path(layout, rec.id), state.encode_session(new_rec)) catch {
         e => {
+            stop_helpers_best_effort(new_rec.helper_pids, new_rec.helper_start_ticks)
             rollback_stop_anchor(layout, rec.id, handle.pid, handle.start_ticks)
             if new_proxy_pid is .Some(ppid) {
                 if new_proxy_ticks is .Some(pticks) {
@@ -2703,4 +3026,543 @@ pub fn cmd_reset(
     }
 
     write_stdout("Reset ${rec.id} to snapshot '$name' (${meta.backend}, pid=${new_rec.anchor_pid})\n")?
+}
+
+pub fn cmd_fork(
+    layout: state.Layout,
+    src_session_opt: Option<str>,
+    new_name: str,
+    now: u64,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, linux_ns.Linux } fails { CliError } {
+    if !conf.validate_ident(new_name) {
+        fail usage_err("invalid session name '$new_name'")
+    }
+    let dst_dir = state.session_dir(layout, new_name)
+    if (std.sys.Fs.exists(dst_dir) catch { std.sys.IoError { .. } => false }) {
+        fail cli_err("session '$new_name' already exists")
+    }
+
+    let src_rec = pick_any_session(layout, src_session_opt)?
+    let mode = state.effective_mode(src_rec)
+    if mode != "ns" {
+        fail cli_err("fork is currently supported only for mode = \"ns\" sessions (session '${src_rec.id}' uses mode = \"$mode\")")
+    }
+
+    let src_anchor_file = state.anchor_config_path(layout, src_rec.id)
+    let anchor_raw = std.sys.Fs.read_text(src_anchor_file) catch {
+        std.sys.IoError { kind, .. } => fail cli_err("cannot fork session '${src_rec.id}': missing anchor_config.json ($kind)")
+        std.Malformed { .. } => fail cli_err("anchor_config.json for '${src_rec.id}' is not valid UTF-8")
+    }
+    let persisted = std.json.decode<PersistedAnchorState>(anchor_raw) catch {
+        std.json.Bad { .. } => fail cli_err("invalid anchor_config.json for '${src_rec.id}'")
+    }
+
+    let src_dir = state.session_dir(layout, src_rec.id)
+    let src_work = std.path.join(src_dir, "work")
+    let src_upper = std.path.join(src_dir, "upper")
+    let dst_work = state.session_work_dir(layout, new_name)
+    let dst_upper = std.path.join(dst_dir, "upper")
+
+    std.sys.Fs.make_dir_all(dst_dir) catch {
+        e => fail cli_err("failed to create session dir '$dst_dir': ${e.kind}")
+    }
+    std.sys.Fs.make_dir_all(std.path.join(dst_dir, "ovl_work")) catch {
+        e => {
+            rollback_wipe_dir(dst_dir)
+            fail cli_err("failed to create ovl_work dir: ${e.kind}")
+        }
+    }
+    std.sys.Fs.make_dir_all(std.path.join(dst_dir, "merged")) catch {
+        e => {
+            rollback_wipe_dir(dst_dir)
+            fail cli_err("failed to create merged dir: ${e.kind}")
+        }
+    }
+
+    linux_ns.copy_tree_snapshot(src_work, dst_work) catch {
+        e => {
+            rollback_wipe_dir(dst_dir)
+            fail cli_err("fork failed copying work/: ${e.msg}")
+        }
+    }
+    linux_ns.copy_tree_snapshot(src_upper, dst_upper) catch {
+        e => {
+            rollback_wipe_dir(dst_dir)
+            fail cli_err("fork failed copying upper/: ${e.msg}")
+        }
+    }
+
+    let raw_whiteouts = linux_ns.scan_upper_whiteouts(src_upper) catch {
+        e => {
+            rollback_wipe_dir(dst_dir)
+            fail cli_err("fork failed scanning overlayfs whiteouts: ${e.msg}")
+        }
+    }
+    let valid_whiteouts: Vec<str> = []
+    for rel in raw_whiteouts {
+        if !validate_whiteout_rel_path(rel) {
+            rollback_wipe_dir(dst_dir)
+            fail cli_err("invalid whiteout path in source session '${src_rec.id}': '$rel'")
+        }
+        valid_whiteouts.push(rel.clone())
+    }
+
+    let fork_anchor_cfg = persisted.anchor_config
+    fork_anchor_cfg.session_dir = dst_dir.clone()
+    fork_anchor_cfg.workdir_host = dst_work.clone()
+    fork_anchor_cfg.port_forwards = []
+    fork_anchor_cfg.replay_whiteouts = valid_whiteouts
+
+    let new_proxy_pid: Option<u64> = .None
+    let new_proxy_ticks: Option<u64> = .None
+    if !fork_anchor_cfg.proxy_sock_host.is_empty() {
+        let new_psock = state.session_proxy_sock_path(layout, new_name)
+        let ph = linux_ns.spawn_allowlist_proxy(new_psock, persisted.network_allow) catch {
+            e => {
+                rollback_wipe_dir(dst_dir)
+                fail cli_err("fork failed to start allowlist proxy: ${e.msg}")
+            }
+        }
+        fork_anchor_cfg.proxy_sock_host = new_psock
+        new_proxy_pid = .Some(ph.pid)
+        new_proxy_ticks = .Some(ph.start_ticks)
+    }
+
+    let fork_persisted = PersistedAnchorState {
+        anchor_config: fork_anchor_cfg.clone()
+        memory_max_bytes: persisted.memory_max_bytes
+        pids_max: persisted.pids_max
+        cpu_quota_us: persisted.cpu_quota_us
+        cpu_period_us: persisted.cpu_period_us
+        network_allow: persisted.network_allow.clone()
+    }
+    let cg_limits = cgroup_limits_of(persisted)
+    let (handle, new_cg_path) = start_anchor_with_limits(
+        layout,
+        new_name,
+        dst_dir,
+        fork_anchor_cfg,
+        cg_limits,
+    ) catch {
+        e => {
+            if new_proxy_pid is .Some(ppid) {
+                if new_proxy_ticks is .Some(pticks) {
+                    linux_ns.stop_proxy(ppid, pticks)
+                }
+            }
+            rollback_wipe_dir(dst_dir)
+            fail e
+        }
+    }
+
+    write_str_atomic(state.anchor_config_path(layout, new_name), std.json.encode(fork_persisted)) catch {
+        e => {
+            rollback_stop_anchor(layout, new_name, handle.pid, handle.start_ticks)
+            if new_proxy_pid is .Some(ppid) {
+                if new_proxy_ticks is .Some(pticks) {
+                    linux_ns.stop_proxy(ppid, pticks)
+                }
+            }
+            if !new_cg_path.is_empty() {
+                linux_ns.remove_cgroup_best_effort(new_cg_path)
+            }
+            rollback_wipe_dir(dst_dir)
+            fail e
+        }
+    }
+
+    let new_rec = state.SessionRecord {
+        id: new_name.clone()
+        name: src_rec.name.clone()
+        env_id: src_rec.env_id.clone()
+        conf_path: src_rec.conf_path.clone()
+        rootfs_path: src_rec.rootfs_path.clone()
+        workdir_guest: src_rec.workdir_guest.clone()
+        workdir_host: dst_work.clone()
+        hostname: src_rec.hostname.clone()
+        shell: src_rec.shell.clone()
+        network: src_rec.network
+        gui: src_rec.gui
+        anchor_pid: handle.pid
+        anchor_start_ticks: handle.start_ticks
+        created_at: now
+        env_keys: src_rec.env_keys.clone()
+        env_vals: src_rec.env_vals.clone()
+        cache_keys: src_rec.cache_keys.clone()
+        cgroup_path: new_cg_path.clone()
+        user: src_rec.user.clone()
+        network_mode: src_rec.network_mode.clone()
+        proxy_pid: new_proxy_pid
+        proxy_start_ticks: new_proxy_ticks
+        proxy_port: if new_proxy_pid.is_some() { src_rec.proxy_port } else { .None }
+        mode: src_rec.mode.clone()
+        helper_pids: []
+        helper_start_ticks: []
+        vm_qmp_sock: ""
+        worktree_repo: ""
+        ttl_secs: src_rec.ttl_secs
+        last_used_at: .Some(now)
+        publish_specs: []
+        env_passthrough: src_rec.env_passthrough.clone()
+    }
+    write_session_json_0600(state.session_json_path(layout, new_name), state.encode_session(new_rec)) catch {
+        e => {
+            rollback_destroy_session(layout, new_rec)
+            fail e
+        }
+    }
+
+    write_stdout("Forked ${src_rec.id} -> $new_name (pid=${handle.pid}, work=$dst_work)\n")?
+}
+
+priv fn read_first_cmd_line(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: program.clone()
+        args: args.clone()
+        cwd: ""
+        env: .None
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 3000000000
+    }
+    let out_res = try std.sys.Process.run_status(cmd)
+    let .Ok(out) = out_res else { return .None }
+    match out.status {
+        .Code { code } => {
+            if code != 0 {
+                return .None
+            }
+        }
+        _ => return .None
+    }
+    for line in out.stdout.lines() {
+        let t = line.trim()
+        if !t.is_empty() {
+            return .Some(t)
+        }
+    }
+    .Some("ok")
+}
+
+pub fn cmd_doctor(
+    as_json: bool,
+    offline: bool,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, linux_ns.Linux } fails { CliError } {
+    let arch_opt = try linux_ns.detect_host_arch()
+    let arch_str = match arch_opt {
+        .Ok(.X86_64) => "x86_64"
+        .Ok(.AArch64) => "aarch64"
+        .Err(_) => "unknown"
+    }
+    let kernel_str = linux_ns.read_kernel_release() catch { linux_ns.Error { .. } => "unknown" }
+
+    let checks: Vec<state.DoctorCheck> = []
+
+    // 1. userns (required)
+    let u_res = linux_ns.probe_userns()
+    if u_res.ok {
+        checks.push(state.DoctorCheck {
+            name: "userns"
+            required: true
+            status: "ok"
+            detail: "unprivileged user namespaces available"
+            hint: ""
+        })
+    } else {
+        let apparmor_raw: Option<str> = try std.sys.Fs.read_text("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+        let max_ns_raw: Option<str> = try std.sys.Fs.read_text("/proc/sys/user/max_user_namespaces")
+        let hint = if apparmor_raw is .Some(v) && v.trim() == "1" {
+            "Ubuntu AppArmor restricts unprivileged userns; run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0"
+        } else if max_ns_raw is .Some(v) && v.trim() == "0" {
+            "user.max_user_namespaces is 0; run: sudo sysctl -w user.max_user_namespaces=15000"
+        } else {
+            "Ensure kernel supports unprivileged user namespaces (CONFIG_USER_NS=y)"
+        }
+        checks.push(state.DoctorCheck {
+            name: "userns"
+            required: true
+            status: "fail"
+            detail: u_res.detail
+            hint: hint
+        })
+    }
+
+    // 2. overlayfs (required)
+    let tmp_base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let tmp_root = if tmp_base.is_empty() { "/tmp" } else { tmp_base }
+    let ovl_tmp = std.path.join(tmp_root, "vsection-doctor-ovl-${linux_ns.current_pid()}")
+    let ovl_res = linux_ns.probe_overlayfs(ovl_tmp)
+    checks.push(state.DoctorCheck {
+        name: "overlayfs"
+        required: true
+        status: if ovl_res.ok { "ok" } else { "fail" }
+        detail: if ovl_res.ok { "unprivileged userxattr overlayfs mount works" } else { ovl_res.detail }
+        hint: if ovl_res.ok { "" } else { "Requires Linux >= 5.11 with overlayfs userxattr support" }
+    })
+
+    // 3. curl (required)
+    let curl_bin = find_in_path_or_fallbacks("curl", ["/run/current-system/sw/bin/curl", "/usr/bin/curl"])
+    if curl_bin is .Some(cb) {
+        let ver = read_first_cmd_line(cb, ["--version"]) ?? cb.clone()
+        checks.push(state.DoctorCheck {
+            name: "curl"
+            required: true
+            status: "ok"
+            detail: ver
+            hint: ""
+        })
+    } else {
+        checks.push(state.DoctorCheck {
+            name: "curl"
+            required: true
+            status: "fail"
+            detail: "curl not found on PATH"
+            hint: "Install curl to fetch store items from cache.nixos.org"
+        })
+    }
+
+    // 4. git (optional)
+    let git_bin = find_in_path_or_fallbacks("git", ["/run/current-system/sw/bin/git", "/usr/bin/git"])
+    checks.push(state.DoctorCheck {
+        name: "git"
+        required: false
+        status: if git_bin.is_some() { "ok" } else { "warn" }
+        detail: if git_bin is .Some(p) { p.clone() } else { "not found" }
+        hint: if git_bin.is_some() { "" } else { "Optional: needed for --clone and --worktree" }
+    })
+
+    // 5. xz (optional)
+    let xz_bin = find_in_path_or_fallbacks("xz", ["/run/current-system/sw/bin/xz", "/usr/bin/xz"])
+    checks.push(state.DoctorCheck {
+        name: "xz"
+        required: false
+        status: if xz_bin.is_some() { "ok" } else { "warn" }
+        detail: if xz_bin is .Some(p) { p.clone() } else { "not found" }
+        hint: if xz_bin.is_some() { "" } else { "Optional: needed for legacy .nar.xz fallback" }
+    })
+
+    // 6. systemd-run (optional)
+    let sd_run = find_in_path_or_fallbacks("systemd-run", ["/run/current-system/sw/bin/systemd-run", "/usr/bin/systemd-run"])
+    checks.push(state.DoctorCheck {
+        name: "systemd-run"
+        required: false
+        status: if sd_run.is_some() { "ok" } else { "warn" }
+        detail: if sd_run is .Some(p) { p.clone() } else { "not found" }
+        hint: if sd_run.is_some() { "" } else { "Optional: needed for [limits] cgroups v2" }
+    })
+
+    // 7. systemd-nspawn (optional)
+    let nspawn_bin = find_in_path_or_fallbacks("systemd-nspawn", ["/run/current-system/sw/bin/systemd-nspawn", "/usr/bin/systemd-nspawn"])
+    checks.push(state.DoctorCheck {
+        name: "systemd-nspawn"
+        required: false
+        status: if nspawn_bin.is_some() { "ok" } else { "warn" }
+        detail: if nspawn_bin is .Some(p) { p.clone() } else { "not found" }
+        hint: if nspawn_bin.is_some() { "" } else { "Optional: needed for mode = \"nspawn\"" }
+    })
+
+    // 8. kvm (optional)
+    let kvm_rw = linux_ns.can_rw_path("/dev/kvm")
+    let qname = match arch_opt {
+        .Ok(a) => linux_ns.qemu_bin_name_for_arch(a)
+        .Err(_) => "qemu-system-x86_64"
+    }
+    let qemu_bin = find_in_path_or_fallbacks(qname, ["/run/current-system/sw/bin/$qname", "/usr/bin/$qname"])
+    let vfs_bin = find_in_path_or_fallbacks("virtiofsd", ["/run/current-system/sw/bin/virtiofsd", "/usr/libexec/virtiofsd", "/usr/bin/virtiofsd"])
+    let kvm_ok = kvm_rw && qemu_bin.is_some() && vfs_bin.is_some()
+    let kvm_missing: Vec<str> = []
+    if !kvm_rw {
+        kvm_missing.push("/dev/kvm (rw)")
+    }
+    if qemu_bin.is_none() {
+        kvm_missing.push(qname.clone())
+    }
+    if vfs_bin.is_none() {
+        kvm_missing.push("virtiofsd")
+    }
+    checks.push(state.DoctorCheck {
+        name: "kvm"
+        required: false
+        status: if kvm_ok { "ok" } else { "warn" }
+        detail: if kvm_ok { "/dev/kvm + $qname + virtiofsd available" } else { "missing: ${std.text.join(kvm_missing, ", ")}" }
+        hint: if kvm_ok { "" } else { "Optional: needed for mode = \"vm\"" }
+    })
+
+    // 9. gui (optional)
+    let wl_disp = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
+    let has_dri = (linux_ns.stat_path_kind("/dev/dri") catch { linux_ns.Error { .. } => 0u8 }) == 1
+    let gui_ok = !wl_disp.is_empty() && has_dri
+    checks.push(state.DoctorCheck {
+        name: "gui"
+        required: false
+        status: if gui_ok { "ok" } else { "warn" }
+        detail: if gui_ok { "WAYLAND_DISPLAY=$wl_disp, /dev/dri present" } else { "Wayland display or /dev/dri unavailable" }
+        hint: if gui_ok { "" } else { "Optional: needed for --gui" }
+    })
+
+    // 10. cache.nixos.org (optional, skipped when --offline)
+    if !offline {
+        let net_ok = if curl_bin is .Some(cb) {
+            let cmd = std.sys.Command {
+                program: cb
+                args: ["-fsSI", "--max-time", "5", "https://cache.nixos.org/nix-cache-info"]
+                cwd: ""
+                env: .None
+                stdout: .Capture
+                stderr: .Capture
+                timeout_ns: 8000000000
+            }
+            let r = try std.sys.Process.run_status(cmd)
+            match r {
+                .Ok(out) => match out.status {
+                    .Code { code } => code == 0
+                    _ => false
+                }
+                .Err(_) => false
+            }
+        } else {
+            false
+        }
+        checks.push(state.DoctorCheck {
+            name: "cache.nixos.org"
+            required: false
+            status: if net_ok { "ok" } else { "warn" }
+            detail: if net_ok { "reachable" } else { "unreachable or timed out" }
+            hint: if net_ok { "" } else { "Check network connectivity or proxy settings" }
+        })
+    }
+
+    let all_required_ok = for c in checks {
+        if c.required && c.status != "ok" {
+            break false
+        }
+    } else {
+        true
+    }
+    let report = state.DoctorReport {
+        ok: all_required_ok
+        arch: arch_str
+        kernel: kernel_str
+        checks: checks
+    }
+
+    let out = ""
+    if as_json {
+        out = std.json.encode(report)
+        out.push("\n")
+    } else {
+        out.push("vsection doctor (arch=${report.arch}, kernel=${report.kernel})\n")
+        for c in report.checks {
+            let tag = if c.status == "ok" {
+                "[PASS]"
+            } else if c.status == "warn" {
+                "[WARN]"
+            } else {
+                "[FAIL]"
+            }
+            out.push("  $tag ${c.name}\t${c.detail}\n")
+            if !c.hint.is_empty() {
+                out.push("         hint: ${c.hint}\n")
+            }
+        }
+    }
+    write_stdout(out)?
+    if report.ok { 0u8 } else { 1u8 }
+}
+
+pub fn cmd_stats(
+    layout: state.Layout,
+    session_opt: Option<str>,
+    as_json: bool,
+    now: u64,
+) needs { std.sys.Fs, std.sys.Stdio, linux_ns.Linux } fails { CliError } {
+    let rec = pick_any_session(layout, session_opt)?
+    let is_live = linux_ns.is_anchor_alive(rec.anchor_pid, rec.anchor_start_ticks)
+    let sdir = state.session_dir(layout, rec.id)
+    let work_bytes = linux_ns.dir_disk_usage_bytes(std.path.join(sdir, "work")) catch { linux_ns.Error { .. } => 0u64 }
+    let upper_bytes = linux_ns.dir_disk_usage_bytes(std.path.join(sdir, "upper")) catch { linux_ns.Error { .. } => 0u64 }
+    let snapshots_bytes = linux_ns.dir_disk_usage_bytes(state.snapshots_dir(layout, rec.id)) catch { linux_ns.Error { .. } => 0u64 }
+    let total_bytes = work_bytes + upper_bytes + snapshots_bytes
+
+    let cg = if !rec.cgroup_path.is_empty() {
+        linux_ns.read_cgroup_stats(rec.cgroup_path)
+    } else {
+        linux_ns.CgroupStats {
+            memory_current_bytes: .None
+            memory_max_bytes: .None
+            pids_current: .None
+            pids_max: .None
+            cpu_usage_usec: .None
+        }
+    }
+    let rss_bytes: Option<u64> = if is_live {
+        linux_ns.read_proc_rss_bytes(rec.anchor_pid)
+    } else {
+        .None
+    }
+    let uptime_secs = if is_live && now >= rec.created_at {
+        now - rec.created_at
+    } else {
+        0u64
+    }
+    let ttl_rem = state.session_ttl_remaining(rec, now)
+
+    let stats = state.SessionStats {
+        id: rec.id.clone()
+        name: rec.name.clone()
+        mode: state.effective_mode(rec)
+        status: if is_live { "alive" } else { "stale" }
+        pid: rec.anchor_pid
+        uptime_secs: uptime_secs
+        work_bytes: work_bytes
+        upper_bytes: upper_bytes
+        snapshots_bytes: snapshots_bytes
+        total_bytes: total_bytes
+        memory_current_bytes: cg.memory_current_bytes
+        memory_max_bytes: cg.memory_max_bytes
+        pids_current: cg.pids_current
+        pids_max: cg.pids_max
+        cpu_usage_usec: cg.cpu_usage_usec
+        rss_bytes: rss_bytes
+        ttl_remaining_secs: ttl_rem
+        publish: rec.publish_specs.clone()
+    }
+
+    let out = ""
+    if as_json {
+        out = std.json.encode(stats)
+        out.push("\n")
+    } else {
+        out.push("Session:   ${stats.id} (${stats.status}, mode=${stats.mode}, pid=${stats.pid})\n")
+        out.push("Uptime:    ${stats.uptime_secs}s\n")
+        out.push("Disk:      total=${state.format_bytes(stats.total_bytes)} (work=${state.format_bytes(stats.work_bytes)}, upper=${state.format_bytes(stats.upper_bytes)}, snapshots=${state.format_bytes(stats.snapshots_bytes)})\n")
+        if stats.rss_bytes is .Some(rss) {
+            out.push("AnchorRSS: ${state.format_bytes(rss)}\n")
+        }
+        if stats.memory_current_bytes is .Some(mc) {
+            let max_s = if stats.memory_max_bytes is .Some(mm) { state.format_bytes(mm) } else { "unlimited" }
+            out.push("Memory:    ${state.format_bytes(mc)} / $max_s\n")
+        }
+        if stats.pids_current is .Some(pc) {
+            let max_s = if stats.pids_max is .Some(pm) { "$pm" } else { "unlimited" }
+            out.push("PIDs:      $pc / $max_s\n")
+        }
+        if stats.cpu_usage_usec is .Some(cu) {
+            out.push("CPU:       ${cu}us\n")
+        }
+        if stats.ttl_remaining_secs is .Some(rem) {
+            out.push("TTL left:  ${rem}s\n")
+        }
+        if !stats.publish.is_empty() {
+            out.push("Publish:   ${std.text.join(stats.publish, ", ")}\n")
+        }
+    }
+    write_stdout(out)?
+}
+
+pub fn cmd_completions(shell: str) needs { std.sys.Stdio } fails { CliError } {
+    let script = conf.render_completions(shell) catch {
+        e => fail usage_err(e.msg)
+    }
+    write_stdout(script)?
 }
