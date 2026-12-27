@@ -151,7 +151,8 @@ priv fn curl_download_to_file(
                     }
                     let retryable = store.is_retryable_curl_exit(code.to_i64()) || retryable_status
                     if retryable && attempt + 1 < store.MAX_HTTP_ATTEMPTS {
-                        let delay_ms = store.compute_backoff_ms(attempt, store.parse_retry_after_secs(headers))
+                        let jitter_ms = (std.sys.Process.pid() % 350).to_u64()
+                        let delay_ms = store.compute_backoff_ms(attempt, store.parse_retry_after_secs(headers)) + jitter_ms
                         sleep_backoff_ms(delay_ms)
                         attempt += 1
                         continue
@@ -176,7 +177,8 @@ priv fn curl_download_to_file(
         if status_opt is .Some(st) {
             if store.is_retryable_http_status(st) && attempt + 1 < store.MAX_HTTP_ATTEMPTS {
                 remove_if_present(dst_path)
-                let delay_ms = store.compute_backoff_ms(attempt, store.parse_retry_after_secs(headers))
+                let jitter_ms = (std.sys.Process.pid() % 350).to_u64()
+                let delay_ms = store.compute_backoff_ms(attempt, store.parse_retry_after_secs(headers)) + jitter_ms
                 sleep_backoff_ms(delay_ms)
                 attempt += 1
                 continue

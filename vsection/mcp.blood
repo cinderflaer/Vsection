@@ -581,7 +581,7 @@ priv fn mcp_initialize_json(requested_version: str) -> str {
     w.key("serverInfo")
     w.begin_object()
     w.field_str("name", "vsection")
-    w.field_str("version", "0.0.3")
+    w.field_str("version", "0.0.4")
     w.end_object()
     w.field_str(
         "instructions",

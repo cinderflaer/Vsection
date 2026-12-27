@@ -94,7 +94,7 @@ jobs:
           set -euo pipefail
           tag="${GITHUB_REF_NAME:-dev}"
           if [[ "$tag" != v* ]]; then
-            tag="v0.0.3"
+            tag="v0.0.4"
           fi
           archive="vsection-${tag}-linux-${ARCH}.tar.gz"
           mkdir -p dist/pkg

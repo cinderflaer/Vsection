@@ -17,12 +17,12 @@ yay -S vsection-bin
 # or: paru -S vsection-bin
 ```
 
-## Install Prebuilt Release Binary (`v0.0.3`)
+## Install Prebuilt Release Binary (`v0.0.4`)
 
 Download a SHA-256-verified tarball for `x86_64-linux` or `aarch64-linux` from [GitHub Releases](https://github.com/cinderflaer/Vsection/releases):
 
 ```sh
-ver=v0.0.3
+ver=v0.0.4
 arch=$(uname -m)   # x86_64 or aarch64
 archive="vsection-${ver}-linux-${arch}.tar.gz"
 base="https://github.com/cinderflaer/Vsection/releases/download/${ver}"
@@ -52,6 +52,18 @@ VSECTION_BIN="$PWD/target/vsection" blood test --timeout 300 --show-output
 mkdir -p "$HOME/.local/bin"
 install -m 755 target/vsection "$HOME/.local/bin/vsection"
 vsection --version
+vsection doctor
+```
+
+Enable shell completions (`bash`, `zsh`, or `fish`):
+
+```sh
+# Bash
+vsection completions bash > "$HOME/.local/share/bash-completion/completions/vsection"
+# Zsh
+vsection completions zsh > "${fpath[1]}/_vsection"
+# Fish
+vsection completions fish > "$HOME/.config/fish/completions/vsection.fish"
 ```
 
 ## Workflow 1: Zero-Config Throwaway App Testing

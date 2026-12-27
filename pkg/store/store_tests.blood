@@ -557,7 +557,7 @@ test "select_primary_output prefers out for runtime libs and bin for cli tools" 
     assert select_primary_output(empty, true) == .None
     assert select_primary_output(empty, false) == .None
 
-    assert etc_os_release().contains("VERSION_ID=\"0.0.3\"")
+    assert etc_os_release().contains("VERSION_ID=\"0.0.4\"")
 }
 
 test "retry status and curl exit classification" {

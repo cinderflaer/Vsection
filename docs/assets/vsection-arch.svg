@@ -12,7 +12,7 @@
 
   <rect x="60" y="124" width="260" height="68" rx="8" fill="#1a1718" stroke="#b8142c" stroke-width="1.2"/>
   <text x="76" y="150" fill="#f5f2eb" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700">AI Agent &amp; Host MCPs</text>
-  <text x="76" y="172" fill="#a3a3a3" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">Stays on host · 16 MCP tools</text>
+  <text x="76" y="172" fill="#a3a3a3" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">Stays on host · 20 MCP tools</text>
 
   <rect x="60" y="208" width="260" height="72" rx="8" fill="#181818" stroke="#3a7ca5" stroke-width="1.2"/>
   <text x="76" y="234" fill="#f5f2eb" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700">session/work/ (user-owned)</text>

@@ -68,12 +68,13 @@ vsection down feat-dev
 | `vsection add [-c FILE] <APP...>` | Add apps to `system.conf` and update `system.lock` |
 | `vsection remove [-c FILE] <APP...>` *(alias: `rm`)* | Remove apps from `system.conf` and update `system.lock` |
 | `vsection search [--json] [QUERY]` | Search curated app catalog |
+| `vsection outdated [-c FILE] [--json]` | Check locked apps against Hydra channel builds without editing `system.lock` |
 | `vsection update [-c FILE]` | Refresh `system.lock` from Hydra + `cache.nixos.org` |
 | `vsection lock [-c FILE]` | Sync `system.lock` from `system.conf` |
 | `vsection build [-c FILE] [--frozen]` | Build/cache FHS rootfs (`--frozen` fails on stale/missing lock) |
-| `vsection up [-c FILE] [--name NAME] [--with P] [--clone URL] [--copy PATH] [--worktree REPO [--branch BR]] [--frozen] [--no-net] [--network MODE] [--allow-host H] [--gui] [--user SPEC] [--mode ns\|nspawn\|vm] [--keep-on-fail] [--print-path]` | Spawn disposable session and print name + `work/` path |
+| `vsection up [-c FILE] [--name NAME] [--with P] [--clone URL] [--copy PATH] [--worktree REPO [--branch BR]] [--frozen] [--no-net] [--network MODE] [--allow-host H] [-p [IP:]H:G] [-e K[=V]] [--env-file F] [--ttl DUR] [--gui] [--user SPEC] [--mode ns\|nspawn\|vm] [--keep-on-fail] [--print-path]` | Spawn disposable session and print name + `work/` path |
 | `vsection enter [SESSION] [--user SPEC]` *(aliases: `login`, `shell`)* | Interactive login shell inside session |
-| `vsection exec [SESSION] [--cwd DIR] [--user SPEC] [--] <CMD...>` | Run command inside session and propagate exact exit code |
+| `vsection exec [SESSION] [--cwd DIR] [--user SPEC] [-e K[=V]] [--env-file F] [--timeout DUR] [--] <CMD...>` | Run command inside session and propagate exact exit code (`124` on timeout) |
 | `vsection path [SESSION]` | Print absolute host path to `<session>/work` |
 | `vsection diff [SESSION] [--work\|--upper\|--all] [--json]` | Inspect `work/` / `upper/` without following symlinks |
 | `vsection export [SESSION] <SRC> <DEST> [--upper] [--force]` | Copy file/dir out (`O_NOFOLLOW`) |
@@ -81,9 +82,13 @@ vsection down feat-dev
 | `vsection down [SESSION \| --all]` *(aliases: `destroy`)* | Stop anchor, kill all guest PIDs, wipe 100% of session dir |
 | `vsection snapshot [create\|ls\|rm] [SESSION] <NAME>` | Create/list/remove CoW snapshots |
 | `vsection reset [SESSION] <NAME>` | Roll back session to snapshot |
-| `vsection run [-c FILE] [--with P] [--clone URL] [--copy PATH] [--worktree REPO [--branch BR]] [--frozen] [--no-net] [--gui] [-- <CMD...>]` | One-shot `up` → `enter`/`exec` → guaranteed `down` on exit |
-| `vsection cache ls [--json] \| prune [--dry-run] \| rm <SCOPE/NAME> \| clear --yes` | Manage persistent caches and rootfs entries |
-| `vsection mcp [--stdio]` | Native Pure-Blood MCP server (**16 tools**) |
+| `vsection fork [SRC] <NEW>` | Clone live session `work/` + `upper/` + whiteouts via CoW into new session |
+| `vsection stats [SESSION] [--json]` | Live session disk, cgroup v2 memory/PIDs/CPU, and RSS telemetry |
+| `vsection doctor [--json] [--offline]` | Preflight check for userns, overlayfs, runtime tools, KVM, GUI, and cache |
+| `vsection completions <bash\|zsh\|fish>` | Print shell completions |
+| `vsection run [-c FILE] [--with P] [--clone URL] [--copy PATH] [--worktree REPO [--branch BR]] [--frozen] [--no-net] [-p [IP:]H:G] [-e K[=V]] [--env-file F] [--timeout DUR] [--gui] [-- <CMD...>]` | One-shot `up` → `enter`/`exec` → guaranteed `down` on exit |
+| `vsection cache ls [--json] \| prune [--dry-run] \| rm <SCOPE/NAME> \| clear --yes` | Manage persistent caches, rootfs entries, and idle TTL session reaping |
+| `vsection mcp [--stdio]` | Native Pure-Blood MCP server (**20 tools**) |
 
 ## Authoring `system.conf`
 

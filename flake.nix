@@ -125,7 +125,7 @@
 
           vsectionPkg = pkgs.stdenvNoCC.mkDerivation {
             pname = "vsection";
-            version = "0.0.3";
+            version = "0.0.4";
             src = self;
             nativeBuildInputs = [ bloodCc nativeClang llvm.lld ];
             dontConfigure = true;
@@ -257,7 +257,7 @@
 
           unit-tests = pkgs.stdenvNoCC.mkDerivation {
             pname = "vsection-unit-tests";
-            version = "0.0.3";
+            version = "0.0.4";
             src = self;
             nativeBuildInputs = [ h.bloodCc h.nativeClang h.llvm.lld ];
             dontConfigure = true;

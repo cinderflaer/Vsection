@@ -1,6 +1,6 @@
 # Vsection
 
-Vsection is a **100% Pure Blood `v0.0.25`** repository (`5` packages, `35` source/test `.blood` files, `41` total `.blood` files, `0` `.c`/`.h` files, `0` `std.Unsafe`).
+Vsection is a **100% Pure Blood `v0.0.25`** repository (`5` packages, `39` source/test `.blood` files, `45` total `.blood` files, `0` `.c`/`.h` files, `0` `std.Unsafe`).
 
 ## Where Everything Lives
 
@@ -11,7 +11,7 @@ Vsection is a **100% Pure Blood `v0.0.25`** repository (`5` packages, `35` sourc
 | Pure-Blood `cache.nixos.org` store client (`nixbase32`, `narinfo` + Ed25519, `hydra`, `nar`, `rootfs`; `caps: []`) | [`/pkg/store/`](/pkg/store/package.blood) |
 | Session/cache JSON state, TTL math, `/proc/stat` parser (`caps: []`) | [`/pkg/state/`](/pkg/state/package.blood) |
 | Pure-Blood glibc namespace, `overlayfs`, `pidfd`, `FICLONE`, `unlinkat` engine (`c_sources: []`) | [`/pkg/linux_ns/`](/pkg/linux_ns/package.blood) |
-| CLI driver, `store_ops.blood`, `mcp.blood` (16 tools), live rootless E2E suite | [`/vsection/`](/vsection/package.blood) |
+| CLI driver, `store_ops.blood`, `mcp.blood` (20 tools), live rootless E2E suite | [`/vsection/`](/vsection/package.blood) |
 | Self-hosting workspace config & lockfile | [`/system.conf`](/system.conf), [`/system.lock`](/system.lock) |
 | Optional Nix Blood `v0.0.25` devShell / packaging flake | [`/flake.nix`](/flake.nix) |
 | Antigravity plugin bundle | [`/agy-plugin/`](/agy-plugin/plugin.json) |
@@ -41,4 +41,4 @@ VSECTION_BIN="$PWD/target/vsection" blood test --timeout 300 --show-output
 
 ## CLI Subcommands
 
-`init | add | remove (rm) | search | update | lock | build | up | enter (login, shell) | exec | path | ls (status) | down (destroy) | run | diff | export | snapshot | reset | mcp | cache (ls, prune, rm, clear) | --version | --help`
+`init | add | remove (rm) | search | outdated | update | lock | build | up | enter (login, shell) | exec | path | ls (status) | down (destroy) | run | diff | export | snapshot | reset | fork | stats | doctor | completions | mcp | cache (ls, prune, rm, clear) | --version | --help`

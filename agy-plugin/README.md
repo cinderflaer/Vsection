@@ -4,7 +4,7 @@ Integrates [Vsection](https://github.com/cinderflaer/Vsection), a pure-Blood (`0
 
 ## What This Plugin Provides
 
-- **MCP Server (`mcp_config.json`):** Auto-registers the native Pure-Blood `vsection mcp` stdio server (**16 tools**: `vsection_up`, `vsection_exec`, `vsection_run`, `vsection_down`, `vsection_ls`, `vsection_path`, `vsection_diff`, `vsection_export`, `vsection_snapshot`, `vsection_reset`, `vsection_cache_ls`, `vsection_cache_prune`, `vsection_add`, `vsection_remove`, `vsection_search`, `vsection_update`).
+- **MCP Server (`mcp_config.json`):** Auto-registers the native Pure-Blood `vsection mcp` stdio server (**20 tools**: `vsection_up`, `vsection_exec`, `vsection_run`, `vsection_down`, `vsection_ls`, `vsection_path`, `vsection_diff`, `vsection_export`, `vsection_snapshot`, `vsection_reset`, `vsection_fork`, `vsection_stats`, `vsection_doctor`, `vsection_outdated`, `vsection_cache_ls`, `vsection_cache_prune`, `vsection_add`, `vsection_remove`, `vsection_search`, `vsection_update`).
 - **Skill (`vsection`):** Full command reference, zero-Nix `system.conf` app-list guide, `--worktree` git isolation, zero-config throwaway app-testing workflows (`--with`, `--clone`, `--copy`, `--no-net`, `--gui`), host-working-directory + guest-root patterns, and persistent cache TTL recipes.
 - **Rule (`rules/AGENTS.md`):** Guides agents to reach for `vsection` whenever a project defines `system.conf` or when testing untrusted/throwaway repos and experiments.
 

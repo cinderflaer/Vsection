@@ -4,6 +4,27 @@ This file tracks notable changes to Vsection.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.4] - 2026-12-27
+
+Feature and reliability release built on **Blood `v0.0.25`** (`121/121` unit & live rootless E2E tests, `20` native MCP tools).
+
+### Added
+
+- **Hydra/cache HTTP retry with backoff + parallel NAR downloads (`pkg/store/retry.blood`, `vsection/store_ops.blood`):** Retries transient HTTP `408`/`429`/`5xx` and curl network errors with bounded exponential backoff, per-PID jitter, and `Retry-After` support; downloads missing NAR closures in parallel batches of up to 6 concurrent `curl` workers via `std.sys.spawn_io` while preserving Ed25519 signature and SHA-256 verification.
+- **Exec & run timeouts (`--timeout <dur>`):** Enforces process-group timeouts on `vsection exec` and `vsection run` (plus `vsection_exec` and `vsection_run` MCP tools) via `pidfd_open` + `poll` (`SIGTERM` -> 250ms grace -> `SIGKILL`), exiting `124` cleanly with guaranteed teardown on `run`.
+- **Runtime environment & secret injection (`-e`/`--env`, `--env-file`, `env_passthrough`):** Injects per-run env vars, dotenv files, and host passthrough keys (`env_passthrough = [...]` in `system.conf` or `-e KEY`). Passthrough keys and `exec`/`run` overrides stay strictly in-memory without writing secret values to `session.json` (which is written with `0600` permissions).
+- **Isolated port forwarding (`-p`/`--publish`, `publish = [...]`):** Exposes guest localhost TCP ports (`[HOST_IP:]HOST_PORT:GUEST_PORT`, defaulting to `127.0.0.1`) over a Unix-socket bridge across `CLONE_NEWNET`, allowing host preview of services inside `--no-net` or `--network allowlist` sandboxes with automatic teardown on `down` and restart on `reset`.
+- **Preflight diagnostics (`vsection doctor [--json] [--offline]`):** Runs live rootless `CLONE_NEWUSER` and `userxattr` `overlayfs` probes (`pkg/linux_ns/doctor.blood`), checks `curl`, `git`, `xz`, `systemd-run`, `systemd-nspawn`, KVM/`virtiofsd`, Wayland/`/dev/dri`, and `cache.nixos.org`, and prints actionable distro-specific fix hints (including Ubuntu AppArmor userns).
+- **Shell completions (`vsection completions bash|zsh|fish`):** Generates tab completions for all subcommands, flags, curated app catalog aliases, and live session IDs (`pkg/conf/completions.blood`).
+- **Session idle TTL & instant CoW fork (`--ttl`, `ttl`, `vsection fork`):** Tracks session idle expiry (`ttl_secs` / `last_used_at`) and automatically reaps expired idle sessions during `vsection cache prune [--dry-run]` and auto-prune; `vsection fork [SRC] <NEW>` clones a live session's `work/`, `upper/`, and overlayfs whiteouts via CoW into a new independent session.
+- **Live resource telemetry & package drift (`vsection stats`, `vsection outdated`):** `vsection stats [SESSION] [--json]` reports disk usage (`work/`, `upper/`, `snapshots/`), cgroup v2 memory/PIDs/CPU stats, and anchor `VmRSS`; `vsection outdated [-c FILE] [--json]` checks locked apps against current Hydra channel builds without modifying `system.lock`.
+- **Expanded MCP server (`20` tools):** Added `vsection_doctor`, `vsection_fork`, `vsection_stats`, and `vsection_outdated`, plus `env`, `publish`, `ttl`, and `timeout` fields on `vsection_up`, `vsection_exec`, and `vsection_run`.
+
+### Changed
+
+- **Blood `v0.0.25` upgrade:** Bumped workspace toolchain, `package.lock`, `flake.nix`, CI/release workflows, root `system.conf` (now multi-arch `x86_64` + `aarch64`), and built-in `blood` starter template to Blood `v0.0.25`.
+- **AUR packaging (`packaging/aur/`):** Added `vsection-bin` `PKGBUILD` + `.SRCINFO` and automated `publish-aur` release job.
+
 ## [0.0.3] - 2026-12-26
 
 Complete rename of the project from Venesection to **Vsection** (`cinderflaer/Vsection`).
