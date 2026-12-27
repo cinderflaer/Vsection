@@ -1180,6 +1180,7 @@ pub fn stop_anchor(sock_path: str, pid: u64, start_ticks: u64) needs { Linux } f
     }
 
     if is_anchor_alive(pid, start_ticks) {
-        fail Error { code: -1, msg: "anchor pid $pid did not exit after SIGKILL" }
+        let diag = read_file_fd_text("/proc/$pid/stat") catch { Error { .. } => "unavailable" }
+        fail Error { code: -1, msg: "anchor pid $pid did not exit after SIGKILL (stat=${diag.trim()})" }
     }
 }

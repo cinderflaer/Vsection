@@ -1908,20 +1908,99 @@ test "e2e v004 doctor and completions" {
     }
 }
 
-priv fn copy_frozen_repo_conf(work_proj: str, extra_top_toml: str) -> str needs { std.sys.Fs } {
-    let raw_conf = read_file_str("system.conf")
-    let trimmed = ""
-    for line in raw_conf.lines() {
-        if line.trim() == "[setup]" {
-            break
+priv fn is_dropped_dev_root(p: str) -> bool {
+    p.contains("-clang-")
+        || p.contains("-lld-")
+        || p.contains("-git-")
+        || p.contains("-fd-")
+        || p.contains("-ripgrep-")
+        || p.contains("-curl-")
+        || p.contains("-gnutar-")
+        || p.contains("-gzip-")
+}
+
+priv fn trim_closure_to_jq(arch: conf.LockedArchClosure) -> conf.LockedArchClosure {
+    let roots: Vec<str> = []
+    for r in arch.root_packages {
+        if !is_dropped_dev_root(r) {
+            roots.push(r.clone())
         }
-        trimmed.push(line)
-        trimmed.push("\n")
     }
+    let by_path: Map<str, conf.LockedStoreItem> = Map.new()
+    for it in arch.items {
+        by_path.insert(it.path.clone(), it.clone())
+    }
+    let seen: Set<str> = Set.new()
+    let queue: Vec<str> = []
+    for r in roots {
+        if seen.insert(r.clone()) {
+            queue.push(r.clone())
+        }
+    }
+    let qi: u64 = 0
+    while qi < queue.len() {
+        let cur = queue[qi].clone()
+        qi += 1
+        if by_path.get_view(cur) is .Some(item) {
+            for rbase in item.references {
+                let full = "/nix/store/$rbase"
+                if seen.insert(full.clone()) {
+                    queue.push(full)
+                }
+            }
+        }
+    }
+    let kept: Vec<conf.LockedStoreItem> = []
+    for it in arch.items {
+        if seen.contains(it.path) {
+            kept.push(it.clone())
+        }
+    }
+    conf.LockedArchClosure {
+        root_packages: roots
+        bash_path: arch.bash_path.clone()
+        coreutils_path: arch.coreutils_path.clone()
+        glibc_path: arch.glibc_path.clone()
+        cacert_path: arch.cacert_path.clone()
+        tzdata_path: arch.tzdata_path.clone()
+        items: kept
+    }
+}
+
+priv fn copy_frozen_repo_conf(work_proj: str, extra_top_toml: str) -> str needs { std.sys.Fs } {
+    let raw_lock = read_file_str("system.lock")
+    let lock = conf.decode_system_lock(raw_lock) catch {
+        e => {
+            assert false
+            conf.SystemLock {
+                version: conf.LOCKFILE_VERSION
+                channel: "26.05"
+                apps: ["jq"]
+                x86_64_linux: .None
+                aarch64_linux: .None
+            }
+        }
+    }
+    let min_x64: Option<conf.LockedArchClosure> = match lock.x86_64_linux {
+        .Some(c) => .Some(trim_closure_to_jq(c))
+        .None => .None
+    }
+    let min_arm64: Option<conf.LockedArchClosure> = match lock.aarch64_linux {
+        .Some(c) => .Some(trim_closure_to_jq(c))
+        .None => .None
+    }
+    let min_lock = conf.SystemLock {
+        version: lock.version
+        channel: lock.channel.clone()
+        apps: ["jq"]
+        x86_64_linux: min_x64
+        aarch64_linux: min_arm64
+    }
+    let conf_txt = "name = \"v004test\"\nchannel = \"${lock.channel}\"\n${extra_top_toml}apps = [\"jq\"]\n"
     let conf_path = std.path.join(work_proj, "system.conf")
     let lock_path = std.path.join(work_proj, "system.lock")
-    write_file_str(conf_path, "$extra_top_toml$trimmed")
-    write_file_str(lock_path, read_file_str("system.lock"))
+    write_file_str(conf_path, conf_txt)
+    write_file_str(lock_path, conf.encode_system_lock(min_lock))
     conf_path
 }
 
