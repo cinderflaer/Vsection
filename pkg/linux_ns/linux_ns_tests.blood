@@ -1541,7 +1541,8 @@ test "canonicalize_existing_path resolves symlinked directory and nested child" 
 
 test "join_and_exec_with_timeout handles normal exit and kills hung command" {
     provide { Linux } {
-        let bin_dir = if stat_path_kind("/run/current-system/sw/bin")? == 1 {
+        let has_nixos_bin = stat_path_kind("/run/current-system/sw/bin")? == 1
+        let bin_dir = if has_nixos_bin {
             "/run/current-system/sw/bin"
         } else if stat_path_kind("/usr/bin")? == 1 {
             "/usr/bin"
@@ -1570,6 +1571,37 @@ test "join_and_exec_with_timeout handles normal exit and kills hung command" {
         let work_dir = std.path.join(session_dir, "work")
         mkdir_p(work_dir, 0o755)?
 
+        let mounts: Vec<BindMount> = [
+            BindMount {
+                host_path: bin_dir
+                guest_path: "/bin"
+                read_only: true
+            },
+        ]
+        if !has_nixos_bin {
+            if stat_path_kind("/usr")? == 1 {
+                mounts.push(BindMount {
+                    host_path: "/usr"
+                    guest_path: "/usr"
+                    read_only: true
+                })
+            }
+            if stat_path_kind("/lib")? == 1 {
+                mounts.push(BindMount {
+                    host_path: "/lib"
+                    guest_path: "/lib"
+                    read_only: true
+                })
+            }
+            if stat_path_kind("/lib64")? == 1 {
+                mounts.push(BindMount {
+                    host_path: "/lib64"
+                    guest_path: "/lib64"
+                    read_only: true
+                })
+            }
+        }
+
         let cfg = AnchorConfig {
             session_dir: session_dir.clone()
             rootfs_path: rootfs
@@ -1581,13 +1613,7 @@ test "join_and_exec_with_timeout handles normal exit and kills hung command" {
             gui: false
             wayland_host_sock: .None
             caches: []
-            mounts: [
-                BindMount {
-                    host_path: bin_dir
-                    guest_path: "/bin"
-                    read_only: true
-                },
-            ]
+            mounts: mounts
             user_name: "root"
             user_uid: 0
             user_gid: 0

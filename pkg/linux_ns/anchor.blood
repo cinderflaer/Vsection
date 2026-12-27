@@ -1096,15 +1096,34 @@ priv fn wait_exit_adaptive(pid: u64, start_ticks: u64, max_ms: u64) -> bool need
 }
 
 priv fn wait_pidfd_exit(pidfd: i32, timeout_ms: i32) -> bool needs { Linux } {
+    let deadline_ms = monotonic_now_ms() + timeout_ms.to_i64()
     let pfd = Vec.filled<u8>(8, 0u8)
-    put_i32_le(mut pfd, 0, pidfd)
-    put_i16_le(mut pfd, 4, POLLIN)
-    put_i16_le(mut pfd, 6, 0)
-    let ready = try Linux.poll(mut pfd, std.ffi.CNfds.from_u64(1), timeout_ms)
-    match ready {
-        .Ok(n) => n > 0
-        .Err(_) => false
+    while true {
+        let now_ms = monotonic_now_ms()
+        if now_ms >= deadline_ms {
+            return false
+        }
+        let rem_ms = (deadline_ms - now_ms).to_i32()
+        put_i32_le(mut pfd, 0, pidfd)
+        put_i16_le(mut pfd, 4, POLLIN)
+        put_i16_le(mut pfd, 6, 0)
+        let ready = try Linux.poll(mut pfd, std.ffi.CNfds.from_u64(1), rem_ms)
+        match ready {
+            .Ok(n) => {
+                if n > 0 {
+                    return true
+                }
+                return false
+            }
+            .Err(e) => {
+                if e.code == std.os.EINTR {
+                    continue
+                }
+                return false
+            }
+        }
     }
+    false
 }
 
 pub fn stop_anchor(sock_path: str, pid: u64, start_ticks: u64) needs { Linux } fails { Error } {
@@ -1131,7 +1150,7 @@ pub fn stop_anchor(sock_path: str, pid: u64, start_ticks: u64) needs { Linux } f
 
     if pidfd >= 0 {
         let _ = wait_pidfd_exit(pidfd, 5000)
-        if !is_anchor_alive(pid, start_ticks) {
+        if !is_anchor_alive(pid, start_ticks) || wait_exit_adaptive(pid, start_ticks, 500) {
             return
         }
     } else if wait_exit_adaptive(pid, start_ticks, 5000) {
@@ -1153,7 +1172,7 @@ pub fn stop_anchor(sock_path: str, pid: u64, start_ticks: u64) needs { Linux } f
 
     if pidfd >= 0 {
         let _ = wait_pidfd_exit(pidfd, 5000)
-        if !is_anchor_alive(pid, start_ticks) {
+        if !is_anchor_alive(pid, start_ticks) || wait_exit_adaptive(pid, start_ticks, 5000) {
             return
         }
     } else if wait_exit_adaptive(pid, start_ticks, 5000) {

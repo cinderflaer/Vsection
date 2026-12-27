@@ -467,7 +467,7 @@ pub fn stop_process_by_pid_ticks(pid: u64, start_ticks: u64) needs { Linux } fai
 
     if pidfd >= 0 {
         let _ = wait_pidfd_exit(pidfd, 5000)
-        if !is_anchor_alive(pid, start_ticks) {
+        if !is_anchor_alive(pid, start_ticks) || wait_exit_adaptive(pid, start_ticks, 500) {
             reap_child_quiet(pid.to_i32())
             return
         }
@@ -491,7 +491,7 @@ pub fn stop_process_by_pid_ticks(pid: u64, start_ticks: u64) needs { Linux } fai
 
     if pidfd >= 0 {
         let _ = wait_pidfd_exit(pidfd, 5000)
-        if !is_anchor_alive(pid, start_ticks) {
+        if !is_anchor_alive(pid, start_ticks) || wait_exit_adaptive(pid, start_ticks, 5000) {
             reap_child_quiet(pid.to_i32())
             return
         }
