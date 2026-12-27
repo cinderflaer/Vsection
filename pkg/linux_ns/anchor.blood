@@ -554,12 +554,29 @@ priv fn anchor_pid1_setup(session_dir: str, cfg: AnchorConfig) needs { Linux } f
         bind_mount_impl("/etc/resolv.conf", resolv_dst, false, true)?
     }
 
+    // Loopback `lo` is needed inside isolated CLONE_NEWNET for allowlist proxy or port forwarding.
+    if !cfg.proxy_sock_host.is_empty() || (!cfg.network && !cfg.port_forwards.is_empty()) {
+        bring_up_loopback()?
+    }
+
     // Allowlist proxy mode keeps guest in CLONE_NEWNET with only `lo` and the proxy socket.
     if !cfg.proxy_sock_host.is_empty() {
-        bring_up_loopback()?
         let proxy_dst = std.path.join(merged, "run/vsection-proxy.sock")
         touch_file(proxy_dst)?
         bind_mount_impl(cfg.proxy_sock_host, proxy_dst, false, false)?
+    }
+
+    // Isolated port forwarding shares `<session_dir>/port_socks` at `/run/vsection-ports` (after `/run` tmpfs).
+    if !cfg.port_forwards.is_empty() {
+        let host_port_socks = std.path.join(session_dir, "port_socks")
+        mkdir_rel(session_dir, "port_socks", 0o700)?
+        provide { std.mem.Arena } {
+            let cdir = cstr_or_err(host_port_socks)?
+            let _ = Linux.chmod(cdir, 0o700) catch { std.os.Errno { .. } => 0i32 }
+        }
+        let guest_port_socks = std.path.join(merged, "run/vsection-ports")
+        mkdir_rel(merged, "run/vsection-ports", 0o700)?
+        bind_mount_impl(host_port_socks, guest_port_socks, false, false)?
     }
 
     // Mount /proc before pivot_root so unprivileged fs_fully_visible(proc) sees parent /proc.
@@ -814,6 +831,17 @@ priv fn run_anchor_main_inner(session_dir: str, config: AnchorConfig, ready_fd: 
                     close_quiet(sock_fd)
                     Linux.exit_raw(1)
                 }
+            }
+        }
+        for pf in config.port_forwards {
+            let pf_res = try spawn_guest_port_listener(pf.sock_name, pf.guest_port, [sock_fd, proxy_tcp_fd, inner_fds[1]])
+            if pf_res is .Err(err) {
+                let err_msg = err.msg
+                let _ = try_write_all_fd(inner_fds[1], std.bytes.of_str("ERR:$err_msg"))
+                close_quiet(inner_fds[1])
+                close_quiet(proxy_tcp_fd)
+                close_quiet(sock_fd)
+                Linux.exit_raw(1)
             }
         }
         let _ = try_write_all_fd(inner_fds[1], std.bytes.of_str("OK"))

@@ -80,8 +80,11 @@ pub const PAR_EXPAND_MAX_DIRS: u64 = 8
 
 pub const PR_SET_PDEATHSIG: i32 = 1
 pub const WNOHANG: i32 = 1
+pub const SIGINT: i32 = 2
 pub const SIGKILL: i32 = 9
 pub const SIGTERM: i32 = 15
+pub const CLOCK_MONOTONIC: i32 = 1
+pub const ENOSYS_ERRNO: i32 = 38
 pub const F_SETFD: i32 = 2
 pub const FD_CLOEXEC: i32 = 1
 pub const LOCK_EX: i32 = 2
@@ -122,6 +125,9 @@ pub shareable extern service Linux {
     fn kill(pid: i32, sig: i32) -> i32 fails { std.os.Errno } = "kill"
     fn prctl(option: i32, arg2: std.ffi.CULong, arg3: std.ffi.CULong, arg4: std.ffi.CULong, arg5: std.ffi.CULong) -> i32 fails { std.os.Errno } = "prctl"
     fn setsid() -> i32 fails { std.os.Errno } = "setsid"
+    fn setpgid(pid: i32, pgid: i32) -> i32 fails { std.os.Errno } = "setpgid"
+    fn clock_gettime(clk_id: i32, @ptr mut tp: [u8]) -> i32 fails { std.os.Errno } = "clock_gettime"
+    fn nanosleep(@ptr req: [u8], rem: Option<std.ffi.MutPtr<u8>>) -> i32 fails { std.os.Errno } = "nanosleep"
     fn exit_raw(status: i32) = "_exit"
     fn open(path: std.ffi.CStr, flags: i32, mode: u32) -> i32 fails { std.os.Errno } = "open"
     fn openat(dirfd: i32, path: std.ffi.CStr, flags: i32, mode: u32) -> i32 fails { std.os.Errno } = "openat"
@@ -595,4 +601,25 @@ priv fn waitpid_blocking(pid: i32) -> i32 needs { Linux } fails { Error } {
         }
     }
     0
+}
+
+priv fn monotonic_now_ms() -> i64 needs { Linux } {
+    let ts = Vec.filled<u8>(16, 0u8)
+    let res = try Linux.clock_gettime(CLOCK_MONOTONIC, mut ts)
+    if res.is_err() {
+        return 0
+    }
+    let sec = read_i64_le(ts, 0)
+    let nsec = read_i64_le(ts, 8)
+    sec * 1000 + (nsec / 1000000)
+}
+
+priv fn sleep_ms(ms: i64) needs { Linux } {
+    if ms <= 0 {
+        return
+    }
+    let req = Vec.filled<u8>(16, 0u8)
+    put_i64_le(mut req, 0, ms / 1000)
+    put_i64_le(mut req, 8, (ms % 1000) * 1000000)
+    let _ = Linux.nanosleep(req, .None) catch { std.os.Errno { .. } => 0i32 }
 }

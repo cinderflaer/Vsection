@@ -12,6 +12,14 @@ pub struct BindMount {
     pub read_only: bool
 }
 
+@derive(std.Eq, std.Show, std.Json)
+pub struct PortForwardSpec {
+    pub host_ip: str
+    pub host_port: u16
+    pub guest_port: u16
+    pub sock_name: str
+}
+
 @derive(std.Json)
 pub struct AnchorConfig {
     pub session_dir: str
@@ -35,6 +43,8 @@ pub struct AnchorConfig {
     pub proxy_sock_host: str
     @std.Json(omit_empty)
     pub store_host_dir: str
+    @std.Json(omit_empty)
+    pub port_forwards: Vec<PortForwardSpec>
 }
 
 @derive(Copy)
