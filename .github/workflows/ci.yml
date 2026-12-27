@@ -109,12 +109,12 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             clang lld git curl bsdutils ca-certificates
 
-      - name: Install Blood 0.0.24 (SHA-256 verified)
+      - name: Install Blood 0.0.25 (SHA-256 verified)
         run: |
           set -eu
-          ver="0.0.24"
+          ver="0.0.25"
           archive="blood-${ver}-linux-x86_64.tar.gz"
-          expected_sha="e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94"
+          expected_sha="0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84"
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
           curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${ver}/${archive}" -o "$tmp/$archive"
@@ -188,12 +188,12 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             clang lld git curl xz-utils bsdutils ca-certificates
 
-      - name: Install Blood 0.0.24 (SHA-256 verified)
+      - name: Install Blood 0.0.25 (SHA-256 verified)
         run: |
           set -eu
-          ver="0.0.24"
+          ver="0.0.25"
           archive="blood-${ver}-linux-x86_64.tar.gz"
-          expected_sha="e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94"
+          expected_sha="0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84"
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
           curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${ver}/${archive}" -o "$tmp/$archive"
