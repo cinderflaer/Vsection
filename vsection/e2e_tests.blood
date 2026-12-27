@@ -144,6 +144,10 @@ test "guest env sanitization removes host BASH_ENV and applies custom env" {
             helper_start_ticks: []
             vm_qmp_sock: ""
             worktree_repo: ""
+            ttl_secs: .None
+            last_used_at: .None
+            publish_specs: []
+            env_passthrough: []
         }
         let env = build_guest_env(rec, conf.default_root_user())
         assert env.contains("HOME=/root")

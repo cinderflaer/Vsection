@@ -1281,3 +1281,14 @@ pub fn cmd_search(query: str, as_json: bool) needs { std.sys.Stdio } fails { Cli
     }
     write_stdout(out)?
 }
+
+pub fn cmd_outdated(
+    layout: state.Layout,
+    conf_path: str,
+    as_json: bool,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, linux_ns.Linux } fails { CliError } {
+    let _ = layout
+    let _ = conf_path
+    let _ = as_json
+    fail cli_err("outdated not implemented")
+}

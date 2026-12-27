@@ -1270,6 +1270,10 @@ pub fn create_session(
             helper_start_ticks: []
             vm_qmp_sock: ""
             worktree_repo: worktree_repo.clone()
+            ttl_secs: .None
+            last_used_at: .None
+            publish_specs: []
+            env_passthrough: []
         }
         let guest_env = build_guest_env(rec, user_spec)
         let nspawn_spec = linux_ns.NspawnSpec {
@@ -1447,6 +1451,10 @@ pub fn create_session(
             helper_start_ticks: helper_ticks
             vm_qmp_sock: qmp_sock
             worktree_repo: worktree_repo
+            ttl_secs: .None
+            last_used_at: .None
+            publish_specs: []
+            env_passthrough: []
         }
         write_str_atomic(state.session_json_path(layout, session_id), state.encode_session(rec)) catch {
             e => {
@@ -1507,6 +1515,7 @@ pub fn create_session(
         replay_whiteouts: []
         proxy_sock_host: proxy_sock_host
         store_host_dir: store_host_dir
+        port_forwards: []
     }
 
     let cg_limits = linux_ns.CgroupLimits {
@@ -1585,6 +1594,10 @@ pub fn create_session(
         helper_start_ticks: []
         vm_qmp_sock: ""
         worktree_repo: worktree_repo
+        ttl_secs: .None
+        last_used_at: .None
+        publish_specs: []
+        env_passthrough: []
     }
     write_str_atomic(state.session_json_path(layout, session_id), state.encode_session(rec)) catch {
         e => {
@@ -2136,6 +2149,10 @@ pub fn cmd_run(
             helper_start_ticks: []
             vm_qmp_sock: ""
             worktree_repo: worktree_repo.clone()
+            ttl_secs: .None
+            last_used_at: .None
+            publish_specs: []
+            env_passthrough: []
         }
         let run_cmd: Vec<str> = if opts.cmd.is_empty() {
             [cfg.shell.clone(), "-l"]
@@ -2665,6 +2682,10 @@ pub fn cmd_reset(
         helper_start_ticks: rec.helper_start_ticks.clone()
         vm_qmp_sock: rec.vm_qmp_sock.clone()
         worktree_repo: rec.worktree_repo.clone()
+        ttl_secs: rec.ttl_secs
+        last_used_at: rec.last_used_at
+        publish_specs: rec.publish_specs.clone()
+        env_passthrough: rec.env_passthrough.clone()
     }
     write_str_atomic(state.session_json_path(layout, rec.id), state.encode_session(new_rec)) catch {
         e => {
