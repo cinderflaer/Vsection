@@ -39,15 +39,22 @@ pub fn store_basename(store_path: str) -> str fails { CliError } {
     store_path[11..store_path.len()].clone()
 }
 
-priv fn curl_download_to_file(
+priv fn sleep_backoff_ms(ms: u64) needs { linux_ns.Linux } {
+    let rem = ms
+    while rem > 0 {
+        let step_ms = if rem > 500 { 500u64 } else { rem }
+        let _ = linux_ns.Linux.usleep((step_ms * 1000).to_u32())
+        rem -= step_ms
+    }
+}
+
+priv fn build_curl_args(
     url: str,
     dst_path: str,
+    hdr_path: str,
     accept_json: bool,
     max_bytes: u64,
-) -> Option<u32> needs { std.sys.Process } fails { CliError } {
-    if !url.starts_with("https://") {
-        fail cli_err("refusing non-HTTPS URL: '$url'")
-    }
+) -> Vec<str> {
     let args: Vec<str> = [
         "-sSL",
         "--proto",
@@ -56,10 +63,6 @@ priv fn curl_download_to_file(
         "=https",
         "--max-time",
         "120",
-        "--retry",
-        "2",
-        "--retry-delay",
-        "1",
     ]
     if max_bytes > 0 {
         args.push("--max-filesize")
@@ -69,46 +72,123 @@ priv fn curl_download_to_file(
         args.push("-H")
         args.push("Accept: application/json")
     }
+    args.push("-D")
+    args.push(hdr_path.clone())
     args.push("-o")
     args.push(dst_path.clone())
     args.push("-w")
     args.push("%{http_code}")
     args.push("--")
     args.push(url.clone())
-    let cmd = std.sys.Command {
-        program: "curl"
-        args: args
-        cwd: ""
-        env: .None
-        stdout: .Capture
-        stderr: .Capture
-        timeout_ns: 0
+    args
+}
+
+priv fn extract_http_status(headers: str, stdout_text: str) -> Option<u64> {
+    if store.parse_http_status_from_headers(headers) is .Some(st) {
+        return .Some(st)
     }
-    let out = std.sys.Process.run_status(cmd) catch {
-        e => fail cli_err("failed to execute 'curl': ${e.kind}")
-    }
-    match out.status {
-        .Code { code } => {
-            if code != 0 {
-                let err_txt = out.stderr.trim()
-                if err_txt.is_empty() {
-                    fail cli_err("curl failed downloading '$url' (exit $code)")
-                }
-                fail cli_err("curl failed downloading '$url' (exit $code): $err_txt")
-            }
-        }
-        .Signal { number } => fail cli_err("curl killed by signal $number downloading '$url'")
-        .Unknown => fail cli_err("curl exited with unknown status downloading '$url'")
-    }
-    let status_s = out.stdout.trim()
-    let status_u = std.num.parse_u64(status_s) catch {
+    let status_s = stdout_text.trim()
+    let parsed = std.num.parse_u64(status_s) catch {
         std.Malformed => return .None
         std.Overflow => return .None
     }
-    .Some(status_u.to_u32())
+    if parsed >= 100 && parsed <= 599 {
+        return .Some(parsed)
+    }
+    .None
 }
 
-priv fn curl_fetch_text(url: str, cache_dir: str, label: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+priv fn read_and_remove_headers(hdr_path: str) -> str needs { std.sys.Fs } {
+    let text_opt: Option<str> = try std.sys.Fs.read_text(hdr_path)
+    remove_if_present(hdr_path)
+    text_opt ?? ""
+}
+
+priv fn curl_download_to_file(
+    url: str,
+    dst_path: str,
+    accept_json: bool,
+    max_bytes: u64,
+) -> Option<u32> needs { std.sys.Fs, std.sys.Process, linux_ns.Linux } fails { CliError } {
+    if !url.starts_with("https://") {
+        fail cli_err("refusing non-HTTPS URL: '$url'")
+    }
+    let hdr_path = "$dst_path.hdr"
+    defer remove_if_present(hdr_path)
+
+    let attempt: u64 = 0
+    while attempt < store.MAX_HTTP_ATTEMPTS {
+        remove_if_present(hdr_path)
+        remove_if_present(dst_path)
+
+        let args = build_curl_args(url, dst_path, hdr_path, accept_json, max_bytes)
+        let cmd = std.sys.Command {
+            program: "curl"
+            args: args
+            cwd: ""
+            env: .None
+            stdout: .Capture
+            stderr: .Capture
+            timeout_ns: 0
+        }
+        let out = std.sys.Process.run_status(cmd) catch {
+            e => {
+                remove_if_present(hdr_path)
+                remove_if_present(dst_path)
+                fail cli_err("failed to execute 'curl': ${e.kind}")
+            }
+        }
+        let headers = read_and_remove_headers(hdr_path)
+        let status_opt = extract_http_status(headers, out.stdout)
+
+        match out.status {
+            .Code { code } => {
+                if code != 0 {
+                    remove_if_present(dst_path)
+                    let retryable_status = match status_opt {
+                        .Some(st) => store.is_retryable_http_status(st)
+                        .None => false
+                    }
+                    let retryable = store.is_retryable_curl_exit(code.to_i64()) || retryable_status
+                    if retryable && attempt + 1 < store.MAX_HTTP_ATTEMPTS {
+                        let delay_ms = store.compute_backoff_ms(attempt, store.parse_retry_after_secs(headers))
+                        sleep_backoff_ms(delay_ms)
+                        attempt += 1
+                        continue
+                    }
+                    let err_txt = out.stderr.trim()
+                    if err_txt.is_empty() {
+                        fail cli_err("curl failed downloading '$url' (exit $code)")
+                    }
+                    fail cli_err("curl failed downloading '$url' (exit $code): $err_txt")
+                }
+            }
+            .Signal { number } => {
+                remove_if_present(dst_path)
+                fail cli_err("curl killed by signal $number downloading '$url'")
+            }
+            .Unknown => {
+                remove_if_present(dst_path)
+                fail cli_err("curl exited with unknown status downloading '$url'")
+            }
+        }
+
+        if status_opt is .Some(st) {
+            if store.is_retryable_http_status(st) && attempt + 1 < store.MAX_HTTP_ATTEMPTS {
+                remove_if_present(dst_path)
+                let delay_ms = store.compute_backoff_ms(attempt, store.parse_retry_after_secs(headers))
+                sleep_backoff_ms(delay_ms)
+                attempt += 1
+                continue
+            }
+            return .Some(st.to_u32())
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn curl_fetch_text(url: str, cache_dir: str, label: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, linux_ns.Linux } fails { CliError } {
     std.sys.Fs.make_dir_all(cache_dir) catch {
         e => fail cli_err("failed to create cache dir '$cache_dir': ${e.kind}")
     }
@@ -153,7 +233,7 @@ priv fn fetch_hydra_outputs(
     system: str,
     now: u64,
     force_refresh: bool,
-) -> store.HydraOutputs needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+) -> store.HydraOutputs needs { std.sys.Fs, std.sys.Process, linux_ns.Linux } fails { CliError } {
     let hdir = state.hydra_cache_dir(layout, channel, system)
     let cpath = state.hydra_cache_path(layout, channel, system, attr)
 
@@ -195,7 +275,7 @@ priv fn fetch_hydra_outputs(
 priv fn fetch_verified_narinfo(
     layout: state.Layout,
     hash: str,
-) -> store.NarInfo needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+) -> store.NarInfo needs { std.sys.Fs, std.sys.Process, linux_ns.Linux } fails { CliError } {
     let ndir = state.narinfo_cache_dir(layout)
     let cpath = state.narinfo_cache_path(layout, hash)
 
@@ -308,7 +388,7 @@ pub fn resolve_system_lock(
     now: u64,
     force_refresh: bool,
     existing_lock: Option<conf.SystemLock>,
-) -> conf.SystemLock needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+) -> conf.SystemLock needs { std.sys.Fs, std.sys.Process, linux_ns.Linux } fails { CliError } {
     let root_packages: Vec<str> = []
     let bash_path = ""
     let coreutils_path = ""
@@ -620,6 +700,262 @@ priv fn cleanup_tmp_item(path: str) needs { linux_ns.Linux } {
     }
 }
 
+@derive(Copy)
+priv struct BatchRange {
+    pub start: u64
+    pub end: u64
+}
+
+priv fn compute_parallel_batches(total: u64, batch_size: u64) -> Vec<BatchRange> {
+    let out: Vec<BatchRange> = []
+    if total == 0 {
+        return out
+    }
+    let step = if batch_size == 0 { 1u64 } else { batch_size }
+    let pos: u64 = 0
+    while pos < total {
+        let next = pos + step
+        let end = if next > total { total } else { next }
+        out.push(BatchRange { start: pos, end: end })
+        pos = end
+    }
+    out
+}
+
+priv struct RemoteNarTask {
+    item: conf.LockedStoreItem
+    base: str
+    dst: str
+    dl_tmp: str
+    hdr_tmp: str
+    dl_url: str
+}
+
+priv struct PendingNarDownload {
+    task_idx: u64
+    dl_tmp: str
+    hdr_tmp: str
+    dl_url: str
+    child: std.sys.IoChild
+}
+
+priv fn finalize_store_tmp(tmp_dst: str, dst: str) needs { std.sys.Fs, linux_ns.Linux } fails { CliError } {
+    let ren_res = try linux_ns.rename_path(tmp_dst, dst)
+    if ren_res is .Err(e) {
+        let raced_kind = linux_ns.stat_path_kind(dst) catch { linux_ns.Error { .. } => 0u8 }
+        cleanup_tmp_item(tmp_dst)
+        remove_if_present(tmp_dst)
+        if raced_kind == 0 {
+            fail cli_err("failed finalizing store path '$dst': ${e.msg}")
+        }
+    }
+}
+
+priv fn verify_and_unpack_nar(
+    sdir: str,
+    pid: u32,
+    task: RemoteNarTask,
+) needs { std.sys.Fs, std.sys.Process, linux_ns.Linux } fails { CliError } {
+    let tmp_dst = std.path.join(sdir, ".tmp-${task.base}-$pid")
+    let tmp_kind = linux_ns.stat_path_kind(tmp_dst) catch { linux_ns.Error { .. } => 0u8 }
+    if tmp_kind == 1 {
+        cleanup_tmp_item(tmp_dst)
+    } else if tmp_kind != 0 {
+        remove_if_present(tmp_dst)
+    }
+
+    let compressed_bytes = std.sys.Fs.read(task.dl_tmp) catch {
+        e => {
+            remove_if_present(task.dl_tmp)
+            fail cli_err("failed reading downloaded NAR '${task.dl_tmp}': ${e.kind}")
+        }
+    }
+    if compressed_bytes.len() != task.item.file_size {
+        remove_if_present(task.dl_tmp)
+        fail cli_err("downloaded NAR size mismatch for '${task.item.path}' (got ${compressed_bytes.len()}, expected ${task.item.file_size})")
+    }
+    let hash_res = try verify_sha256_matches(compressed_bytes.view_of(), task.item.file_hash, "compressed NAR ${task.item.path}")
+    if hash_res is .Err(e) {
+        remove_if_present(task.dl_tmp)
+        fail e
+    }
+
+    let nar_bytes = decompress_nar_file(task.item, task.dl_tmp, compressed_bytes.view_of()) catch {
+        e => {
+            remove_if_present(task.dl_tmp)
+            fail e
+        }
+    }
+    remove_if_present(task.dl_tmp)
+
+    if nar_bytes.len() != task.item.nar_size {
+        fail cli_err("NAR size mismatch for '${task.item.path}' (got ${nar_bytes.len()}, expected ${task.item.nar_size})")
+    }
+    verify_sha256_matches(nar_bytes.view_of(), task.item.nar_hash, "NAR ${task.item.path}")?
+
+    let entries = store.parse_nar(nar_bytes.view_of()) catch {
+        e => fail cli_err("invalid NAR archive for '${task.item.path}': ${e.msg}")
+    }
+    unpack_nar_into(nar_bytes.view_of(), entries, tmp_dst) catch {
+        e => {
+            cleanup_tmp_item(tmp_dst)
+            remove_if_present(tmp_dst)
+            fail e
+        }
+    }
+    finalize_store_tmp(tmp_dst, task.dst)?
+}
+
+priv fn cleanup_batch_files(tasks: Vec<RemoteNarTask>, start: u64, end: u64) needs { std.sys.Fs } {
+    for i in start..end {
+        remove_if_present(tasks[i].dl_tmp)
+        remove_if_present(tasks[i].hdr_tmp)
+    }
+}
+
+priv fn download_nar_batch_parallel(
+    tasks: Vec<RemoteNarTask>,
+    start: u64,
+    end: u64,
+) needs { std.sys.Fs, std.sys.Process, linux_ns.Linux } fails { CliError } {
+    let pending = Vec.new_linear<PendingNarDownload>()
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Capture
+        stderr: .Capture
+        own_group: false
+        reset_sigpipe: true
+        detached: false
+    }
+
+    for i in start..end {
+        let t = tasks[i]
+        if !t.dl_url.starts_with("https://") {
+            Vec.drain_with(move pending) { move p =>
+                p.child.abort()
+            }
+            cleanup_batch_files(tasks, start, end)
+            fail cli_err("refusing non-HTTPS URL: '${t.dl_url}'")
+        }
+        remove_if_present(t.dl_tmp)
+        remove_if_present(t.hdr_tmp)
+        let args = build_curl_args(t.dl_url, t.dl_tmp, t.hdr_tmp, false, t.item.file_size)
+        let cmd = std.sys.Command {
+            program: "curl"
+            args: args
+            cwd: ""
+            env: .None
+            stdout: .Capture
+            stderr: .Capture
+            timeout_ns: 0
+        }
+        let child_res = try std.sys.spawn_io(cmd, spawn_opts)
+        match child_res {
+            .Ok(child) => {
+                Vec.push_linear(mut pending, PendingNarDownload {
+                    task_idx: i
+                    dl_tmp: t.dl_tmp.clone()
+                    hdr_tmp: t.hdr_tmp.clone()
+                    dl_url: t.dl_url.clone()
+                    child: move child
+                })
+            }
+            .Err(e) => {
+                Vec.drain_with(move pending) { move p =>
+                    p.child.abort()
+                }
+                cleanup_batch_files(tasks, start, end)
+                fail cli_err("failed to spawn 'curl' for '${t.dl_url}': ${e.kind}")
+            }
+        }
+    }
+
+    let retry_indices: Vec<u64> = []
+    let fatal_err: Option<CliError> = .None
+
+    Vec.drain_with(move pending) { move p =>
+        let out_res = try p.child.close()
+        let headers = read_and_remove_headers(p.hdr_tmp)
+        match out_res {
+            .Err(e) => {
+                remove_if_present(p.dl_tmp)
+                if fatal_err.is_none() {
+                    fatal_err = .Some(cli_err("failed waiting for 'curl' downloading '${p.dl_url}': ${e.kind}"))
+                }
+            }
+            .Ok(out) => {
+                let status_opt = extract_http_status(headers, out.stdout)
+                match out.status {
+                    .Code { code } => {
+                        if code != 0 {
+                            remove_if_present(p.dl_tmp)
+                            let retryable_status = match status_opt {
+                                .Some(st) => store.is_retryable_http_status(st)
+                                .None => false
+                            }
+                            if store.is_retryable_curl_exit(code.to_i64()) || retryable_status {
+                                retry_indices.push(p.task_idx)
+                            } else if fatal_err.is_none() {
+                                let err_txt = out.stderr.trim()
+                                let msg = if err_txt.is_empty() {
+                                    "curl failed downloading '${p.dl_url}' (exit $code)"
+                                } else {
+                                    "curl failed downloading '${p.dl_url}' (exit $code): $err_txt"
+                                }
+                                fatal_err = .Some(cli_err(msg))
+                            }
+                        } else {
+                            let status = status_opt ?? 0u64
+                            if store.is_retryable_http_status(status) {
+                                remove_if_present(p.dl_tmp)
+                                retry_indices.push(p.task_idx)
+                            } else if status < 200 || status >= 300 {
+                                remove_if_present(p.dl_tmp)
+                                if fatal_err.is_none() {
+                                    fatal_err = .Some(cli_err("HTTP $status downloading NAR '${p.dl_url}'"))
+                                }
+                            }
+                        }
+                    }
+                    .Signal { number } => {
+                        remove_if_present(p.dl_tmp)
+                        if fatal_err.is_none() {
+                            fatal_err = .Some(cli_err("curl killed by signal $number downloading '${p.dl_url}'"))
+                        }
+                    }
+                    .Unknown => {
+                        remove_if_present(p.dl_tmp)
+                        if fatal_err.is_none() {
+                            fatal_err = .Some(cli_err("curl exited with unknown status downloading '${p.dl_url}'"))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if fatal_err is .Some(err) {
+        cleanup_batch_files(tasks, start, end)
+        fail err
+    }
+
+    // Retry any transient failures sequentially with exponential backoff + Retry-After.
+    for idx in retry_indices {
+        let t = tasks[idx]
+        let status_opt = curl_download_to_file(t.dl_url, t.dl_tmp, false, t.item.file_size) catch {
+            e => {
+                cleanup_batch_files(tasks, start, end)
+                fail e
+            }
+        }
+        let status = status_opt ?? 0u32
+        if status < 200 || status >= 300 {
+            cleanup_batch_files(tasks, start, end)
+            fail cli_err("HTTP $status downloading NAR '${t.dl_url}'")
+        }
+    }
+}
+
 pub fn ensure_store_materialized(
     layout: state.Layout,
     closure: conf.LockedArchClosure,
@@ -630,6 +966,7 @@ pub fn ensure_store_materialized(
     }
     let no_host_store = (std.sys.Env.var("VSECTION_NO_HOST_STORE") ?? "") == "1"
     let pid = std.sys.Process.pid()
+    let remote_tasks: Vec<RemoteNarTask> = []
 
     for item in closure.items {
         validate_locked_store_item(item)?
@@ -643,20 +980,19 @@ pub fn ensure_store_materialized(
         // Fail closed if signature in system.lock is invalid or tampered.
         verify_locked_item_sig(item)?
 
-        let tmp_dst = std.path.join(sdir, ".tmp-$base-$pid")
-        let tmp_kind = linux_ns.stat_path_kind(tmp_dst) catch { linux_ns.Error { .. } => 0u8 }
-        if tmp_kind == 1 {
-            cleanup_tmp_item(tmp_dst)
-        } else if tmp_kind != 0 {
-            remove_if_present(tmp_dst)
-        }
-
         // Local host /nix/store CoW reflink fast-path (disabled when VSECTION_NO_HOST_STORE=1).
         let copied_from_host = false
         if !no_host_store {
             let host_src = "/nix/store/$base"
             let host_kind = linux_ns.stat_path_kind(host_src) catch { linux_ns.Error { .. } => 0u8 }
             if host_kind != 0 {
+                let tmp_dst = std.path.join(sdir, ".tmp-$base-$pid")
+                let tmp_kind = linux_ns.stat_path_kind(tmp_dst) catch { linux_ns.Error { .. } => 0u8 }
+                if tmp_kind == 1 {
+                    cleanup_tmp_item(tmp_dst)
+                } else if tmp_kind != 0 {
+                    remove_if_present(tmp_dst)
+                }
                 linux_ns.copy_tree_cow(host_src, tmp_dst) catch {
                     e => {
                         cleanup_tmp_item(tmp_dst)
@@ -664,73 +1000,33 @@ pub fn ensure_store_materialized(
                         fail cli_err("failed copying '$host_src' into cache store: ${e.msg}")
                     }
                 }
+                finalize_store_tmp(tmp_dst, dst)?
                 copied_from_host = true
             }
         }
 
         if !copied_from_host {
             let dl_tmp = std.path.join(sdir, ".dl-$base-$pid")
-            let dl_url = "https://cache.nixos.org/${item.url}"
-            let status_opt = curl_download_to_file(dl_url, dl_tmp, false, item.file_size) catch {
-                e => {
-                    remove_if_present(dl_tmp)
-                    fail e
-                }
-            }
-            let status = status_opt ?? 0u32
-            if status < 200 || status >= 300 {
-                remove_if_present(dl_tmp)
-                fail cli_err("HTTP $status downloading NAR '$dl_url'")
-            }
-
-            let compressed_bytes = std.sys.Fs.read(dl_tmp) catch {
-                e => {
-                    remove_if_present(dl_tmp)
-                    fail cli_err("failed reading downloaded NAR '$dl_tmp': ${e.kind}")
-                }
-            }
-            if compressed_bytes.len() != item.file_size {
-                remove_if_present(dl_tmp)
-                fail cli_err("downloaded NAR size mismatch for '${item.path}' (got ${compressed_bytes.len()}, expected ${item.file_size})")
-            }
-            let hash_res = try verify_sha256_matches(compressed_bytes.view_of(), item.file_hash, "compressed NAR ${item.path}")
-            if hash_res is .Err(e) {
-                remove_if_present(dl_tmp)
-                fail e
-            }
-
-            let nar_bytes = decompress_nar_file(item, dl_tmp, compressed_bytes.view_of()) catch {
-                e => {
-                    remove_if_present(dl_tmp)
-                    fail e
-                }
-            }
-            remove_if_present(dl_tmp)
-
-            if nar_bytes.len() != item.nar_size {
-                fail cli_err("NAR size mismatch for '${item.path}' (got ${nar_bytes.len()}, expected ${item.nar_size})")
-            }
-            verify_sha256_matches(nar_bytes.view_of(), item.nar_hash, "NAR ${item.path}")?
-
-            let entries = store.parse_nar(nar_bytes.view_of()) catch {
-                e => fail cli_err("invalid NAR archive for '${item.path}': ${e.msg}")
-            }
-            unpack_nar_into(nar_bytes.view_of(), entries, tmp_dst) catch {
-                e => {
-                    cleanup_tmp_item(tmp_dst)
-                    remove_if_present(tmp_dst)
-                    fail e
-                }
-            }
+            remote_tasks.push(RemoteNarTask {
+                item: item.clone()
+                base: base
+                dst: dst
+                dl_tmp: dl_tmp.clone()
+                hdr_tmp: "$dl_tmp.hdr"
+                dl_url: "https://cache.nixos.org/${item.url}"
+            })
         }
+    }
 
-        let ren_res = try linux_ns.rename_path(tmp_dst, dst)
-        if ren_res is .Err(e) {
-            let raced_kind = linux_ns.stat_path_kind(dst) catch { linux_ns.Error { .. } => 0u8 }
-            cleanup_tmp_item(tmp_dst)
-            remove_if_present(tmp_dst)
-            if raced_kind == 0 {
-                fail cli_err("failed finalizing store path '$dst': ${e.msg}")
+    let batches = compute_parallel_batches(remote_tasks.len(), store.NAR_PARALLEL_WORKERS)
+    for batch in batches {
+        download_nar_batch_parallel(remote_tasks, batch.start, batch.end)?
+        for i in batch.start..batch.end {
+            verify_and_unpack_nar(sdir, pid, remote_tasks[i]) catch {
+                e => {
+                    cleanup_batch_files(remote_tasks, batch.start, batch.end)
+                    fail e
+                }
             }
         }
     }
@@ -1282,13 +1578,216 @@ pub fn cmd_search(query: str, as_json: bool) needs { std.sys.Stdio } fails { Cli
     write_stdout(out)?
 }
 
+priv fn store_path_drv_name(store_path: str) -> str {
+    if !store_path.starts_with("/nix/store/") || store_path.len() <= 44 {
+        return ""
+    }
+    if store_path.byte(43) != '-' {
+        return ""
+    }
+    store_path[44..store_path.len()].clone()
+}
+
+priv fn store_drv_pname(drv_name: str) -> str {
+    if drv_name.is_empty() {
+        return ""
+    }
+    let i: u64 = 0
+    while i + 1 < drv_name.len() {
+        if drv_name.byte(i) == '-' {
+            let next = drv_name.byte(i + 1)
+            if next >= '0' && next <= '9' {
+                return drv_name[0..i].clone()
+            }
+        }
+        i += 1
+    }
+    drv_name.clone()
+}
+
+priv fn compare_outdated_item(
+    app: str,
+    attr: str,
+    latest_path: str,
+    locked_root_packages: Vec<str>,
+) -> state.OutdatedItem {
+    if locked_root_packages.contains(latest_path) {
+        return state.OutdatedItem {
+            app: app.clone()
+            attr: attr.clone()
+            locked_path: latest_path.clone()
+            latest_path: latest_path.clone()
+            outdated: false
+        }
+    }
+
+    let latest_drv = store_path_drv_name(latest_path)
+    let latest_pname = store_drv_pname(latest_drv)
+    let want_bin = latest_drv.ends_with("-bin")
+    let matched_locked = ""
+
+    if !latest_pname.is_empty() {
+        for p in locked_root_packages {
+            let p_drv = store_path_drv_name(p)
+            if store_drv_pname(p_drv) == latest_pname {
+                if want_bin && p_drv.ends_with("-bin") {
+                    matched_locked = p.clone()
+                    break
+                }
+                if matched_locked.is_empty() {
+                    matched_locked = p.clone()
+                }
+            }
+        }
+    }
+
+    if matched_locked.is_empty() {
+        for p in locked_root_packages {
+            let p_drv = store_path_drv_name(p)
+            if store_drv_pname(p_drv) == attr {
+                matched_locked = p.clone()
+                break
+            }
+        }
+    }
+
+    state.OutdatedItem {
+        app: app.clone()
+        attr: attr.clone()
+        locked_path: matched_locked
+        latest_path: latest_path.clone()
+        outdated: true
+    }
+}
+
 pub fn cmd_outdated(
     layout: state.Layout,
     conf_path: str,
     as_json: bool,
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, linux_ns.Linux } fails { CliError } {
-    let _ = layout
-    let _ = conf_path
-    let _ = as_json
-    fail cli_err("outdated not implemented")
+    let raw = std.sys.Fs.read_text(conf_path) catch {
+        std.sys.IoError { kind, .. } => fail cli_err("failed to read '$conf_path': $kind")
+        std.Malformed { .. } => fail cli_err("'$conf_path' is not valid UTF-8")
+    }
+    let cfg = conf.parse(raw) catch {
+        e => fail cli_err("invalid config '$conf_path' (line ${e.line}, col ${e.col}): ${e.msg}")
+    }
+
+    let lock_path = conf.lock_path_for_conf(conf_path)
+    let lock_exists = std.sys.Fs.exists(lock_path) catch {
+        e => fail cli_err("failed to stat '$lock_path': ${e.kind}")
+    }
+    if !lock_exists {
+        fail cli_err("no lockfile found at '$lock_path'; run 'vsection lock' first")
+    }
+    let lock_raw = std.sys.Fs.read_text(lock_path) catch {
+        std.sys.IoError { kind, .. } => fail cli_err("failed to read '$lock_path': $kind")
+        std.Malformed { .. } => fail cli_err("'$lock_path' is not valid UTF-8")
+    }
+    let lock = conf.decode_system_lock(lock_raw) catch {
+        e => fail cli_err("invalid lockfile '$lock_path': ${e.msg}")
+    }
+
+    let host_system = linux_ns.host_nix_system() catch {
+        e => fail cli_err("failed to detect host architecture: ${e.msg}")
+    }
+    let .Some(closure) = conf.lock_closure_for_system(lock, host_system) else {
+        fail cli_err("lockfile '$lock_path' has no locked closure for '$host_system'; run 'vsection lock' first")
+    }
+
+    let items: Vec<state.OutdatedItem> = []
+    let outdated_count: u64 = 0
+    let seen_attrs: Set<str> = Set.new()
+
+    for app in cfg.apps {
+        let attrs = conf.resolve_app_spec(app) catch {
+            e => fail cli_err("invalid app '$app': ${e.msg}")
+        }
+        for attr in attrs {
+            if !seen_attrs.insert(attr.clone()) {
+                continue
+            }
+            let outputs = fetch_hydra_outputs(layout, cfg.channel, attr, host_system, 0, true)?
+            let .Some(latest_path) = store.select_primary_output(outputs, false) else {
+                fail cli_err("Hydra build for '$attr' has no usable output path")
+            }
+            let row = compare_outdated_item(app, attr, latest_path, closure.root_packages)
+            if row.outdated {
+                outdated_count += 1
+            }
+            items.push(row)
+        }
+    }
+
+    let report = state.OutdatedReport {
+        channel: cfg.channel.clone()
+        system: host_system
+        outdated_count: outdated_count
+        items: items
+    }
+
+    if as_json {
+        let encoded = std.json.encode(report)
+        write_stdout("$encoded\n")?
+        return
+    }
+
+    let out = "APP\tATTR\tSTATUS\tLOCKED\tLATEST\n"
+    for item in report.items {
+        let status_s = if item.outdated { "outdated" } else { "up-to-date" }
+        let locked_s = if item.locked_path.is_empty() { "<missing>" } else { item.locked_path.clone() }
+        out.push("${item.app}\t${item.attr}\t$status_s\t$locked_s\t${item.latest_path}\n")
+    }
+    if report.outdated_count > 0 {
+        out.push("${report.outdated_count} package(s) outdated (run 'vsection update' to refresh system.lock)\n")
+    } else {
+        out.push("All ${report.items.len()} package(s) are up to date.\n")
+    }
+    write_stdout(out)?
+}
+
+test "store_ops parallel batch slicing" {
+    let b0 = compute_parallel_batches(0, store.NAR_PARALLEL_WORKERS)
+    assert b0.is_empty()
+
+    let b1 = compute_parallel_batches(1, store.NAR_PARALLEL_WORKERS)
+    assert b1.len() == 1
+    assert b1[0].start == 0 && b1[0].end == 1
+
+    let b6 = compute_parallel_batches(6, store.NAR_PARALLEL_WORKERS)
+    assert b6.len() == 1
+    assert b6[0].start == 0 && b6[0].end == 6
+
+    let b13 = compute_parallel_batches(13, store.NAR_PARALLEL_WORKERS)
+    assert b13.len() == 3
+    assert b13[0].start == 0 && b13[0].end == 6
+    assert b13[1].start == 6 && b13[1].end == 12
+    assert b13[2].start == 12 && b13[2].end == 13
+}
+
+test "store_ops outdated comparison up-to-date, outdated, and missing" {
+    let locked_rg = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-ripgrep-14.1.0"
+    let locked_git = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-git-2.45.0"
+    let locked_git_bin = "/nix/store/cccccccccccccccccccccccccccccccc-git-2.45.0-bin"
+    let roots: Vec<str> = [locked_rg.clone(), locked_git, locked_git_bin.clone()]
+
+    // Exact match -> up-to-date.
+    let same = compare_outdated_item("ripgrep", "ripgrep", locked_rg, roots)
+    assert !same.outdated
+    assert same.locked_path == locked_rg
+    assert same.latest_path == locked_rg
+
+    // Newer version -> outdated, matched by pname + -bin suffix.
+    let newer_git_bin = "/nix/store/dddddddddddddddddddddddddddddddd-git-2.46.0-bin"
+    let stale = compare_outdated_item("git", "git", newer_git_bin, roots)
+    assert stale.outdated
+    assert stale.locked_path == locked_git_bin
+    assert stale.latest_path == newer_git_bin
+
+    // Package not present in lockfile -> outdated with empty locked_path.
+    let latest_jq = "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-jq-1.7.1-bin"
+    let missing = compare_outdated_item("jq", "jq", latest_jq, roots)
+    assert missing.outdated
+    assert missing.locked_path.is_empty()
+    assert missing.latest_path == latest_jq
 }
