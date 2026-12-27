@@ -297,6 +297,69 @@ priv struct CacheListJson {
     pub gc_roots: Vec<state.GcRootMeta>
 }
 
+pub fn reap_expired_sessions(
+    layout: state.Layout,
+    now: u64,
+    dry_run: bool,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Process, linux_ns.Linux } fails { CliError } {
+    let expired: Vec<str> = []
+    let sessions_root = std.path.join(layout.state_dir, "sessions")
+    let exists = std.sys.Fs.exists(sessions_root) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return expired
+    }
+    let entries = std.sys.Fs.list(sessions_root) catch { std.sys.IoError { .. } => [] }
+    for entry in entries {
+        if entry.kind != .Dir {
+            continue
+        }
+        let json_path = state.session_json_path(layout, entry.name)
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(json_path)
+        if raw_opt is .Some(raw) {
+            let dec_res = try state.decode_session(raw)
+            if dec_res is .Ok(rec) {
+                if state.is_session_expired(rec, now) {
+                    expired.push(rec.id.clone())
+                    if !dry_run {
+                        destroy_session_by_record(layout, rec)?
+                    }
+                }
+            }
+        }
+    }
+    expired
+}
+
+pub fn cmd_cache_prune(
+    layout: state.Layout,
+    dry_run: bool,
+    now: u64,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, linux_ns.Linux } fails { CliError } {
+    let expired_sessions = reap_expired_sessions(layout, now, dry_run)?
+    for sid in expired_sessions {
+        if dry_run {
+            write_stdout("Would expire session $sid (idle TTL elapsed)\n")?
+        } else {
+            write_stdout("Expired session $sid (idle TTL elapsed)\n")?
+        }
+    }
+    let loaded = load_all_sessions(layout)
+    let active = collect_active_refs(loaded)
+    let rep = prune_caches(layout, active.cache_keys, active.env_ids, now, dry_run)?
+    let prefix = if dry_run { "Would prune" } else { "Pruned" }
+    let msg = "$prefix ${rep.pruned_caches.len()} cache(s) and ${rep.pruned_gc_roots.len()} gc-root(s)"
+    if !rep.lru_evicted_caches.is_empty() {
+        let freed = state.format_bytes(rep.lru_bytes_freed)
+        if dry_run {
+            msg.push("; LRU would trim ${rep.lru_evicted_caches.len()} cache(s) (~$freed)")
+        } else {
+            msg.push("; LRU evicted ${rep.lru_files_removed} file(s) ($freed) from ${rep.lru_evicted_caches.len()} cache(s)")
+        }
+    }
+    msg.push(" (skipped ${rep.skipped_active.len()} active)\n")
+    write_stdout(msg)?
+}
+
 pub fn cmd_cache_ls(
     layout: state.Layout,
     as_json: bool,

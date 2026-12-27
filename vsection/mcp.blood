@@ -163,6 +163,12 @@ pub struct McpUpArgs {
     pub mode: Option<str>
     /// Host working directory for resolving relative paths.
     pub cwd: Option<str>
+    /// Environment variables to inject (KEY=VAL or KEY passthrough).
+    pub env: Option<Vec<str>>
+    /// Isolated port forward specs ([HOST_IP:]HOST_PORT:GUEST_PORT).
+    pub publish: Option<Vec<str>>
+    /// Idle session TTL duration (e.g. 2h, 30m).
+    pub ttl: Option<str>
 }
 
 /// Arguments for `vsection_exec`.
@@ -178,6 +184,10 @@ pub struct McpExecArgs {
     pub user: Option<str>
     /// Optional timeout in seconds (0 = none, max 3600).
     pub timeout_secs: Option<i64>
+    /// In-memory environment variables (KEY=VAL or KEY passthrough).
+    pub env: Option<Vec<str>>
+    /// Command timeout duration (e.g. 30s, 5m, 500ms).
+    pub timeout: Option<str>
 }
 
 /// Arguments for `vsection_run`.
@@ -217,6 +227,12 @@ pub struct McpRunArgs {
     pub cwd: Option<str>
     /// Optional timeout in seconds (0 = none, max 3600).
     pub timeout_secs: Option<i64>
+    /// In-memory environment variables (KEY=VAL or KEY passthrough).
+    pub env: Option<Vec<str>>
+    /// Isolated port forward specs ([HOST_IP:]HOST_PORT:GUEST_PORT).
+    pub publish: Option<Vec<str>>
+    /// Command timeout duration (e.g. 30s, 5m, 500ms).
+    pub timeout: Option<str>
 }
 
 /// Arguments for `vsection_down`.
@@ -332,6 +348,36 @@ pub struct McpUpdateArgs {
     pub config: Option<str>
     /// Host working directory for resolving relative paths.
     pub cwd: Option<str>
+}
+
+/// Arguments for `vsection_doctor`.
+@derive(Copy, std.Json, std.JsonSchema)
+pub struct McpDoctorArgs {
+    /// Skip online reachability checks (cache.nixos.org).
+    pub offline: Option<bool>
+}
+
+/// Arguments for `vsection_fork`.
+@derive(std.Json, std.JsonSchema)
+pub struct McpForkArgs {
+    /// Source session ID (auto-selected when omitted).
+    pub session: Option<str>
+    /// Name for the forked session ([a-zA-Z0-9._-]{1,64}, no leading dot).
+    pub name: str
+}
+
+/// Arguments for `vsection_stats`.
+@derive(std.Json, std.JsonSchema)
+pub struct McpStatsArgs {
+    /// Session ID (auto-selected when omitted).
+    pub session: Option<str>
+}
+
+/// Arguments for `vsection_outdated`.
+@derive(std.Json, std.JsonSchema)
+pub struct McpOutdatedArgs {
+    /// Path to system.conf.
+    pub config: Option<str>
 }
 
 priv fn json_str_list(items: Vec<str>) -> std.json.Value {
@@ -511,6 +557,10 @@ pub fn mcp_tools_list_json() -> str {
     write_mcp_tool(mut w, "vsection_remove", "Remove apps from system.conf and update system.lock.", McpRemoveArgs.json_schema())
     write_mcp_tool(mut w, "vsection_search", "Search the curated Vsection app catalog.", McpSearchArgs.json_schema())
     write_mcp_tool(mut w, "vsection_update", "Force-refresh system.lock from Hydra and cache.nixos.org.", McpUpdateArgs.json_schema())
+    write_mcp_tool(mut w, "vsection_doctor", "Check host kernel, userns, overlayfs, and tool prerequisites as JSON.", McpDoctorArgs.json_schema())
+    write_mcp_tool(mut w, "vsection_fork", "Fork an existing rootless ns session into a new independent session.", McpForkArgs.json_schema())
+    write_mcp_tool(mut w, "vsection_stats", "Return disk usage, cgroup metrics, anchor RSS, and TTL for a session as JSON.", McpStatsArgs.json_schema())
+    write_mcp_tool(mut w, "vsection_outdated", "Check whether locked apps have newer store paths in the configured channel as JSON.", McpOutdatedArgs.json_schema())
     w.end_array()
     w.end_object()
     w.finish()
@@ -755,6 +805,28 @@ priv fn push_up_or_run_arg(
         let v = expect_str_value(val, key, false)?
         return (true, v)
     }
+    if key == "env" {
+        let entries = expect_str_array(val, key, false)?
+        for e in entries {
+            let _ = conf.parse_env_arg(e) catch {
+                err => fail mcp_err(-32602, "invalid 'env' entry '$e': ${err.msg}")
+            }
+            argv.push("-e")
+            argv.push(e.clone())
+        }
+        return (true, host_cwd)
+    }
+    if key == "publish" {
+        let specs = expect_str_array(val, key, false)?
+        for p in specs {
+            let _ = conf.parse_publish_spec(p) catch {
+                err => fail mcp_err(-32602, "invalid 'publish' entry '$p': ${err.msg}")
+            }
+            argv.push("-p")
+            argv.push(p.clone())
+        }
+        return (true, host_cwd)
+    }
     (false, host_cwd)
 }
 
@@ -780,6 +852,13 @@ pub fn mcp_build_tool_spec(tool_name: str, args_opt: Option<std.json.Cursor>) ->
                     let v = expect_ident_value(f.value, k)?
                     argv.push("--name")
                     argv.push(v)
+                } else if k == "ttl" {
+                    let v = expect_str_value(f.value, k, false)?
+                    let _ = conf.parse_session_ttl_secs(v) catch {
+                        err => fail mcp_err(-32602, "invalid 'ttl': ${err.msg}")
+                    }
+                    argv.push("--ttl")
+                    argv.push(v)
                 } else {
                     let (handled, next_cwd) = push_up_or_run_arg(k, f.value, mut argv, move host_cwd)?
                     if !handled {
@@ -796,6 +875,8 @@ pub fn mcp_build_tool_spec(tool_name: str, args_opt: Option<std.json.Cursor>) ->
         let session: Option<str> = .None
         let guest_cwd: Option<str> = .None
         let user: Option<str> = .None
+        let env_entries: Vec<str> = []
+        let timeout_str: Option<str> = .None
         let cmd_args: Option<Vec<str>> = .None
         if checked is .Some(c) {
             let iter = c
@@ -817,6 +898,20 @@ pub fn mcp_build_tool_spec(tool_name: str, args_opt: Option<std.json.Cursor>) ->
                     user = .Some(expect_str_value(f.value, k, false)?)
                 } else if k == "timeout_secs" {
                     timeout_ns = timeout_secs_to_ns(expect_int_value(f.value, k)?)?
+                } else if k == "env" {
+                    let items = expect_str_array(f.value, k, false)?
+                    for e in items {
+                        let _ = conf.parse_env_arg(e) catch {
+                            err => fail mcp_err(-32602, "invalid 'env' entry '$e': ${err.msg}")
+                        }
+                        env_entries.push(e.clone())
+                    }
+                } else if k == "timeout" {
+                    let v = expect_str_value(f.value, k, false)?
+                    let _ = conf.parse_timeout_ms(v) catch {
+                        err => fail mcp_err(-32602, "invalid 'timeout': ${err.msg}")
+                    }
+                    timeout_str = .Some(v)
                 } else {
                     fail mcp_err(-32602, "unknown argument '$k' for vsection_exec")
                 }
@@ -836,6 +931,14 @@ pub fn mcp_build_tool_spec(tool_name: str, args_opt: Option<std.json.Cursor>) ->
         if user is .Some(u) {
             argv.push("--user")
             argv.push(u)
+        }
+        for e in env_entries {
+            argv.push("-e")
+            argv.push(e.clone())
+        }
+        if timeout_str is .Some(t) {
+            argv.push("--timeout")
+            argv.push(t)
         }
         argv.push("--")
         for part in cmd_vec {
@@ -861,6 +964,13 @@ pub fn mcp_build_tool_spec(tool_name: str, args_opt: Option<std.json.Cursor>) ->
                     cmd_args = .Some(expect_str_array(f.value, k, true)?)
                 } else if k == "timeout_secs" {
                     timeout_ns = timeout_secs_to_ns(expect_int_value(f.value, k)?)?
+                } else if k == "timeout" {
+                    let v = expect_str_value(f.value, k, false)?
+                    let _ = conf.parse_timeout_ms(v) catch {
+                        err => fail mcp_err(-32602, "invalid 'timeout': ${err.msg}")
+                    }
+                    argv.push("--timeout")
+                    argv.push(v)
                 } else {
                     let (handled, next_cwd) = push_up_or_run_arg(k, f.value, mut argv, move host_cwd)?
                     if !handled {
@@ -1274,6 +1384,121 @@ pub fn mcp_build_tool_spec(tool_name: str, args_opt: Option<std.json.Cursor>) ->
             argv.push(cp)
         }
         return McpToolCallSpec { argv: argv, host_cwd: host_cwd, timeout_ns: 0 }
+    }
+
+    if tool_name == "vsection_doctor" {
+        let offline = false
+        if checked is .Some(c) {
+            let iter = c
+            while true {
+                let next = iter.next_field() catch {
+                    std.json.Bad { .. } => fail mcp_err(-32602, "malformed arguments object")
+                }
+                let .Some(f) = next else { break }
+                let k = f.key_str() catch {
+                    std.json.Bad { .. } => fail mcp_err(-32602, "malformed argument key")
+                }
+                if k == "offline" {
+                    offline = expect_bool_value(f.value, k)?
+                } else {
+                    fail mcp_err(-32602, "unknown argument '$k' for vsection_doctor")
+                }
+            }
+        }
+        argv.push("doctor")
+        argv.push("--json")
+        if offline {
+            argv.push("--offline")
+        }
+        return McpToolCallSpec { argv: argv, host_cwd: "", timeout_ns: 0 }
+    }
+
+    if tool_name == "vsection_fork" {
+        let session: Option<str> = .None
+        let name: Option<str> = .None
+        if checked is .Some(c) {
+            let iter = c
+            while true {
+                let next = iter.next_field() catch {
+                    std.json.Bad { .. } => fail mcp_err(-32602, "malformed arguments object")
+                }
+                let .Some(f) = next else { break }
+                let k = f.key_str() catch {
+                    std.json.Bad { .. } => fail mcp_err(-32602, "malformed argument key")
+                }
+                if k == "session" {
+                    session = .Some(expect_ident_value(f.value, k)?)
+                } else if k == "name" {
+                    name = .Some(expect_ident_value(f.value, k)?)
+                } else {
+                    fail mcp_err(-32602, "unknown argument '$k' for vsection_fork")
+                }
+            }
+        }
+        let .Some(new_name) = name else {
+            fail mcp_err(-32602, "missing required argument 'name' for vsection_fork")
+        }
+        argv.push("fork")
+        if session is .Some(s) {
+            argv.push(s)
+        }
+        argv.push(new_name)
+        return McpToolCallSpec { argv: argv, host_cwd: "", timeout_ns: 0 }
+    }
+
+    if tool_name == "vsection_stats" {
+        let session: Option<str> = .None
+        if checked is .Some(c) {
+            let iter = c
+            while true {
+                let next = iter.next_field() catch {
+                    std.json.Bad { .. } => fail mcp_err(-32602, "malformed arguments object")
+                }
+                let .Some(f) = next else { break }
+                let k = f.key_str() catch {
+                    std.json.Bad { .. } => fail mcp_err(-32602, "malformed argument key")
+                }
+                if k == "session" {
+                    session = .Some(expect_ident_value(f.value, k)?)
+                } else {
+                    fail mcp_err(-32602, "unknown argument '$k' for vsection_stats")
+                }
+            }
+        }
+        argv.push("stats")
+        if session is .Some(s) {
+            argv.push(s)
+        }
+        argv.push("--json")
+        return McpToolCallSpec { argv: argv, host_cwd: "", timeout_ns: 0 }
+    }
+
+    if tool_name == "vsection_outdated" {
+        let conf_path: Option<str> = .None
+        if checked is .Some(c) {
+            let iter = c
+            while true {
+                let next = iter.next_field() catch {
+                    std.json.Bad { .. } => fail mcp_err(-32602, "malformed arguments object")
+                }
+                let .Some(f) = next else { break }
+                let k = f.key_str() catch {
+                    std.json.Bad { .. } => fail mcp_err(-32602, "malformed argument key")
+                }
+                if k == "config" {
+                    conf_path = .Some(expect_non_flag_path(f.value, k)?)
+                } else {
+                    fail mcp_err(-32602, "unknown argument '$k' for vsection_outdated")
+                }
+            }
+        }
+        argv.push("outdated")
+        if conf_path is .Some(cp) {
+            argv.push("-c")
+            argv.push(cp)
+        }
+        argv.push("--json")
+        return McpToolCallSpec { argv: argv, host_cwd: "", timeout_ns: 0 }
     }
 
     fail mcp_err(-32602, "unknown tool '$tool_name'")
