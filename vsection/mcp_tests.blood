@@ -229,7 +229,7 @@ test "mcp initialize negotiation and tools/list schema validity" {
         assert found.contains(name)
     }
 
-    // Check derived schema properties, constraints, and required fields for all 16 tools.
+    // Check derived schema properties, constraints, and required fields for all 20 tools.
     let iter2 = parse_json_doc(lrb.view_of()).field("result")?.field("tools")?
     while true {
         let next = iter2.next_elem()?

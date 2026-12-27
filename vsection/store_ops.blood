@@ -873,6 +873,7 @@ priv fn download_nar_batch_parallel(
     }
 
     let retry_indices: Vec<u64> = []
+    let retry_wait_ms: u64 = 0
     let fatal_err: Option<CliError> = .None
 
     Vec.drain_with(move pending) { move p =>
@@ -896,6 +897,10 @@ priv fn download_nar_batch_parallel(
                                 .None => false
                             }
                             if store.is_retryable_curl_exit(code.to_i64()) || retryable_status {
+                                let w = store.compute_backoff_ms(0, store.parse_retry_after_secs(headers))
+                                if w > retry_wait_ms {
+                                    retry_wait_ms = w
+                                }
                                 retry_indices.push(p.task_idx)
                             } else if fatal_err.is_none() {
                                 let err_txt = out.stderr.trim()
@@ -910,6 +915,10 @@ priv fn download_nar_batch_parallel(
                             let status = status_opt ?? 0u64
                             if store.is_retryable_http_status(status) {
                                 remove_if_present(p.dl_tmp)
+                                let w = store.compute_backoff_ms(0, store.parse_retry_after_secs(headers))
+                                if w > retry_wait_ms {
+                                    retry_wait_ms = w
+                                }
                                 retry_indices.push(p.task_idx)
                             } else if status < 200 || status >= 300 {
                                 remove_if_present(p.dl_tmp)
@@ -942,6 +951,9 @@ priv fn download_nar_batch_parallel(
     }
 
     // Retry any transient failures sequentially with exponential backoff + Retry-After.
+    if !retry_indices.is_empty() && retry_wait_ms > 0 {
+        sleep_backoff_ms(retry_wait_ms)
+    }
     for idx in retry_indices {
         let t = tasks[idx]
         let status_opt = curl_download_to_file(t.dl_url, t.dl_tmp, false, t.item.file_size) catch {
