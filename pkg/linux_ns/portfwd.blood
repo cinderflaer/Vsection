@@ -1,0 +1,357 @@
+namespace linux_ns
+
+priv fn validate_port_sock_name(name: str) fails { Error } {
+    if name.is_empty() || name == "." || name == ".." || name.contains("/") {
+        fail Error { code: -1, msg: "invalid port forward socket name: '$name'" }
+    }
+    for i in 0..name.len() {
+        if name.byte(i) == 0u8 {
+            fail Error { code: -1, msg: "port forward socket name contains NUL byte" }
+        }
+    }
+}
+
+priv fn bridge_unix_conn_to_guest_tcp(unix_conn: i32, guest_port: u16) needs { Linux } {
+    defer close_quiet(unix_conn)
+    let lo: Vec<u8> = [127, 0, 0, 1]
+    let tcp_fd = connect_upstream_tcp(false, lo, guest_port) catch {
+        Error { .. } => return
+    }
+    defer close_quiet(tcp_fd)
+    relay_bidirectional(unix_conn, tcp_fd)
+}
+
+priv fn guest_port_accept_loop(listen_fd: i32, guest_port: u16) needs { Linux } {
+    let pfd = Vec.filled<u8>(8, 0u8)
+    let st = Vec.filled<i32>(1, 0)
+    let active_children: u64 = 0
+    while true {
+        while true {
+            let reaped = try Linux.waitpid(-1, mut st, WNOHANG)
+            if reaped is .Ok(pid) {
+                if pid <= 0 {
+                    break
+                }
+                if active_children > 0 {
+                    active_children -= 1
+                }
+            } else {
+                break
+            }
+        }
+        put_i32_le(mut pfd, 0, listen_fd)
+        put_i16_le(mut pfd, 4, POLLIN)
+        put_i16_le(mut pfd, 6, 0)
+        let ready = try Linux.poll(mut pfd, std.ffi.CNfds.from_u64(1), 250)
+        let .Ok(n) = ready else { continue }
+        if n <= 0 {
+            continue
+        }
+        let conn_res = try Linux.accept(listen_fd, .None, .None)
+        if conn_res is .Ok(conn) {
+            if conn >= 0 {
+                if active_children >= MAX_PROXY_CONNS {
+                    close_quiet(conn)
+                    continue
+                }
+                let cpid = Linux.fork() catch { std.os.Errno { .. } => -1i32 }
+                if cpid == 0 {
+                    close_quiet(listen_fd)
+                    bridge_unix_conn_to_guest_tcp(conn, guest_port)
+                    Linux.exit_raw(0)
+                } else {
+                    if cpid > 0 {
+                        active_children += 1
+                    }
+                    close_quiet(conn)
+                }
+            }
+        }
+    }
+}
+
+/// Spawns a guest-side Unix listener at `/run/vsection-ports/<sock_name>` that relays to `127.0.0.1:<guest_port>`.
+/// Called by the PID-1 anchor after `pivot_root` and before signalling readiness.
+priv fn spawn_guest_port_listener(sock_name: str, guest_port: u16, close_fds: [i32]) needs { Linux } fails { Error } {
+    validate_port_sock_name(sock_name)?
+    if guest_port == 0 {
+        fail Error { code: -1, msg: "guest port must be non-zero" }
+    }
+    let rpipe = Vec.filled<i32>(2, -1)
+    let _ = Linux.pipe(mut rpipe) catch {
+        e => fail errno_error("pipe(guest_port_ready)", e)
+    }
+
+    let pid = Linux.fork() catch {
+        e => {
+            close_quiet(rpipe[0])
+            close_quiet(rpipe[1])
+            fail errno_error("fork(guest_port_listener)", e)
+        }
+    }
+
+    if pid == 0 {
+        close_quiet(rpipe[0])
+        for fd in close_fds {
+            close_quiet(fd)
+        }
+        let guest_sock = "/run/vsection-ports/$sock_name"
+        provide { std.mem.Arena } {
+            let csock = cstr_or_err(guest_sock) catch {
+                err => {
+                    let _ = try_write_all_fd(rpipe[1], std.text.into_bytes("ERR:${err.msg}").view_of())
+                    close_quiet(rpipe[1])
+                    Linux.exit_raw(1)
+                    c""
+                }
+            }
+            let _ = Linux.unlink(csock) catch { std.os.Errno { .. } => 0i32 }
+        }
+        let listen_fd = Linux.socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0) catch {
+            e => {
+                let err = errno_error("socket(guest port AF_UNIX)", e)
+                let _ = try_write_all_fd(rpipe[1], std.text.into_bytes("ERR:${err.msg}").view_of())
+                close_quiet(rpipe[1])
+                Linux.exit_raw(1)
+                -1i32
+            }
+        }
+        let bind_res = try bind_unix_socket(listen_fd, guest_sock)
+        if bind_res is .Err(err) {
+            close_quiet(listen_fd)
+            let _ = try_write_all_fd(rpipe[1], std.text.into_bytes("ERR:${err.msg}").view_of())
+            close_quiet(rpipe[1])
+            Linux.exit_raw(1)
+        }
+        provide { std.mem.Arena } {
+            let csock = cstr_or_err(guest_sock) catch {
+                err => {
+                    close_quiet(listen_fd)
+                    let _ = try_write_all_fd(rpipe[1], std.text.into_bytes("ERR:${err.msg}").view_of())
+                    close_quiet(rpipe[1])
+                    Linux.exit_raw(1)
+                    c""
+                }
+            }
+            let cm_res = try Linux.chmod(csock, 0o600)
+            if cm_res is .Err(e) {
+                close_quiet(listen_fd)
+                let err = errno_error("chmod($guest_sock, 0600)", e)
+                let _ = try_write_all_fd(rpipe[1], std.text.into_bytes("ERR:${err.msg}").view_of())
+                close_quiet(rpipe[1])
+                Linux.exit_raw(1)
+            }
+        }
+        let listen_res = try Linux.listen(listen_fd, 64)
+        if listen_res is .Err(e) {
+            close_quiet(listen_fd)
+            let err = errno_error("listen($guest_sock)", e)
+            let _ = try_write_all_fd(rpipe[1], std.text.into_bytes("ERR:${err.msg}").view_of())
+            close_quiet(rpipe[1])
+            Linux.exit_raw(1)
+        }
+
+        let _ = try_write_all_fd(rpipe[1], std.bytes.of_str("OK"))
+        close_quiet(rpipe[1])
+        guest_port_accept_loop(listen_fd, guest_port)
+        close_quiet(listen_fd)
+        Linux.exit_raw(0)
+    }
+
+    close_quiet(rpipe[1])
+    let reply = read_all_fd(rpipe[0], 4096) catch {
+        err => {
+            close_quiet(rpipe[0])
+            let _ = Linux.kill(pid, SIGKILL) catch { std.os.Errno { .. } => 0i32 }
+            let _ = waitpid_blocking(pid) catch { Error { .. } => 0i32 }
+            fail err
+        }
+    }
+    close_quiet(rpipe[0])
+
+    if reply == "OK" {
+        return
+    }
+    let _ = Linux.kill(pid, SIGKILL) catch { std.os.Errno { .. } => 0i32 }
+    let _ = waitpid_blocking(pid) catch { Error { .. } => 0i32 }
+    let detail = if reply.starts_with("ERR:") {
+        reply[4..reply.len()].clone()
+    } else {
+        "guest port listener failed: $reply"
+    }
+    fail Error { code: -1, msg: detail }
+}
+
+priv fn host_port_accept_loop(listen_fd: i32, host_sock_path: str) needs { Linux } {
+    let pfd = Vec.filled<u8>(8, 0u8)
+    let st = Vec.filled<i32>(1, 0)
+    let active_children: u64 = 0
+    while true {
+        while true {
+            let reaped = try Linux.waitpid(-1, mut st, WNOHANG)
+            if reaped is .Ok(pid) {
+                if pid <= 0 {
+                    break
+                }
+                if active_children > 0 {
+                    active_children -= 1
+                }
+            } else {
+                break
+            }
+        }
+        put_i32_le(mut pfd, 0, listen_fd)
+        put_i16_le(mut pfd, 4, POLLIN)
+        put_i16_le(mut pfd, 6, 0)
+        let ready = try Linux.poll(mut pfd, std.ffi.CNfds.from_u64(1), 250)
+        let .Ok(n) = ready else { continue }
+        if n <= 0 {
+            continue
+        }
+        let conn_res = try Linux.accept(listen_fd, .None, .None)
+        if conn_res is .Ok(conn) {
+            if conn >= 0 {
+                if active_children >= MAX_PROXY_CONNS {
+                    close_quiet(conn)
+                    continue
+                }
+                let cpid = Linux.fork() catch { std.os.Errno { .. } => -1i32 }
+                if cpid == 0 {
+                    close_quiet(listen_fd)
+                    bridge_guest_conn_to_proxy(conn, host_sock_path)
+                    Linux.exit_raw(0)
+                } else {
+                    if cpid > 0 {
+                        active_children += 1
+                    }
+                    close_quiet(conn)
+                }
+            }
+        }
+    }
+}
+
+/// Spawns a detached host TCP listener on `host_ip:host_port` relaying to `host_sock_path`.
+/// Stop cleanly with `stop_process_by_pid_ticks(handle.pid, handle.start_ticks)`.
+pub fn spawn_port_forwarder(host_ip: str, host_port: u16, host_sock_path: str) -> AnchorHandle needs { Linux } fails { Error } {
+    let .Some(ip4) = parse_ipv4_literal(host_ip) else {
+        fail Error { code: -1, msg: "invalid IPv4 host_ip '$host_ip' for port forward" }
+    }
+    if host_port == 0 {
+        fail Error { code: -1, msg: "host port must be non-zero" }
+    }
+    if host_sock_path.is_empty() {
+        fail Error { code: -1, msg: "host_sock_path must be non-empty" }
+    }
+
+    let fds = Vec.filled<i32>(2, -1)
+    let _ = Linux.pipe(mut fds) catch {
+        e => fail errno_error("pipe(portfwd_ready)", e)
+    }
+    let _ = Linux.fcntl(fds[0], F_SETFD, FD_CLOEXEC) catch {
+        e => {
+            close_quiet(fds[0])
+            close_quiet(fds[1])
+            fail errno_error("fcntl(FD_CLOEXEC)", e)
+        }
+    }
+
+    let mid_pid = Linux.fork() catch {
+        e => {
+            close_quiet(fds[0])
+            close_quiet(fds[1])
+            fail errno_error("fork(portfwd_mid)", e)
+        }
+    }
+
+    if mid_pid == 0 {
+        close_quiet(fds[0])
+        let _ = Linux.setsid() catch { std.os.Errno { .. } => 0i32 }
+        let daemon_pid = Linux.fork() catch {
+            e => {
+                let err = errno_error("fork(portfwd_daemon)", e)
+                let _ = try_write_all_fd(fds[1], std.text.into_bytes("ERR:${err.msg}\n").view_of())
+                close_quiet(fds[1])
+                Linux.exit_raw(1)
+                -1i32
+            }
+        }
+        if daemon_pid > 0 {
+            close_quiet(fds[1])
+            Linux.exit_raw(0)
+        }
+
+        // Detached daemon process: detach stdio so parent pipelines never block.
+        let null_res = try Linux.open(c"/dev/null", O_RDWR, 0)
+        if null_res is .Ok(devnull) {
+            let _ = Linux.dup2(devnull, 0) catch { std.os.Errno { .. } => 0i32 }
+            let _ = Linux.dup2(devnull, 1) catch { std.os.Errno { .. } => 0i32 }
+            let _ = Linux.dup2(devnull, 2) catch { std.os.Errno { .. } => 0i32 }
+            if devnull > 2 {
+                close_quiet(devnull)
+            }
+        }
+
+        let listen_fd = Linux.socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0) catch {
+            e => {
+                let err = errno_error("socket(AF_INET STREAM)", e)
+                let _ = try_write_all_fd(fds[1], std.text.into_bytes("ERR:${err.msg}\n").view_of())
+                close_quiet(fds[1])
+                Linux.exit_raw(1)
+                -1i32
+            }
+        }
+        let one = Vec.filled<u8>(4, 0u8)
+        one[0] = 1
+        let _ = Linux.setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, one, 4) catch {
+            std.os.Errno { .. } => 0i32
+        }
+        let addr = make_sockaddr_in(ip4, host_port)
+        defer keep(addr)
+        let bind_res = try Linux.bind(listen_fd, addr, addr.len().to_u32())
+        if bind_res is .Err(e) {
+            close_quiet(listen_fd)
+            let err = errno_error("bind($host_ip:$host_port)", e)
+            let _ = try_write_all_fd(fds[1], std.text.into_bytes("ERR:${err.msg}\n").view_of())
+            close_quiet(fds[1])
+            Linux.exit_raw(1)
+        }
+        let listen_res = try Linux.listen(listen_fd, 64)
+        if listen_res is .Err(e) {
+            close_quiet(listen_fd)
+            let err = errno_error("listen($host_ip:$host_port)", e)
+            let _ = try_write_all_fd(fds[1], std.text.into_bytes("ERR:${err.msg}\n").view_of())
+            close_quiet(fds[1])
+            Linux.exit_raw(1)
+        }
+
+        let my_pid = Linux.getpid().to_u64()
+        let ticks = read_proc_start_ticks(my_pid) catch {
+            err => {
+                close_quiet(listen_fd)
+                let _ = try_write_all_fd(fds[1], std.text.into_bytes("ERR:${err.msg}\n").view_of())
+                close_quiet(fds[1])
+                Linux.exit_raw(1)
+                0u64
+            }
+        }
+        let _ = try_write_all_fd(fds[1], std.text.into_bytes("OK:$my_pid:$ticks\n").view_of())
+        close_quiet(fds[1])
+
+        host_port_accept_loop(listen_fd, host_sock_path)
+        close_quiet(listen_fd)
+        Linux.exit_raw(0)
+    }
+
+    close_quiet(fds[1])
+    let line = read_all_fd(fds[0], 4096) catch {
+        err => {
+            close_quiet(fds[0])
+            let _ = waitpid_blocking(mid_pid) catch { Error { .. } => 0i32 }
+            fail err
+        }
+    }
+    close_quiet(fds[0])
+    let _ = waitpid_blocking(mid_pid) catch { Error { .. } => 0i32 }
+    parse_anchor_ready_line(line)?
+}

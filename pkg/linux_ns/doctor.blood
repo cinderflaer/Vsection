@@ -1,0 +1,319 @@
+namespace linux_ns
+
+@derive(std.Eq, std.Show)
+pub struct ProbeResult {
+    pub ok: bool
+    pub code: i32
+    pub detail: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct CgroupStats {
+    pub memory_current_bytes: Option<u64>
+    pub memory_max_bytes: Option<u64>
+    pub pids_current: Option<u64>
+    pub pids_max: Option<u64>
+    pub cpu_usage_usec: Option<u64>
+}
+
+priv fn parse_probe_reply(reply: str, exit_code: u8) -> ProbeResult {
+    let trimmed = reply.trim()
+    if trimmed == "OK" && exit_code == 0 {
+        return ProbeResult { ok: true, code: 0, detail: "ok" }
+    }
+    if trimmed.starts_with("ERR:") {
+        let rest = trimmed[4..trimmed.len()]
+        let sep = rest.find(":") catch { NotFound => rest.len() }
+        if sep < rest.len() {
+            let code_str = rest[0..sep]
+            let detail = rest[(sep + 1)..rest.len()].clone()
+            let parsed_code = std.num.parse_i64(code_str) catch {
+                std.Malformed { .. } => -1i64
+                std.Overflow { .. } => -1i64
+            }
+            return ProbeResult { ok: false, code: parsed_code.to_i32(), detail: detail }
+        }
+        return ProbeResult { ok: false, code: -1, detail: rest.clone() }
+    }
+    ProbeResult {
+        ok: false
+        code: exit_code.to_i32()
+        detail: if trimmed.is_empty() { "probe child exited with code $exit_code" } else { trimmed }
+    }
+}
+
+/// Forks a short-lived child to test unprivileged user namespace creation and uid_map write.
+pub fn probe_userns() -> ProbeResult needs { Linux } {
+    let fds = Vec.filled<i32>(2, -1)
+    let pipe_res = try Linux.pipe(mut fds)
+    if pipe_res is .Err(e) {
+        let err = errno_error("pipe(probe_userns)", e)
+        return ProbeResult { ok: false, code: err.code, detail: err.msg }
+    }
+
+    let host_uid = Linux.getuid()
+    let pid_res = try Linux.fork()
+    let .Ok(pid) = pid_res else {
+        close_quiet(fds[0])
+        close_quiet(fds[1])
+        return ProbeResult { ok: false, code: -1, detail: "fork(probe_userns) failed" }
+    }
+
+    if pid == 0 {
+        close_quiet(fds[0])
+        let u_res = try Linux.unshare(CLONE_NEWUSER)
+        if u_res is .Err(e) {
+            let err = errno_error("unshare(CLONE_NEWUSER)", e)
+            let _ = try_write_all_fd(fds[1], std.text.into_bytes("ERR:${err.code}:${err.msg}").view_of())
+            close_quiet(fds[1])
+            Linux.exit_raw(1)
+        }
+        let sg_res = try write_file_raw("/proc/self/setgroups", "deny")
+        if sg_res is .Err(err) {
+            let _ = try_write_all_fd(fds[1], std.text.into_bytes("ERR:${err.code}:${err.msg}").view_of())
+            close_quiet(fds[1])
+            Linux.exit_raw(1)
+        }
+        let um_res = try write_file_raw("/proc/self/uid_map", "0 $host_uid 1\n")
+        if um_res is .Err(err) {
+            let _ = try_write_all_fd(fds[1], std.text.into_bytes("ERR:${err.code}:${err.msg}").view_of())
+            close_quiet(fds[1])
+            Linux.exit_raw(1)
+        }
+        let _ = try_write_all_fd(fds[1], std.bytes.of_str("OK"))
+        close_quiet(fds[1])
+        Linux.exit_raw(0)
+    }
+
+    close_quiet(fds[1])
+    let reply = read_all_fd(fds[0], 4096) catch { err => "ERR:${err.code}:${err.msg}" }
+    close_quiet(fds[0])
+    let st = waitpid_blocking(pid) catch { Error { .. } => 256 }
+    parse_probe_reply(reply, wait_status_to_exit_code(st))
+}
+
+/// Forks a short-lived child to test unprivileged userxattr overlayfs mount inside `tmp_dir`.
+/// Always cleans up `tmp_dir` with `wipe_dir_safe`.
+pub fn probe_overlayfs(tmp_dir: str) -> ProbeResult needs { Linux } {
+    if tmp_dir.is_empty() || tmp_dir == "/" {
+        return ProbeResult { ok: false, code: -1, detail: "invalid tmp_dir for overlayfs probe" }
+    }
+    defer {
+        let _ = try wipe_dir_safe(tmp_dir)
+    }
+    let mk_res = try mkdir_p(tmp_dir, 0o755)
+    if mk_res is .Err(err) {
+        return ProbeResult { ok: false, code: err.code, detail: err.msg }
+    }
+
+    let fds = Vec.filled<i32>(2, -1)
+    let pipe_res = try Linux.pipe(mut fds)
+    if pipe_res is .Err(e) {
+        let err = errno_error("pipe(probe_overlayfs)", e)
+        return ProbeResult { ok: false, code: err.code, detail: err.msg }
+    }
+
+    let host_uid = Linux.getuid()
+    let host_gid = Linux.getgid()
+    let pid_res = try Linux.fork()
+    let .Ok(pid) = pid_res else {
+        close_quiet(fds[0])
+        close_quiet(fds[1])
+        return ProbeResult { ok: false, code: -1, detail: "fork(probe_overlayfs) failed" }
+    }
+
+    if pid == 0 {
+        close_quiet(fds[0])
+        let u_res = try Linux.unshare(CLONE_NEWUSER | CLONE_NEWNS)
+        if u_res is .Err(e) {
+            let err = errno_error("unshare(CLONE_NEWUSER|CLONE_NEWNS)", e)
+            let _ = try_write_all_fd(fds[1], std.text.into_bytes("ERR:${err.code}:${err.msg}").view_of())
+            close_quiet(fds[1])
+            Linux.exit_raw(1)
+        }
+        let sg_res = try write_file_raw("/proc/self/setgroups", "deny")
+        if sg_res is .Err(err) {
+            let _ = try_write_all_fd(fds[1], std.text.into_bytes("ERR:${err.code}:${err.msg}").view_of())
+            close_quiet(fds[1])
+            Linux.exit_raw(1)
+        }
+        let um_res = try write_file_raw("/proc/self/uid_map", "0 $host_uid 1\n")
+        if um_res is .Err(err) {
+            let _ = try_write_all_fd(fds[1], std.text.into_bytes("ERR:${err.code}:${err.msg}").view_of())
+            close_quiet(fds[1])
+            Linux.exit_raw(1)
+        }
+        let gm_res = try write_file_raw("/proc/self/gid_map", "0 $host_gid 1\n")
+        if gm_res is .Err(err) {
+            let _ = try_write_all_fd(fds[1], std.text.into_bytes("ERR:${err.code}:${err.msg}").view_of())
+            close_quiet(fds[1])
+            Linux.exit_raw(1)
+        }
+
+        let lower = std.path.join(tmp_dir, "lower")
+        let upper = std.path.join(tmp_dir, "upper")
+        let work = std.path.join(tmp_dir, "work")
+        let merged = std.path.join(tmp_dir, "merged")
+        let dirs: Vec<str> = ["lower", "upper", "work", "merged"]
+        for d in dirs {
+            let d_res = try mkdir_rel(tmp_dir, d, 0o755)
+            if d_res is .Err(err) {
+                let _ = try_write_all_fd(fds[1], std.text.into_bytes("ERR:${err.code}:${err.msg}").view_of())
+                close_quiet(fds[1])
+                Linux.exit_raw(1)
+            }
+        }
+
+        let ovl_opts = "lowerdir=$lower,upperdir=$upper,workdir=$work,userxattr"
+        let m_res = try mount_fs("overlay", merged, "overlay", 0, .Some(ovl_opts))
+        if m_res is .Err(err) {
+            let _ = try_write_all_fd(fds[1], std.text.into_bytes("ERR:${err.code}:${err.msg}").view_of())
+            close_quiet(fds[1])
+            Linux.exit_raw(1)
+        }
+
+        provide { std.mem.Arena } {
+            let cmerged = cstr_or_err(merged) catch {
+                err => {
+                    let _ = try_write_all_fd(fds[1], std.text.into_bytes("ERR:${err.code}:${err.msg}").view_of())
+                    close_quiet(fds[1])
+                    Linux.exit_raw(1)
+                    c""
+                }
+            }
+            let umnt_res = try Linux.umount2(cmerged, MNT_DETACH)
+            if umnt_res is .Err(e) {
+                let err = errno_error("umount2($merged)", e)
+                let _ = try_write_all_fd(fds[1], std.text.into_bytes("ERR:${err.code}:${err.msg}").view_of())
+                close_quiet(fds[1])
+                Linux.exit_raw(1)
+            }
+        }
+
+        let _ = try_write_all_fd(fds[1], std.bytes.of_str("OK"))
+        close_quiet(fds[1])
+        Linux.exit_raw(0)
+    }
+
+    close_quiet(fds[1])
+    let reply = read_all_fd(fds[0], 4096) catch { err => "ERR:${err.code}:${err.msg}" }
+    close_quiet(fds[0])
+    let st = waitpid_blocking(pid) catch { Error { .. } => 256 }
+    parse_probe_reply(reply, wait_status_to_exit_code(st))
+}
+
+/// Calls `uname(2)` and returns `utsname.release` (offset 130, 65-byte field on x86_64 and aarch64).
+pub fn read_kernel_release() -> str needs { Linux } fails { Error } {
+    let buf = Vec.filled<u8>(UTSNAME_BUF_SIZE, 0u8)
+    let _ = Linux.uname(mut buf) catch {
+        e => fail errno_error("uname", e)
+    }
+    let end = UTSNAME_RELEASE_OFF
+    let limit = UTSNAME_RELEASE_OFF + UTSNAME_FIELD_LEN
+    while end < limit && buf[end] != 0u8 {
+        end += 1
+    }
+    std.text.from_utf8_slice(buf[UTSNAME_RELEASE_OFF..end]) catch {
+        std.Malformed { .. } => fail Error { code: -1, msg: "non-UTF-8 utsname release field" }
+    }
+}
+
+pub fn parse_cgroup_u64(text: str) -> Option<u64> {
+    let s = text.trim()
+    if s.is_empty() || s == "max" {
+        return .None
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+    }
+    let v = std.num.parse_u64(s) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(v)
+}
+
+pub fn parse_cpu_stat_usage_usec(text: str) -> Option<u64> {
+    for line in text.lines() {
+        let t = line.trim()
+        if t.starts_with("usage_usec ") || t.starts_with("usage_usec\t") {
+            let val = t[10..t.len()].trim()
+            return parse_cgroup_u64(val)
+        }
+    }
+    .None
+}
+
+pub fn parse_proc_status_vmrss_bytes(text: str) -> Option<u64> {
+    for line in text.lines() {
+        let t = line.trim()
+        if t.starts_with("VmRSS:") {
+            let rest = t[6..t.len()].trim()
+            let end = rest.len()
+            for i in 0..rest.len() {
+                let b = rest.byte(i)
+                if b == ' ' || b == '\t' {
+                    end = i
+                    break
+                }
+            }
+            let num_str = rest[0..end]
+            let .Some(kb) = parse_cgroup_u64(num_str) else { return .None }
+            if kb > std.u64.MAX / 1024 {
+                return .None
+            }
+            return .Some(kb * 1024)
+        }
+    }
+    .None
+}
+
+pub fn read_cgroup_stats(cgroup_path: str) -> CgroupStats needs { Linux } {
+    if cgroup_path.is_empty() {
+        return CgroupStats {
+            memory_current_bytes: .None
+            memory_max_bytes: .None
+            pids_current: .None
+            pids_max: .None
+            cpu_usage_usec: .None
+        }
+    }
+    let mem_cur: Option<u64> = match (try read_file_fd_text(std.path.join(cgroup_path, "memory.current"))) {
+        .Ok(s) => parse_cgroup_u64(s)
+        .Err(_) => .None
+    }
+    let mem_max: Option<u64> = match (try read_file_fd_text(std.path.join(cgroup_path, "memory.max"))) {
+        .Ok(s) => parse_cgroup_u64(s)
+        .Err(_) => .None
+    }
+    let pids_cur: Option<u64> = match (try read_file_fd_text(std.path.join(cgroup_path, "pids.current"))) {
+        .Ok(s) => parse_cgroup_u64(s)
+        .Err(_) => .None
+    }
+    let pids_max: Option<u64> = match (try read_file_fd_text(std.path.join(cgroup_path, "pids.max"))) {
+        .Ok(s) => parse_cgroup_u64(s)
+        .Err(_) => .None
+    }
+    let cpu_usec: Option<u64> = match (try read_file_fd_text(std.path.join(cgroup_path, "cpu.stat"))) {
+        .Ok(s) => parse_cpu_stat_usage_usec(s)
+        .Err(_) => .None
+    }
+    CgroupStats {
+        memory_current_bytes: mem_cur
+        memory_max_bytes: mem_max
+        pids_current: pids_cur
+        pids_max: pids_max
+        cpu_usage_usec: cpu_usec
+    }
+}
+
+pub fn read_proc_rss_bytes(pid: u64) -> Option<u64> needs { Linux } {
+    if pid == 0 {
+        return .None
+    }
+    let text = read_file_fd_text("/proc/$pid/status") catch { Error { .. } => return .None }
+    parse_proc_status_vmrss_bytes(text)
+}

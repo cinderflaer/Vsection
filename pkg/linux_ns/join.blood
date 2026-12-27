@@ -195,7 +195,78 @@ priv fn setup_nested_nonroot_user(req: ExecRequest) needs { Linux } fails { Erro
     }
 }
 
+@derive(Copy, std.Eq, std.Show)
+pub struct ExecOutcome {
+    pub exit_code: u8
+    pub timed_out: bool
+}
+
+priv fn wait_pidfd_with_deadline(pidfd: i32, timeout_ms: i64) -> bool needs { Linux } {
+    let deadline = monotonic_now_ms() + timeout_ms
+    let pfd = Vec.filled<u8>(8, 0u8)
+    while true {
+        let now = monotonic_now_ms()
+        let rem = deadline - now
+        if rem <= 0 {
+            return false
+        }
+        let poll_ms: i32 = if rem > 2147483647 { 2147483647 } else { rem.to_i32() }
+        put_i32_le(mut pfd, 0, pidfd)
+        put_i16_le(mut pfd, 4, POLLIN)
+        put_i16_le(mut pfd, 6, 0)
+        let ready = try Linux.poll(mut pfd, std.ffi.CNfds.from_u64(1), poll_ms)
+        match ready {
+            .Ok(n) => {
+                if n > 0 {
+                    return true
+                }
+            }
+            .Err(e) => {
+                if e.code == std.os.EINTR {
+                    continue
+                }
+                return false
+            }
+        }
+    }
+    false
+}
+
+priv fn wait_wnohang_with_deadline(child_pid: i32, timeout_ms: i64) -> Option<i32> needs { Linux } fails { Error } {
+    let deadline = monotonic_now_ms() + timeout_ms
+    let st = Vec.filled<i32>(1, 0)
+    while true {
+        let r = Linux.waitpid(child_pid, mut st, WNOHANG) catch {
+            e => {
+                if e.code == std.os.EINTR {
+                    continue
+                }
+                fail errno_error("waitpid(WNOHANG)", e)
+            }
+        }
+        if r > 0 {
+            return .Some(st[0])
+        }
+        let rem = deadline - monotonic_now_ms()
+        if rem <= 0 {
+            return .None
+        }
+        let step = if rem > 10 { 10 } else { rem }
+        sleep_ms(step)
+    }
+    .None
+}
+
+priv fn signal_process_group(child_pid: i32, sig: i32) needs { Linux } {
+    let _ = Linux.kill(-child_pid, sig) catch { std.os.Errno { .. } => 0i32 }
+    let _ = Linux.kill(child_pid, sig) catch { std.os.Errno { .. } => 0i32 }
+}
+
 pub fn join_and_exec(req: ExecRequest) -> u8 needs { Linux } fails { Error } {
+    join_and_exec_with_timeout(req, 0)?.exit_code
+}
+
+pub fn join_and_exec_with_timeout(req: ExecRequest, timeout_ms: i64) -> ExecOutcome needs { Linux } fails { Error } {
     if !is_anchor_alive(req.anchor_pid, req.anchor_start_ticks) {
         let apid = req.anchor_pid
         fail Error { code: std.os.ESRCH, msg: "anchor process $apid is not alive (or PID was reused)" }
@@ -249,6 +320,10 @@ pub fn join_and_exec(req: ExecRequest) -> u8 needs { Linux } fails { Error } {
     }
 
     if joiner_pid == 0 {
+        if timeout_ms > 0 {
+            // Put joiner and all guest descendants in a dedicated host-namespace process group.
+            let _ = Linux.setpgid(0, 0) catch { std.os.Errno { .. } => 0i32 }
+        }
         // Enter cgroup v2 before setns while host /sys/fs/cgroup is still visible.
         if !req.cgroup_path.is_empty() {
             write_cgroup_procs(req.cgroup_path, 0) catch {
@@ -378,6 +453,62 @@ pub fn join_and_exec(req: ExecRequest) -> u8 needs { Linux } fails { Error } {
     close_quiet(mnt_fd)
     close_quiet(user_fd)
 
-    let joiner_status = waitpid_blocking(joiner_pid)?
-    wait_status_to_exit_code(joiner_status)
+    if timeout_ms <= 0 {
+        let joiner_status = waitpid_blocking(joiner_pid)?
+        return ExecOutcome {
+            exit_code: wait_status_to_exit_code(joiner_status)
+            timed_out: false
+        }
+    }
+
+    // Best-effort parent-side setpgid to avoid race with child before timeout.
+    let _ = Linux.setpgid(joiner_pid, joiner_pid) catch { std.os.Errno { .. } => 0i32 }
+
+    let pidfd: i32 = -1
+    if (try host_abi()) is .Ok(abi) {
+        let pfd_res = try Linux.pidfd_open_sys(std.ffi.CLong.from_i64(abi.sys_pidfd_open), joiner_pid, 0)
+        if pfd_res is .Ok(raw_fd) {
+            pidfd = std.ffi.CLong.to_i64(raw_fd).to_i32()
+        }
+    }
+    defer close_quiet(pidfd)
+
+    if pidfd >= 0 {
+        if wait_pidfd_with_deadline(pidfd, timeout_ms) {
+            let joiner_status = waitpid_blocking(joiner_pid)?
+            return ExecOutcome {
+                exit_code: wait_status_to_exit_code(joiner_status)
+                timed_out: false
+            }
+        }
+        signal_process_group(joiner_pid, SIGTERM)
+        let _ = wait_pidfd_with_deadline(pidfd, 250)
+        // Always SIGKILL the process group before reaping so any descendant trapping SIGTERM is cleaned up.
+        signal_process_group(joiner_pid, SIGKILL)
+        let _ = waitpid_blocking(joiner_pid)?
+        return ExecOutcome {
+            exit_code: 124
+            timed_out: true
+        }
+    }
+
+    // Fallback path when pidfd_open is unavailable (e.g., ENOSYS).
+    if wait_wnohang_with_deadline(joiner_pid, timeout_ms)? is .Some(joiner_status) {
+        return ExecOutcome {
+            exit_code: wait_status_to_exit_code(joiner_status)
+            timed_out: false
+        }
+    }
+    signal_process_group(joiner_pid, SIGTERM)
+    let grace = wait_wnohang_with_deadline(joiner_pid, 250)?
+    if grace.is_none() {
+        signal_process_group(joiner_pid, SIGKILL)
+        let _ = waitpid_blocking(joiner_pid)?
+    } else {
+        let _ = Linux.kill(-joiner_pid, SIGKILL) catch { std.os.Errno { .. } => 0i32 }
+    }
+    ExecOutcome {
+        exit_code: 124
+        timed_out: true
+    }
 }

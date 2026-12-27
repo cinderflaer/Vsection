@@ -39,8 +39,9 @@ pub struct StatFields {
 }
 
 // `struct utsname` has 6 fields of 65 bytes each on all Linux architectures;
-// `machine` is field 4 (byte offset 4 * 65 = 260).
+// `release` is field 2 (byte offset 2 * 65 = 130) and `machine` is field 4 (byte offset 4 * 65 = 260).
 pub const UTSNAME_BUF_SIZE: u64 = 390
+pub const UTSNAME_RELEASE_OFF: u64 = 130
 pub const UTSNAME_MACHINE_OFF: u64 = 260
 pub const UTSNAME_FIELD_LEN: u64 = 65
 

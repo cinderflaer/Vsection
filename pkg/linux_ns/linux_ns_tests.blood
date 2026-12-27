@@ -166,6 +166,7 @@ test "live rootless namespace anchor, overlayfs, pivot_root, setns, and shutdown
             replay_whiteouts: []
             proxy_sock_host: ""
             store_host_dir: ""
+            port_forwards: []
         }
 
         // Launch run_anchor_main in a forked child with a readiness pipe
@@ -318,6 +319,7 @@ test "run_anchor_main writes ERR to ready_fd on early failure" {
             replay_whiteouts: []
             proxy_sock_host: ""
             store_host_dir: ""
+            port_forwards: []
         }
         let res = try run_anchor_main(long_dir, cfg, fds[1])
         assert res.is_err()
@@ -1534,5 +1536,357 @@ test "canonicalize_existing_path resolves symlinked directory and nested child" 
         let resolved_nested = canonicalize_existing_path(std.path.join(sym_dir, "sessions/demo"))?
         assert resolved_nested == expected_nested
         assert !resolved_nested.contains("sym_state")
+    }
+}
+
+test "join_and_exec_with_timeout handles normal exit and kills hung command" {
+    provide { Linux } {
+        let bin_dir = if stat_path_kind("/run/current-system/sw/bin")? == 1 {
+            "/run/current-system/sw/bin"
+        } else if stat_path_kind("/usr/bin")? == 1 {
+            "/usr/bin"
+        } else {
+            "/bin"
+        }
+        if stat_path_kind("$bin_dir/sh")? != 2 || stat_path_kind("$bin_dir/sleep")? != 2 {
+            return
+        }
+
+        let root = make_test_root("exec-timeout")?
+        defer {
+            let _ = try wipe_dir_safe(root)
+        }
+
+        let rootfs = std.path.join(root, "rootfs")
+        mkdir_p(std.path.join(rootfs, "etc"), 0o755)?
+        mkdir_p(std.path.join(rootfs, "tmp"), 0o755)?
+        mkdir_p(std.path.join(rootfs, "run"), 0o755)?
+        mkdir_p(std.path.join(rootfs, "dev"), 0o755)?
+        mkdir_p(std.path.join(rootfs, "proc"), 0o755)?
+        mkdir_p(std.path.join(rootfs, "work"), 0o755)?
+        mkdir_p(std.path.join(rootfs, "nix/store"), 0o755)?
+
+        let session_dir = std.path.join(root, "session")
+        let work_dir = std.path.join(session_dir, "work")
+        mkdir_p(work_dir, 0o755)?
+
+        let cfg = AnchorConfig {
+            session_dir: session_dir.clone()
+            rootfs_path: rootfs
+            workdir_host: work_dir
+            workdir_guest: "/work"
+            hostname: "vsection-timeout"
+            shell: "/bin/sh"
+            network: true
+            gui: false
+            wayland_host_sock: .None
+            caches: []
+            mounts: [
+                BindMount {
+                    host_path: bin_dir
+                    guest_path: "/bin"
+                    read_only: true
+                },
+            ]
+            user_name: "root"
+            user_uid: 0
+            user_gid: 0
+            user_home: "/root"
+            replay_whiteouts: []
+            proxy_sock_host: ""
+            store_host_dir: ""
+            port_forwards: []
+        }
+
+        let handle = spawn_anchor_direct(session_dir, cfg)?
+        let sock_path = std.path.join(session_dir, "anchor.sock")
+        defer {
+            let _ = try stop_anchor(sock_path, handle.pid, handle.start_ticks)
+        }
+
+        let fast_ok = join_and_exec_with_timeout(ExecRequest {
+            anchor_pid: handle.pid
+            anchor_start_ticks: handle.start_ticks
+            network: true
+            workdir: "/work"
+            program: "/bin/sh"
+            args: ["-c", "exit 0"]
+            env: ["PATH=/bin", "HOME=/root", "USER=root"]
+            cgroup_path: ""
+            user_name: "root"
+            user_uid: 0
+            user_gid: 0
+            user_home: "/root"
+        }, 5000)?
+        assert !fast_ok.timed_out
+        assert fast_ok.exit_code == 0
+
+        let fast_nz = join_and_exec_with_timeout(ExecRequest {
+            anchor_pid: handle.pid
+            anchor_start_ticks: handle.start_ticks
+            network: true
+            workdir: "/work"
+            program: "/bin/sh"
+            args: ["-c", "exit 7"]
+            env: ["PATH=/bin", "HOME=/root", "USER=root"]
+            cgroup_path: ""
+            user_name: "root"
+            user_uid: 0
+            user_gid: 0
+            user_home: "/root"
+        }, 5000)?
+        assert !fast_nz.timed_out
+        assert fast_nz.exit_code == 7
+
+        let hung = join_and_exec_with_timeout(ExecRequest {
+            anchor_pid: handle.pid
+            anchor_start_ticks: handle.start_ticks
+            network: true
+            workdir: "/work"
+            program: "/bin/sh"
+            args: ["-c", "sleep 30"]
+            env: ["PATH=/bin", "HOME=/root", "USER=root"]
+            cgroup_path: ""
+            user_name: "root"
+            user_uid: 0
+            user_gid: 0
+            user_home: "/root"
+        }, 200)?
+        assert hung.timed_out
+        assert hung.exit_code == 124
+
+        // Confirm no unreaped zombie child remains in the parent process.
+        let st = Vec.filled<i32>(1, 0)
+        let reap_res = try Linux.waitpid(-1, mut st, WNOHANG)
+        if reap_res is .Ok(rpid) {
+            assert rpid <= 0
+        }
+    }
+}
+
+test "isolated CLONE_NEWNET port forwarding roundtrips bytes and rejects EADDRINUSE" {
+    provide { Linux } {
+        let root = make_test_root("portfwd")?
+        defer {
+            let _ = try wipe_dir_safe(root)
+        }
+
+        let rootfs = std.path.join(root, "rootfs")
+        mkdir_p(std.path.join(rootfs, "etc"), 0o755)?
+        mkdir_p(std.path.join(rootfs, "tmp"), 0o755)?
+        mkdir_p(std.path.join(rootfs, "run"), 0o755)?
+        mkdir_p(std.path.join(rootfs, "dev"), 0o755)?
+        mkdir_p(std.path.join(rootfs, "proc"), 0o755)?
+        mkdir_p(std.path.join(rootfs, "work"), 0o755)?
+        mkdir_p(std.path.join(rootfs, "nix/store"), 0o755)?
+
+        let session_dir = std.path.join(root, "session")
+        let work_dir = std.path.join(session_dir, "work")
+        mkdir_p(work_dir, 0o755)?
+
+        // Pick a free ephemeral host TCP port.
+        let (probe_fd, host_port) = bind_loopback_tcp(0)?
+        close_quiet(probe_fd)
+
+        let guest_port: u16 = 18080
+        let sock_name = "p0.sock"
+        let cfg = AnchorConfig {
+            session_dir: session_dir.clone()
+            rootfs_path: rootfs
+            workdir_host: work_dir
+            workdir_guest: "/work"
+            hostname: "vsection-portfwd"
+            shell: "/bin/sh"
+            network: false
+            gui: false
+            wayland_host_sock: .None
+            caches: []
+            mounts: []
+            user_name: "root"
+            user_uid: 0
+            user_gid: 0
+            user_home: "/root"
+            replay_whiteouts: []
+            proxy_sock_host: ""
+            store_host_dir: ""
+            port_forwards: [
+                PortForwardSpec {
+                    host_ip: "127.0.0.1"
+                    host_port: host_port
+                    guest_port: guest_port
+                    sock_name: sock_name.clone()
+                },
+            ]
+        }
+
+        let anchor = spawn_anchor_direct(session_dir, cfg)?
+        let anchor_sock = std.path.join(session_dir, "anchor.sock")
+        defer {
+            let _ = try stop_anchor(anchor_sock, anchor.pid, anchor.start_ticks)
+        }
+
+        let host_sock_path = std.path.join(session_dir, "port_socks/$sock_name")
+        assert stat_path_kind(host_sock_path)? == 2
+
+        // Start a pure-Blood echo/reply listener inside the guest's isolated CLONE_NEWNET on 127.0.0.1:18080.
+        let user_fd = open_ns_fd(anchor.pid, "user")?
+        let net_fd = open_ns_fd(anchor.pid, "net") catch {
+            err => {
+                close_quiet(user_fd)
+                fail err
+            }
+        }
+        let srv_ready = Vec.filled<i32>(2, -1)
+        let _ = Linux.pipe(mut srv_ready) catch {
+            e => {
+                close_quiet(net_fd)
+                close_quiet(user_fd)
+                fail errno_error("pipe(guest_srv)", e)
+            }
+        }
+        let srv_pid = Linux.fork() catch {
+            e => {
+                close_quiet(srv_ready[0])
+                close_quiet(srv_ready[1])
+                close_quiet(net_fd)
+                close_quiet(user_fd)
+                fail errno_error("fork(guest_srv)", e)
+            }
+        }
+        if srv_pid == 0 {
+            close_quiet(srv_ready[0])
+            let _ = Linux.setns(user_fd, CLONE_NEWUSER) catch {
+                std.os.Errno { .. } => {
+                    let _ = try_write_all_fd(srv_ready[1], std.bytes.of_str("ERR:setns user"))
+                    Linux.exit_raw(1)
+                    0i32
+                }
+            }
+            let _ = Linux.setns(net_fd, CLONE_NEWNET) catch {
+                std.os.Errno { .. } => {
+                    let _ = try_write_all_fd(srv_ready[1], std.bytes.of_str("ERR:setns net"))
+                    Linux.exit_raw(1)
+                    0i32
+                }
+            }
+            close_quiet(net_fd)
+            close_quiet(user_fd)
+            let bres = try bind_loopback_tcp(guest_port)
+            let .Ok((lfd, _)) = bres else {
+                let _ = try_write_all_fd(srv_ready[1], std.bytes.of_str("ERR:bind guest"))
+                close_quiet(srv_ready[1])
+                Linux.exit_raw(1)
+                return
+            }
+            let _ = try_write_all_fd(srv_ready[1], std.bytes.of_str("OK"))
+            close_quiet(srv_ready[1])
+            let cres = try Linux.accept(lfd, .None, .None)
+            if cres is .Ok(cfd) {
+                let got = read_all_fd(cfd, 128) catch { err => "ERR:${err.msg}" }
+                if got == "PING-PORTFWD\n" {
+                    let _ = try_write_all_fd(cfd, std.bytes.of_str("PONG-FROM-GUEST\n"))
+                } else {
+                    let _ = try_write_all_fd(cfd, std.text.into_bytes("BAD:$got").view_of())
+                }
+                close_quiet(cfd)
+            }
+            close_quiet(lfd)
+            Linux.exit_raw(0)
+        }
+        close_quiet(net_fd)
+        close_quiet(user_fd)
+        close_quiet(srv_ready[1])
+        defer {
+            let _ = Linux.kill(srv_pid, SIGKILL) catch { std.os.Errno { .. } => 0i32 }
+            let _ = waitpid_blocking(srv_pid) catch { Error { .. } => 0i32 }
+        }
+        let srv_msg = read_all_fd(srv_ready[0], 256)?
+        close_quiet(srv_ready[0])
+        assert srv_msg == "OK"
+
+        let fwd = spawn_port_forwarder("127.0.0.1", host_port, host_sock_path)?
+        defer {
+            stop_process_best_effort(fwd.pid, fwd.start_ticks)
+        }
+        assert is_anchor_alive(fwd.pid, fwd.start_ticks)
+
+        // Binding an already-occupied host port must fail fast with EADDRINUSE.
+        let dup_res = try spawn_port_forwarder("127.0.0.1", host_port, host_sock_path)
+        assert dup_res.is_err()
+        if dup_res is .Err(err) {
+            assert err.msg.contains("EADDRINUSE") || err.msg.contains("bind(")
+        }
+
+        // Connect from host to 127.0.0.1:<host_port> and verify bidirectional payload roundtrip.
+        let lo: Vec<u8> = [127, 0, 0, 1]
+        let cli_fd = connect_upstream_tcp(false, lo, host_port)?
+        defer close_quiet(cli_fd)
+        write_all_fd(cli_fd, std.bytes.of_str("PING-PORTFWD\n"))?
+        let _ = Linux.shutdown(cli_fd, SHUT_WR) catch { std.os.Errno { .. } => 0i32 }
+        let reply = read_all_fd(cli_fd, 256)?
+        assert reply == "PONG-FROM-GUEST\n"
+
+        stop_process_by_pid_ticks(fwd.pid, fwd.start_ticks)?
+        assert !is_anchor_alive(fwd.pid, fwd.start_ticks)
+    }
+}
+
+test "doctor live probes probe_userns, probe_overlayfs, and read_kernel_release" {
+    provide { Linux } {
+        let u = probe_userns()
+        assert u.ok
+        assert u.code == 0
+
+        let ovl_dir = "/tmp/vsection-ovl-probe-test-${Linux.getpid()}"
+        let o = probe_overlayfs(ovl_dir)
+        assert o.ok
+        assert o.code == 0
+        assert stat_path_kind(ovl_dir)? == 0
+
+        let rel = read_kernel_release()?
+        assert !rel.is_empty()
+        assert rel.contains(".")
+    }
+}
+
+test "cgroup and proc status parsers and live read_proc_rss_bytes" {
+    assert parse_cgroup_u64("123456\n") == .Some(123456)
+    assert parse_cgroup_u64("  0  ") == .Some(0)
+    assert parse_cgroup_u64("max\n") == .None
+    assert parse_cgroup_u64("") == .None
+    assert parse_cgroup_u64("-5") == .None
+    assert parse_cgroup_u64("12abc") == .None
+
+    let cpu_txt = "usage_usec 9876543\nuser_usec 5000000\nsystem_usec 4876543\n"
+    assert parse_cpu_stat_usage_usec(cpu_txt) == .Some(9876543)
+    assert parse_cpu_stat_usage_usec("user_usec 10\n") == .None
+
+    let status_txt = "Name:\tvsection\nState:\tS (sleeping)\nVmPeak:\t   12000 kB\nVmRSS:\t    4096 kB\nThreads:\t1\n"
+    assert parse_proc_status_vmrss_bytes(status_txt) == .Some(4096 * 1024)
+    assert parse_proc_status_vmrss_bytes("Name:\tvsection\n") == .None
+
+    provide { Linux } {
+        let rss = read_proc_rss_bytes(current_pid())
+        assert rss.is_some()
+        if rss is .Some(bytes) {
+            assert bytes > 0
+        }
+
+        let dir = make_test_root("cg-stats")?
+        defer {
+            let _ = try wipe_dir_safe(dir)
+        }
+        write_test_file(std.path.join(dir, "memory.current"), "1048576\n")?
+        write_test_file(std.path.join(dir, "memory.max"), "max\n")?
+        write_test_file(std.path.join(dir, "pids.current"), "3\n")?
+        write_test_file(std.path.join(dir, "pids.max"), "64\n")?
+        write_test_file(std.path.join(dir, "cpu.stat"), cpu_txt)?
+
+        let stats = read_cgroup_stats(dir)
+        assert stats.memory_current_bytes == .Some(1048576)
+        assert stats.memory_max_bytes == .None
+        assert stats.pids_current == .Some(3)
+        assert stats.pids_max == .Some(64)
+        assert stats.cpu_usage_usec == .Some(9876543)
     }
 }
