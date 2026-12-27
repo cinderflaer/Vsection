@@ -204,3 +204,115 @@ jobs:
                 --generate-notes
             fi
           fi
+
+  publish-aur:
+    name: Publish AUR (vsection-bin)
+    needs: [publish]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Update and push AUR vsection-bin
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${AUR_SSH_PRIVATE_KEY:-}" ]]; then
+            echo "AUR_SSH_PRIVATE_KEY secret is not configured; skipping AUR publish."
+            exit 0
+          fi
+
+          tag="${GITHUB_REF_NAME}"
+          ver="${tag#v}"
+          if [[ ! "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Skipping AUR publish for non-semver tag: $tag"
+            exit 0
+          fi
+
+          sha_x64="$(awk '{print $1}' "dist/vsection-${tag}-linux-x86_64.tar.gz.sha256")"
+          sha_arm64="$(awk '{print $1}' "dist/vsection-${tag}-linux-aarch64.tar.gz.sha256")"
+          if [[ ! "$sha_x64" =~ ^[0-9a-f]{64}$ || ! "$sha_arm64" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "Invalid SHA-256 extracted from build artifacts" >&2
+            exit 1
+          fi
+
+          ssh_dir="$(mktemp -d)"
+          aur_dir="$(mktemp -d)"
+          trap 'rm -rf "$ssh_dir" "$aur_dir"' EXIT
+          chmod 700 "$ssh_dir"
+
+          (
+            umask 077
+            printf '%s' "$AUR_SSH_PRIVATE_KEY" | tr -d '\r' > "$ssh_dir/aur_key"
+            if [[ -n "$(tail -c 1 "$ssh_dir/aur_key")" ]]; then
+              printf '\n' >> "$ssh_dir/aur_key"
+            fi
+            chmod 600 "$ssh_dir/aur_key"
+          )
+          printf '%s\n' 'aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN' > "$ssh_dir/known_hosts"
+          chmod 644 "$ssh_dir/known_hosts"
+
+          export GIT_SSH_COMMAND="ssh -i ${ssh_dir}/aur_key -o UserKnownHostsFile=${ssh_dir}/known_hosts -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes"
+          git clone "ssh://aur@aur.archlinux.org/vsection-bin.git" "$aur_dir"
+
+          cp packaging/aur/PKGBUILD "$aur_dir/PKGBUILD"
+          sed -i \
+            -e "s/^pkgver=.*/pkgver=${ver}/" \
+            -e "s/^pkgrel=.*/pkgrel=1/" \
+            -e "s/^sha256sums_x86_64=.*/sha256sums_x86_64=('${sha_x64}')/" \
+            -e "s/^sha256sums_aarch64=.*/sha256sums_aarch64=('${sha_arm64}')/" \
+            "$aur_dir/PKGBUILD"
+          bash -n "$aur_dir/PKGBUILD"
+          grep -qxF "pkgver=${ver}" "$aur_dir/PKGBUILD"
+          grep -qxF "pkgrel=1" "$aur_dir/PKGBUILD"
+          grep -qxF "sha256sums_x86_64=('${sha_x64}')" "$aur_dir/PKGBUILD"
+          grep -qxF "sha256sums_aarch64=('${sha_arm64}')" "$aur_dir/PKGBUILD"
+
+          {
+            printf 'pkgbase = vsection-bin\n'
+            printf '\tpkgdesc = Reproducible, zero-Nix, rootless Linux FHS workspaces for coding agents\n'
+            printf '\tpkgver = %s\n' "$ver"
+            printf '\tpkgrel = 1\n'
+            printf '\turl = https://github.com/cinderflaer/Vsection\n'
+            printf '\tarch = x86_64\n'
+            printf '\tarch = aarch64\n'
+            printf '\tlicense = MIT\n'
+            printf '\tdepends = glibc\n'
+            printf '\tdepends = curl\n'
+            printf '\toptdepends = git: --clone and --worktree git workspace workflows\n'
+            printf '\toptdepends = xz: legacy .nar.xz archive decompression fallback\n'
+            printf '\toptdepends = systemd: cgroups v2 limits scopes and optional nspawn backend\n'
+            printf '\toptdepends = qemu-base: optional KVM microVM backend\n'
+            printf '\toptdepends = virtiofsd: shared filesystem for optional KVM microVM backend\n'
+            printf '\tprovides = vsection\n'
+            printf '\tconflicts = vsection\n'
+            printf '\toptions = !strip\n'
+            printf '\toptions = !debug\n'
+            printf '\tsource_x86_64 = vsection-bin-%s-x86_64.tar.gz::https://github.com/cinderflaer/Vsection/releases/download/v%s/vsection-v%s-linux-x86_64.tar.gz\n' "$ver" "$ver" "$ver"
+            printf '\tsha256sums_x86_64 = %s\n' "$sha_x64"
+            printf '\tsource_aarch64 = vsection-bin-%s-aarch64.tar.gz::https://github.com/cinderflaer/Vsection/releases/download/v%s/vsection-v%s-linux-aarch64.tar.gz\n' "$ver" "$ver" "$ver"
+            printf '\tsha256sums_aarch64 = %s\n' "$sha_arm64"
+            printf '\n'
+            printf 'pkgname = vsection-bin\n'
+          } > "$aur_dir/.SRCINFO"
+
+          cd "$aur_dir"
+          git config user.name "cinderflaer"
+          git config user.email "178374560+Wistyyy@users.noreply.github.com"
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "AUR vsection-bin already up to date for ${ver}-1."
+          else
+            git commit -m "Update vsection-bin to ${ver}-1"
+            git push origin HEAD:master
+          fi

@@ -8,6 +8,15 @@
 
 > **Ubuntu 24.04+ AppArmor note:** Ubuntu restricts unprivileged user namespaces by default (`kernel.apparmor_restrict_unprivileged_userns=1`). Vsection detects this and reports an actionable message; either add an AppArmor profile permitting `userns` for `vsection` or run `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`.
 
+## Install from AUR (Arch Linux)
+
+Install [`vsection-bin`](https://aur.archlinux.org/packages/vsection-bin) (prebuilt `x86_64` and `aarch64` release binaries, packaged in [`/packaging/aur/PKGBUILD`](/packaging/aur/PKGBUILD)):
+
+```sh
+yay -S vsection-bin
+# or: paru -S vsection-bin
+```
+
 ## Install Prebuilt Release Binary (`v0.0.3`)
 
 Download a SHA-256-verified tarball for `x86_64-linux` or `aarch64-linux` from [GitHub Releases](https://github.com/cinderflaer/Vsection/releases):

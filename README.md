@@ -88,7 +88,11 @@ vsection cache ls
 
 ### Build & Install
 
-Prebuilt SHA-256-verified tarballs for `x86_64-linux` and `aarch64-linux` ship on [GitHub Releases](https://github.com/cinderflaer/Vsection/releases) for `v0.0.3` (see [`/docs/GETTING_STARTED.md`](/docs/GETTING_STARTED.md#install-prebuilt-release-binary-v003) for the copy-paste install snippet).
+Prebuilt SHA-256-verified tarballs for `x86_64-linux` and `aarch64-linux` ship on [GitHub Releases](https://github.com/cinderflaer/Vsection/releases) for `v0.0.3` (see [`/docs/GETTING_STARTED.md`](/docs/GETTING_STARTED.md#install-prebuilt-release-binary-v003) for the copy-paste install snippet). On Arch Linux, install from the AUR ([`vsection-bin`](https://aur.archlinux.org/packages/vsection-bin)):
+
+```sh
+yay -S vsection-bin   # or: paru -S vsection-bin
+```
 
 ```sh
 # Or build from source on any Linux distro (requires Blood 0.0.24, clang, lld, curl)
