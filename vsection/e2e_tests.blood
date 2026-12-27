@@ -1591,6 +1591,8 @@ test "e2e live mcp server stdio lifecycle" {
         reqs.push_byte(10u8)
         reqs.push_str(r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"vsection_nonexistent","arguments":{}}}"#)
         reqs.push_byte(10u8)
+        reqs.push_str(r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"vsection_doctor","arguments":{"offline":true}}}"#)
+        reqs.push_byte(10u8)
 
         let cmd = std.sys.Command {
             program: bin
@@ -1622,7 +1624,7 @@ test "e2e live mcp server stdio lifecycle" {
         let out = child.close()?
         assert exit_code_of(out) == 0
 
-        // Expect exactly 8 response lines (notifications/initialized MUST produce zero output).
+        // Expect exactly 9 response lines (notifications/initialized MUST produce zero output).
         let resp_lines: Vec<str> = []
         for raw_line in out.stdout.lines() {
             let trimmed = raw_line.trim()
@@ -1630,8 +1632,8 @@ test "e2e live mcp server stdio lifecycle" {
                 resp_lines.push(trimmed)
             }
         }
-        if resp_lines.len() != 8 {
-            std.sys.Stdio.eprintln("MCP E2E expected 8 lines, got ${resp_lines.len()}:\nstdout:\n${out.stdout}\nstderr:\n${out.stderr}")
+        if resp_lines.len() != 9 {
+            std.sys.Stdio.eprintln("MCP E2E expected 9 lines, got ${resp_lines.len()}:\nstdout:\n${out.stdout}\nstderr:\n${out.stderr}")
             assert false
         }
 
@@ -1656,7 +1658,7 @@ test "e2e live mcp server stdio lifecycle" {
             let .Some(_) = next else { break }
             count += 1
         }
-        assert count == 16
+        assert count == 20
 
         let b4 = std.bytes.of_str(resp_lines[3])
         let r4 = parse_json_doc(b4.view_of())
@@ -1687,6 +1689,16 @@ test "e2e live mcp server stdio lifecycle" {
         let r8 = parse_json_doc(b8.view_of())
         assert r8.field("id")?.as_i64()? == 8
         assert r8.field("error")?.field("code")?.as_i64()? == -32602
+
+        let b9 = std.bytes.of_str(resp_lines[8])
+        let r9 = parse_json_doc(b9.view_of())
+        assert r9.field("id")?.as_i64()? == 9
+        assert !r9.field("result")?.field("isError")?.as_bool()?
+        let doc_text = r9.field("result")?.field("content")?.index(0)?.field("text")?.as_str()?
+        let doc_rep = std.json.decode<state.DoctorReport>(doc_text)?
+        assert doc_rep.ok
+        assert !doc_rep.arch.is_empty()
+        assert !doc_rep.kernel.is_empty()
 
         // Session directory must be completely wiped.
         let sdir = std.path.join(state_dir, "sessions/mcp-sess")
@@ -1833,5 +1845,508 @@ test "E2E symlinked VSECTION_STATE_DIR and VSECTION_CACHE_DIR resolve cleanly in
         let out = run_bin(bin, ["run", "--with", "jq", "--", "sh", "-c", "id -u && jq -n 2+2"], base, env)
         assert_cmd_ok("run --with jq via symlinked state/cache dirs", out)
         assert out.stdout == "0\n4\n"
+    }
+}
+
+test "e2e v004 doctor and completions" {
+    assert version_text().starts_with("vsection ")
+    provide { std.sys.Host } {
+        let .Some(bin) = find_release_binary() else { return }
+        let tmp = std.r#test.TempDir.with_prefix("vsection-e2e-v004-doc-")?
+        defer { let _ = try tmp.close() }
+        let base = tmp.path()
+        let state_dir = std.path.join(base, "state")
+        let cache_dir = std.path.join(base, "cache")
+        let home_dir = std.path.join(base, "home")
+        std.sys.Fs.make_dir_all(state_dir)?
+        std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.Fs.make_dir_all(home_dir)?
+        let env = build_test_env(state_dir, cache_dir, home_dir)
+
+        // 1. doctor --offline (human-readable)
+        let doc_txt = run_bin(bin, ["doctor", "--offline"], base, env)
+        assert_cmd_ok("doctor --offline", doc_txt)
+        assert doc_txt.stdout.contains("[PASS] userns")
+        assert doc_txt.stdout.contains("[PASS] overlayfs")
+
+        // 2. doctor --json --offline
+        let doc_json = run_bin(bin, ["doctor", "--json", "--offline"], base, env)
+        assert_cmd_ok("doctor --json --offline", doc_json)
+        let rep = std.json.decode<state.DoctorReport>(doc_json.stdout)?
+        assert rep.ok
+        assert !rep.arch.is_empty()
+        assert !rep.kernel.is_empty()
+        assert !rep.checks.is_empty()
+
+        // 3. completions bash / zsh / fish + bash -n syntax check + unsupported shell error
+        let shells: Vec<str> = ["bash", "zsh", "fish"]
+        for sh_name in shells {
+            let comp = run_bin(bin, ["completions", sh_name.clone()], base, env)
+            assert_cmd_ok("completions $sh_name", comp)
+            assert comp.stdout.contains("doctor")
+            assert comp.stdout.contains("fork")
+            assert comp.stdout.contains("stats")
+            assert comp.stdout.contains("outdated")
+            if sh_name == "fish" {
+                assert comp.stdout.contains("-l publish")
+                assert comp.stdout.contains("-l timeout")
+                assert comp.stdout.contains("-l ttl")
+            } else {
+                assert comp.stdout.contains("--publish")
+                assert comp.stdout.contains("--timeout")
+                assert comp.stdout.contains("--ttl")
+            }
+            if sh_name == "bash" {
+                let bash_file = std.path.join(base, "vsection.bash")
+                write_file_str(bash_file, comp.stdout)
+                let chk = run_bin("bash", ["-n", bash_file], base, env)
+                assert_cmd_ok("bash -n completions", chk)
+            }
+        }
+        let bad_sh = run_bin(bin, ["completions", "tcsh"], base, env)
+        assert exit_code_of(bad_sh) != 0
+    }
+}
+
+priv fn copy_frozen_repo_conf(work_proj: str, extra_top_toml: str) -> str needs { std.sys.Fs } {
+    let raw_conf = read_file_str("system.conf")
+    let trimmed = ""
+    for line in raw_conf.lines() {
+        if line.trim() == "[setup]" {
+            break
+        }
+        trimmed.push(line)
+        trimmed.push("\n")
+    }
+    let conf_path = std.path.join(work_proj, "system.conf")
+    let lock_path = std.path.join(work_proj, "system.lock")
+    write_file_str(conf_path, "$extra_top_toml$trimmed")
+    write_file_str(lock_path, read_file_str("system.lock"))
+    conf_path
+}
+
+test "e2e v004 env injection passthrough and zero secret persistence" {
+    assert version_text().starts_with("vsection ")
+    provide { std.sys.Host } {
+        let .Some(bin) = find_release_binary() else { return }
+        let tmp = std.r#test.TempDir.with_prefix("vsection-e2e-v004-env-")?
+        defer { let _ = try tmp.close() }
+        let base = tmp.path()
+        let state_dir = std.path.join(base, "state")
+        let cache_dir = std.path.join(base, "cache")
+        let home_dir = std.path.join(base, "home")
+        let work_proj = std.path.join(base, "proj")
+        std.sys.Fs.make_dir_all(state_dir)?
+        std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.Fs.make_dir_all(home_dir)?
+        std.sys.Fs.make_dir_all(work_proj)?
+        let env = build_test_env(state_dir, cache_dir, home_dir)
+
+        let conf_path = copy_frozen_repo_conf(work_proj, "env_passthrough = [\"VSECTION_E2E_HOST_SECRET\"]\n")
+
+        let dotenv_path = std.path.join(work_proj, "test.env")
+        write_file_str(dotenv_path, "FROM_FILE=file1\nOVERRIDE_ME=from_file\n")
+
+        let secret_env = env.clone()
+        secret_env.push("VSECTION_E2E_HOST_SECRET=secret-val-99")
+
+        let up_res = run_bin(bin, ["up", "--name", "env-e2e", "-c", conf_path.clone(), "--frozen"], work_proj, secret_env)
+        assert_cmd_ok("up env-e2e", up_res)
+        defer {
+            let _ = run_bin(bin, ["down", "env-e2e"], work_proj, env)
+        }
+
+        let exec_res = run_bin(
+            bin,
+            [
+                "exec",
+                "env-e2e",
+                "--env-file",
+                dotenv_path,
+                "-e",
+                "OVERRIDE_ME=from_flag",
+                "-e",
+                "EXPLICIT=yes",
+                "--",
+                "sh",
+                "-c",
+                "printf '%s|%s|%s|%s\n' \"$$VSECTION_E2E_HOST_SECRET\" \"$$FROM_FILE\" \"$$OVERRIDE_ME\" \"$$EXPLICIT\"",
+            ],
+            work_proj,
+            secret_env,
+        )
+        assert_cmd_ok("exec env injection", exec_res)
+        assert exec_res.stdout == "secret-val-99|file1|from_flag|yes\n"
+
+        // Zero secret persistence in session.json
+        let sj_path = std.path.join(state_dir, "sessions/env-e2e/session.json")
+        let sj_txt = read_file_str(sj_path)
+        assert !sj_txt.contains("secret-val-99")
+        assert !sj_txt.contains("from_flag")
+        assert !sj_txt.contains("file1")
+    }
+}
+
+test "e2e v004 exec and run timeout" {
+    assert version_text().starts_with("vsection ")
+    provide { std.sys.Host } {
+        let .Some(bin) = find_release_binary() else { return }
+        let tmp = std.r#test.TempDir.with_prefix("vsection-e2e-v004-timeout-")?
+        defer { let _ = try tmp.close() }
+        let base = tmp.path()
+        let state_dir = std.path.join(base, "state")
+        let cache_dir = std.path.join(base, "cache")
+        let home_dir = std.path.join(base, "home")
+        let work_proj = std.path.join(base, "proj")
+        std.sys.Fs.make_dir_all(state_dir)?
+        std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.Fs.make_dir_all(home_dir)?
+        std.sys.Fs.make_dir_all(work_proj)?
+        let env = build_test_env(state_dir, cache_dir, home_dir)
+
+        let conf_path = copy_frozen_repo_conf(work_proj, "")
+
+        // 1. exec --timeout
+        let up_res = run_bin(bin, ["up", "--name", "to-e2e", "-c", conf_path.clone(), "--frozen"], work_proj, env)
+        assert_cmd_ok("up to-e2e", up_res)
+        let exec_to = run_bin(
+            bin,
+            ["exec", "to-e2e", "--timeout", "300ms", "--", "sh", "-c", "sleep 30"],
+            work_proj,
+            env,
+        )
+        assert exit_code_of(exec_to) == 124
+        assert exec_to.stderr.contains("timed out")
+
+        let down_res = run_bin(bin, ["down", "to-e2e"], work_proj, env)
+        assert_cmd_ok("down to-e2e", down_res)
+
+        // 2. run --timeout (must exit 124 AND wipe session directory)
+        let run_to = run_bin(
+            bin,
+            ["run", "-c", conf_path, "--frozen", "--timeout", "300ms", "--", "sh", "-c", "sleep 30"],
+            work_proj,
+            env,
+        )
+        assert exit_code_of(run_to) == 124
+        assert run_to.stderr.contains("timed out")
+        assert dir_entry_count(std.path.join(state_dir, "sessions")) == 0
+    }
+}
+
+test "e2e v004 isolated port forwarding with no-net" {
+    assert version_text().starts_with("vsection ")
+    provide { std.sys.Host, linux_ns.Linux } {
+        let .Some(bin) = find_release_binary() else { return }
+        let tmp = std.r#test.TempDir.with_prefix("vsection-e2e-v004-pf-")?
+        defer { let _ = try tmp.close() }
+        let base = tmp.path()
+        let state_dir = std.path.join(base, "state")
+        let cache_dir = std.path.join(base, "cache")
+        let home_dir = std.path.join(base, "home")
+        let work_proj = std.path.join(base, "proj")
+        std.sys.Fs.make_dir_all(state_dir)?
+        std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.Fs.make_dir_all(home_dir)?
+        std.sys.Fs.make_dir_all(work_proj)?
+        let env = build_test_env(state_dir, cache_dir, home_dir)
+
+        // Allocate a free ephemeral port dynamically, then release it immediately.
+        let (probe_srv, free_port) = linux_ns.spawn_test_http_server("probe")?
+        linux_ns.stop_proxy(probe_srv.pid, probe_srv.start_ticks)
+
+        let conf_path = std.path.join(work_proj, "system.conf")
+        let init_res = run_bin(bin, ["init", "--name", "pftest", "--packages", "python3", conf_path.clone()], work_proj, env)
+        assert_cmd_ok("init pftest", init_res)
+
+        let up_res = run_bin(
+            bin,
+            [
+                "up",
+                "--name",
+                "pf-e2e",
+                "--no-net",
+                "-p",
+                "127.0.0.1:$free_port:18088",
+                "--frozen",
+                "-c",
+                conf_path,
+            ],
+            work_proj,
+            env,
+        )
+        assert_cmd_ok("up pf-e2e", up_res)
+        defer {
+            let _ = run_bin(bin, ["down", "pf-e2e"], work_proj, env)
+        }
+
+        // Verify guest outbound network is isolated (--no-net: only loopback lo exists)
+        let netdev = run_bin(
+            bin,
+            ["exec", "pf-e2e", "--", "sh", "-c", "awk -F: 'NR>2 {gsub(/ /,\"\",$$1); print $$1}' /proc/net/dev"],
+            work_proj,
+            env,
+        )
+        assert_cmd_ok("check lo only", netdev)
+        assert netdev.stdout.trim() == "lo"
+
+        // Record forwarder helper PIDs before teardown
+        let sj_path = std.path.join(state_dir, "sessions/pf-e2e/session.json")
+        let rec = state.decode_session(read_file_str(sj_path))?
+        assert !rec.helper_pids.is_empty()
+        for i in 0..rec.helper_pids.len() {
+            assert linux_ns.is_anchor_alive(rec.helper_pids[i], rec.helper_start_ticks[i])
+        }
+
+        // Start tiny HTTP server inside the guest on 127.0.0.1:18088
+        let py_srv = "import http.server\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200)\n        self.end_headers()\n        self.wfile.write(b'PF_E2E_OK')\n    def log_message(self, *a): pass\nhttp.server.HTTPServer(('127.0.0.1', 18088), H).serve_forever()\n"
+        let srv_file = std.path.join(state_dir, "sessions/pf-e2e/work/srv.py")
+        write_file_str(srv_file, py_srv)
+
+        let start_srv = run_bin(
+            bin,
+            ["exec", "pf-e2e", "--", "sh", "-c", "python3 /work/srv.py >/dev/null 2>&1 </dev/null &"],
+            work_proj,
+            env,
+        )
+        assert_cmd_ok("start guest python3 http server", start_srv)
+
+        // From the host, retry curl up to 3s for guest listener readiness
+        let got_body = ""
+        for _ in 0..30 {
+            let curl_res = run_bin(
+                "curl",
+                ["-fsS", "--max-time", "1", "http://127.0.0.1:$free_port/"],
+                work_proj,
+                env,
+            )
+            if exit_code_of(curl_res) == 0 {
+                got_body = curl_res.stdout
+                break
+            }
+            let _ = run_bin("sleep", ["0.1"], work_proj, env)
+        }
+        assert got_body == "PF_E2E_OK"
+
+        // Tear down and verify forwarder processes are reaped and host port is released
+        let down_res = run_bin(bin, ["down", "pf-e2e"], work_proj, env)
+        assert_cmd_ok("down pf-e2e", down_res)
+        for i in 0..rec.helper_pids.len() {
+            assert !linux_ns.is_anchor_alive(rec.helper_pids[i], rec.helper_start_ticks[i])
+        }
+        let after_down = run_bin(
+            "curl",
+            ["-fsS", "--max-time", "1", "http://127.0.0.1:$free_port/"],
+            work_proj,
+            env,
+        )
+        assert exit_code_of(after_down) != 0
+    }
+}
+
+test "e2e v004 session idle ttl and cache prune" {
+    assert version_text().starts_with("vsection ")
+    provide { std.sys.Host } {
+        let .Some(bin) = find_release_binary() else { return }
+        let tmp = std.r#test.TempDir.with_prefix("vsection-e2e-v004-ttl-")?
+        defer { let _ = try tmp.close() }
+        let base = tmp.path()
+        let state_dir = std.path.join(base, "state")
+        let cache_dir = std.path.join(base, "cache")
+        let home_dir = std.path.join(base, "home")
+        let work_proj = std.path.join(base, "proj")
+        std.sys.Fs.make_dir_all(state_dir)?
+        std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.Fs.make_dir_all(home_dir)?
+        std.sys.Fs.make_dir_all(work_proj)?
+        let env = build_test_env(state_dir, cache_dir, home_dir)
+
+        let conf_path = copy_frozen_repo_conf(work_proj, "")
+
+        let up_res = run_bin(
+            bin,
+            ["up", "--name", "ttl-e2e", "--ttl", "1s", "--frozen", "-c", conf_path],
+            work_proj,
+            env,
+        )
+        assert_cmd_ok("up ttl-e2e", up_res)
+        defer {
+            let _ = run_bin(bin, ["down", "ttl-e2e"], work_proj, env)
+        }
+
+        // Functional expiry wait (2s > 1s TTL)
+        let _ = run_bin("sleep", ["2"], work_proj, env)
+
+        let dry = run_bin(bin, ["cache", "prune", "--dry-run"], work_proj, env)
+        assert_cmd_ok("cache prune --dry-run", dry)
+        assert dry.stdout.contains("ttl-e2e")
+
+        let pruned = run_bin(bin, ["cache", "prune"], work_proj, env)
+        assert_cmd_ok("cache prune", pruned)
+        assert pruned.stdout.contains("ttl-e2e")
+
+        let ls_after = run_bin(bin, ["ls", "--json"], work_proj, env)
+        assert_cmd_ok("ls --json after prune", ls_after)
+        assert !ls_after.stdout.contains("ttl-e2e")
+
+        let sdir = std.path.join(state_dir, "sessions/ttl-e2e")
+        assert !(std.sys.Fs.exists(sdir) catch { std.sys.IoError { .. } => true })
+    }
+}
+
+test "e2e v004 instant cow fork and stats" {
+    assert version_text().starts_with("vsection ")
+    provide { std.sys.Host } {
+        let .Some(bin) = find_release_binary() else { return }
+        let tmp = std.r#test.TempDir.with_prefix("vsection-e2e-v004-fork-")?
+        defer { let _ = try tmp.close() }
+        let base = tmp.path()
+        let state_dir = std.path.join(base, "state")
+        let cache_dir = std.path.join(base, "cache")
+        let home_dir = std.path.join(base, "home")
+        let work_proj = std.path.join(base, "proj")
+        std.sys.Fs.make_dir_all(state_dir)?
+        std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.Fs.make_dir_all(home_dir)?
+        std.sys.Fs.make_dir_all(work_proj)?
+        let env = build_test_env(state_dir, cache_dir, home_dir)
+
+        let conf_path = copy_frozen_repo_conf(work_proj, "")
+
+        let up_res = run_bin(
+            bin,
+            ["up", "--name", "fork-src", "--frozen", "-c", conf_path],
+            work_proj,
+            env,
+        )
+        assert_cmd_ok("up fork-src", up_res)
+        defer {
+            let _ = run_bin(bin, ["down", "fork-src"], work_proj, env)
+        }
+
+        // Create work/ file, upper/ file, and delete a lower-layer file to create a whiteout
+        let seed = run_bin(
+            bin,
+            [
+                "exec",
+                "fork-src",
+                "--",
+                "sh",
+                "-c",
+                "printf v1 > /work/hello.txt && printf u1 > /etc/fork-upper && rm /usr/bin/jq",
+            ],
+            work_proj,
+            env,
+        )
+        assert_cmd_ok("seed fork-src state", seed)
+
+        // Verify `vsection stats fork-src --json`
+        let stats_res = run_bin(bin, ["stats", "fork-src", "--json"], work_proj, env)
+        assert_cmd_ok("stats fork-src --json", stats_res)
+        let st = std.json.decode<state.SessionStats>(stats_res.stdout)?
+        assert st.id == "fork-src"
+        assert st.status == "alive"
+        assert st.pid > 0
+        assert st.work_bytes > 0
+        assert st.total_bytes > 0
+        assert st.rss_bytes.is_some()
+
+        // Fork fork-src -> fork-dst
+        let fork_res = run_bin(bin, ["fork", "fork-src", "fork-dst"], work_proj, env)
+        assert_cmd_ok("fork fork-src fork-dst", fork_res)
+        defer {
+            let _ = run_bin(bin, ["down", "fork-dst"], work_proj, env)
+        }
+
+        // Verify fork-dst inherited work/, upper/, AND whiteout
+        let dst_check = run_bin(
+            bin,
+            [
+                "exec",
+                "fork-dst",
+                "--",
+                "sh",
+                "-c",
+                "test ! -e /usr/bin/jq && printf '%s|%s\n' \"$$(cat /work/hello.txt)\" \"$$(cat /etc/fork-upper)\"",
+            ],
+            work_proj,
+            env,
+        )
+        assert_cmd_ok("verify fork-dst inherited state and whiteout", dst_check)
+        assert dst_check.stdout == "v1|u1\n"
+
+        // Mutate fork-dst and verify fork-src is completely isolated
+        let dst_mut = run_bin(
+            bin,
+            ["exec", "fork-dst", "--", "sh", "-c", "printf v2 > /work/hello.txt && printf u2 > /etc/fork-upper"],
+            work_proj,
+            env,
+        )
+        assert_cmd_ok("mutate fork-dst", dst_mut)
+
+        let src_check = run_bin(
+            bin,
+            [
+                "exec",
+                "fork-src",
+                "--",
+                "sh",
+                "-c",
+                "printf '%s|%s\n' \"$$(cat /work/hello.txt)\" \"$$(cat /etc/fork-upper)\"",
+            ],
+            work_proj,
+            env,
+        )
+        assert_cmd_ok("verify fork-src untouched", src_check)
+        assert src_check.stdout == "v1|u1\n"
+
+        // Tear down both cleanly
+        assert_cmd_ok("down fork-dst", run_bin(bin, ["down", "fork-dst"], work_proj, env))
+        assert_cmd_ok("down fork-src", run_bin(bin, ["down", "fork-src"], work_proj, env))
+        assert !(std.sys.Fs.exists(std.path.join(state_dir, "sessions/fork-dst")) catch { std.sys.IoError { .. } => true })
+        assert !(std.sys.Fs.exists(std.path.join(state_dir, "sessions/fork-src")) catch { std.sys.IoError { .. } => true })
+    }
+}
+
+test "e2e v004 outdated command" {
+    assert version_text().starts_with("vsection ")
+    provide { std.sys.Host } {
+        let .Some(bin) = find_release_binary() else { return }
+        let tmp = std.r#test.TempDir.with_prefix("vsection-e2e-v004-outdated-")?
+        defer { let _ = try tmp.close() }
+        let base = tmp.path()
+        let state_dir = std.path.join(base, "state")
+        let cache_dir = std.path.join(base, "cache")
+        let home_dir = std.path.join(base, "home")
+        let work_proj = std.path.join(base, "proj")
+        std.sys.Fs.make_dir_all(state_dir)?
+        std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.Fs.make_dir_all(home_dir)?
+        std.sys.Fs.make_dir_all(work_proj)?
+        let env = build_test_env(state_dir, cache_dir, home_dir)
+
+        // 1. Missing lockfile returns actionable non-zero error
+        let nolock_conf = std.path.join(work_proj, "nolock.conf")
+        write_file_str(nolock_conf, "name = \"nolock\"\nchannel = \"26.05\"\napps = [\"jq\"]\n")
+        let miss = run_bin(bin, ["outdated", "-c", nolock_conf], work_proj, env)
+        assert exit_code_of(miss) != 0
+        assert miss.stderr.contains("no lockfile found")
+
+        // 2. Real system.conf + system.lock copied to temp dir: exit 0, valid OutdatedReport, byte-identical lockfile
+        let repo_conf = read_file_str("system.conf")
+        let repo_lock = read_file_str("system.lock")
+        let tmp_conf = std.path.join(work_proj, "system.conf")
+        let tmp_lock = std.path.join(work_proj, "system.lock")
+        write_file_str(tmp_conf, repo_conf)
+        write_file_str(tmp_lock, repo_lock)
+
+        let out = run_bin(bin, ["outdated", "-c", tmp_conf, "--json"], work_proj, env)
+        assert_cmd_ok("outdated -c system.conf --json", out)
+        let rep = std.json.decode<state.OutdatedReport>(out.stdout)?
+        assert rep.channel == "26.05"
+        assert !rep.items.is_empty()
+
+        let lock_after = read_file_str(tmp_lock)
+        assert lock_after == repo_lock
     }
 }

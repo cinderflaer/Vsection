@@ -3244,9 +3244,14 @@ priv fn read_first_cmd_line(program: str, args: Vec<str>) -> Option<str> needs {
     .Some("ok")
 }
 
+@derive(Copy)
+pub struct DoctorOptions {
+    pub as_json: bool
+    pub offline: bool
+}
+
 pub fn cmd_doctor(
-    as_json: bool,
-    offline: bool,
+    opts: DoctorOptions,
 ) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, linux_ns.Linux } fails { CliError } {
     let arch_opt = try linux_ns.detect_host_arch()
     let arch_str = match arch_opt {
@@ -3401,7 +3406,7 @@ pub fn cmd_doctor(
     })
 
     // 10. cache.nixos.org (optional, skipped when --offline)
-    if !offline {
+    if !opts.offline {
         let net_ok = if curl_bin is .Some(cb) {
             let cmd = std.sys.Command {
                 program: cb
@@ -3447,7 +3452,7 @@ pub fn cmd_doctor(
     }
 
     let out = ""
-    if as_json {
+    if opts.as_json {
         out = std.json.encode(report)
         out.push("\n")
     } else {
