@@ -1,0 +1,285 @@
+namespace conf
+
+priv fn catalog_app_names_spaced() -> str {
+    let entries = search_catalog("")
+    let names: Vec<str> = []
+    for e in entries {
+        names.push(e.name.clone())
+    }
+    std.text.join(names, " ")
+}
+
+priv fn render_bash_completions(apps_spaced: str) -> str {
+    let subcmds = "init add remove rm search update lock build up enter login shell exec path diff export ls status down destroy snapshot reset fork stats outdated doctor completions run cache mcp"
+    let flags = "--config --frozen --name --with --clone --copy --worktree --branch --mode --no-net --network --allow-host --gui --user --memory-max --pids-max --cpu-quota --env --env-file --publish --timeout --ttl --keep-on-fail --print-path --json --offline --dry-run --all"
+    let session_cmds = "enter|login|shell|exec|path|diff|export|down|destroy|snapshot|reset|fork|stats|status"
+    let out = r#"# bash completion for vsection
+_vsection_sessions() {
+    vsection ls 2>/dev/null | awk 'NR>1 && NF>0 {print $1}'
+}
+
+_vsection() {
+    local cur prev cmd
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+    cmd=""
+    local i
+    for ((i=1; i < COMP_CWORD; i++)); do
+        case "${COMP_WORDS[i]}" in
+            -*) ;;
+            *) cmd="${COMP_WORDS[i]}"; break ;;
+        esac
+    done
+
+    local subcmds=""#
+    out.push(subcmds)
+    out.push(r#""
+    local flags=""#)
+    out.push(flags)
+    out.push(r#""
+    local apps=""#)
+    out.push(apps_spaced)
+    out.push(r#""
+
+    if [[ -z "$cmd" ]]; then
+        if [[ "$cur" == -* ]]; then
+            COMPREPLY=( $(compgen -W "$flags" -- "$cur") )
+        else
+            COMPREPLY=( $(compgen -W "$subcmds" -- "$cur") )
+        fi
+        return 0
+    fi
+
+    case "$prev" in
+        --with)
+            COMPREPLY=( $(compgen -W "$apps" -- "$cur") )
+            return 0
+            ;;
+        --mode)
+            COMPREPLY=( $(compgen -W "ns nspawn vm" -- "$cur") )
+            return 0
+            ;;
+        --network)
+            COMPREPLY=( $(compgen -W "host none allowlist" -- "$cur") )
+            return 0
+            ;;
+        --config|--env-file)
+            COMPREPLY=( $(compgen -f -- "$cur") )
+            return 0
+            ;;
+    esac
+
+    if [[ "$cur" == -* ]]; then
+        COMPREPLY=( $(compgen -W "$flags" -- "$cur") )
+        return 0
+    fi
+
+    case "$cmd" in
+        add|remove|rm)
+            COMPREPLY=( $(compgen -W "$apps" -- "$cur") )
+            ;;
+        completions)
+            COMPREPLY=( $(compgen -W "bash zsh fish" -- "$cur") )
+            ;;
+        cache)
+            COMPREPLY=( $(compgen -W "ls prune" -- "$cur") )
+            ;;
+        "#)
+    out.push(session_cmds)
+    out.push(r#")
+            COMPREPLY=( $(compgen -W "$(_vsection_sessions)" -- "$cur") )
+            ;;
+        *)
+            COMPREPLY=( $(compgen -W "$flags" -- "$cur") )
+            ;;
+    esac
+}
+complete -F _vsection vsection
+"#)
+    out
+}
+
+priv fn render_zsh_completions(apps_spaced: str) -> str {
+    let out = r#"#compdef vsection
+
+_vsection_sessions() {
+    local -a sessions
+    sessions=(${(f)"$(vsection ls 2>/dev/null | awk 'NR>1 && NF>0 {print $1}')"})
+    _describe -t sessions 'vsection session' sessions
+}
+
+_vsection_apps() {
+    local -a apps
+    apps=("#
+    out.push(apps_spaced)
+    out.push(r#")
+    _describe -t apps 'vsection app' apps
+}
+
+_vsection() {
+    local -a subcommands flags
+    subcommands=(
+        'init:Create a system.conf'
+        'add:Add apps to system.conf'
+        'remove:Remove apps from system.conf'
+        'rm:Remove apps from system.conf'
+        'search:Search curated app catalog'
+        'update:Update system.lock'
+        'lock:Generate or verify system.lock'
+        'build:Build rootfs image'
+        'up:Start a sandbox session'
+        'enter:Enter a running session'
+        'login:Enter a running session'
+        'shell:Enter a running session'
+        'exec:Run a command inside a session'
+        'path:Print session work directory'
+        'diff:Show changed files in a session'
+        'export:Export files from a session'
+        'ls:List sessions'
+        'status:Show session status'
+        'down:Stop and remove a session'
+        'destroy:Stop and remove a session'
+        'snapshot:Create or list snapshots'
+        'reset:Restore session to a snapshot'
+        'fork:Fork an existing session'
+        'stats:Show session resource usage'
+        'outdated:Check for outdated locked apps'
+        'doctor:Run host environment diagnostics'
+        'completions:Generate shell completions'
+        'run:Run a one-shot command in a disposable session'
+        'cache:Manage persistent caches'
+        'mcp:Run MCP stdio server'
+    )
+    flags=(
+        '--config[Path to system.conf]:file:_files'
+        '--frozen[Require matching lockfile without network]'
+        '--name[Session name]:name:'
+        '--with[Additional app]:app:_vsection_apps'
+        '--clone[Clone git repository]:url:'
+        '--copy[Copy host directory]:dir:_directories'
+        '--worktree[Create git worktree]:repo:_directories'
+        '--branch[Git branch for worktree]:branch:'
+        '--mode[Isolation backend]:mode:(ns nspawn vm)'
+        '--no-net[Disable network access]'
+        '--network[Network mode]:mode:(host none allowlist)'
+        '--allow-host[Allowlisted host]:host:'
+        '--gui[Enable GUI passthrough]'
+        '--user[Guest user spec]:user:'
+        '--memory-max[Memory limit]:size:'
+        '--pids-max[Max PIDs limit]:count:'
+        '--cpu-quota[CPU quota]:quota:'
+        '--env[Inject environment variable]:kv:'
+        '--env-file[Load dotenv file]:file:_files'
+        '--publish[Publish port]:spec:'
+        '--timeout[Command timeout]:duration:'
+        '--ttl[Session idle TTL]:duration:'
+        '--keep-on-fail[Keep session on failure]'
+        '--print-path[Print work directory path]'
+        '--json[Emit JSON output]'
+        '--offline[Disable network fetches]'
+        '--dry-run[Preview actions without applying]'
+        '--all[Apply to all items]'
+    )
+
+    if (( CURRENT == 2 )); then
+        _describe -t subcommands 'vsection command' subcommands
+        return
+    fi
+
+    case "$words[2]" in
+        add|remove|rm)
+            _arguments $flags '*:app:_vsection_apps'
+            ;;
+        completions)
+            _values 'shell' bash zsh fish
+            ;;
+        cache)
+            _values 'cache action' ls prune
+            ;;
+        enter|login|shell|exec|path|diff|export|down|destroy|snapshot|reset|fork|stats|status)
+            _arguments $flags '1:session:_vsection_sessions'
+            ;;
+        *)
+            _arguments $flags
+            ;;
+    esac
+}
+
+compdef _vsection vsection
+"#)
+    out
+}
+
+priv fn render_fish_completions(apps_spaced: str) -> str {
+    let subcmds = "init add remove rm search update lock build up enter login shell exec path diff export ls status down destroy snapshot reset fork stats outdated doctor completions run cache mcp"
+    let session_cmds = "enter login shell exec path diff export down destroy snapshot reset fork stats status"
+    let out = r#"# fish completion for vsection
+function __vsection_sessions
+    vsection ls 2>/dev/null | awk 'NR>1 && NF>0 {print $1}'
+end
+
+complete -c vsection -f
+complete -c vsection -n "not __fish_seen_subcommand_from "#
+    out.push(subcmds)
+    out.push(r#"" -a ""#)
+    out.push(subcmds)
+    out.push(r#""
+complete -c vsection -n "__fish_seen_subcommand_from add remove rm" -a ""#)
+    out.push(apps_spaced)
+    out.push(r#""
+complete -c vsection -n "__fish_seen_subcommand_from completions" -a "bash zsh fish"
+complete -c vsection -n "__fish_seen_subcommand_from cache" -a "ls prune"
+complete -c vsection -n "__fish_seen_subcommand_from "#)
+    out.push(session_cmds)
+    out.push(r#"" -a "(__vsection_sessions)"
+complete -c vsection -l config -r -F
+complete -c vsection -l frozen
+complete -c vsection -l name -r
+complete -c vsection -l with -r -a ""#)
+    out.push(apps_spaced)
+    out.push(r#""
+complete -c vsection -l clone -r
+complete -c vsection -l copy -r
+complete -c vsection -l worktree -r
+complete -c vsection -l branch -r
+complete -c vsection -l mode -r -a "ns nspawn vm"
+complete -c vsection -l no-net
+complete -c vsection -l network -r -a "host none allowlist"
+complete -c vsection -l allow-host -r
+complete -c vsection -l gui
+complete -c vsection -l user -r
+complete -c vsection -l memory-max -r
+complete -c vsection -l pids-max -r
+complete -c vsection -l cpu-quota -r
+complete -c vsection -l env -r
+complete -c vsection -l env-file -r -F
+complete -c vsection -l publish -r
+complete -c vsection -l timeout -r
+complete -c vsection -l ttl -r
+complete -c vsection -l keep-on-fail
+complete -c vsection -l print-path
+complete -c vsection -l json
+complete -c vsection -l offline
+complete -c vsection -l dry-run
+complete -c vsection -l all
+"#)
+    out
+}
+
+pub fn render_completions(shell: str) -> str fails { Error } {
+    let apps_spaced = catalog_app_names_spaced()
+    if shell == "bash" {
+        return render_bash_completions(apps_spaced)
+    }
+    if shell == "zsh" {
+        return render_zsh_completions(apps_spaced)
+    }
+    if shell == "fish" {
+        return render_fish_completions(apps_spaced)
+    }
+    fail Error {
+        line: 0
+        col: 0
+        msg: "unsupported shell '$shell' (expected 'bash', 'zsh', or 'fish')"
+    }
+}

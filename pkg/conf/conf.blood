@@ -41,6 +41,19 @@ pub struct EnvEntry {
     pub value: str
 }
 
+@derive(std.Eq, std.Show)
+pub enum EnvArg {
+    Set(EnvEntry),
+    Passthrough(str),
+}
+
+@derive(std.Eq, std.Show)
+pub struct PublishSpec {
+    pub host_ip: str
+    pub host_port: u16
+    pub guest_port: u16
+}
+
 @derive(Copy, std.Eq, std.Show)
 pub struct ResourceLimits {
     pub memory_max_bytes: Option<u64>
@@ -120,6 +133,9 @@ pub struct SystemConf {
     pub gui: bool
     pub base: str
     pub env: Vec<EnvEntry>
+    pub env_passthrough: Vec<str>
+    pub publish: Vec<PublishSpec>
+    pub ttl_secs: Option<u64>
     pub on_create: Vec<str>
     pub caches: Vec<CacheSpec>
     pub mounts: Vec<MountSpec>
@@ -313,6 +329,9 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
             "base",
             "system",
             "env",
+            "env_passthrough",
+            "publish",
+            "ttl",
             "setup",
             "cache",
             "mount",
@@ -416,6 +435,36 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
                 fail err("env.${e.key} value must not contain NUL bytes")
             }
             env.push(EnvEntry { key: e.key.clone(), value: v.clone() })
+        }
+    }
+
+    let env_passthrough: Vec<str> = []
+    if root.get("env_passthrough").is_some() {
+        let raw_pt = opt_str_list(root, "root", "env_passthrough")?
+        for key in raw_pt {
+            validate_posix_env_key(key)?
+            if !env_passthrough.contains(key) {
+                env_passthrough.push(key.clone())
+            }
+        }
+    }
+
+    let publish: Vec<PublishSpec> = []
+    if root.get("publish").is_some() {
+        let raw_pub = opt_str_list(root, "root", "publish")?
+        for item in raw_pub {
+            publish.push(parse_publish_spec(item)?)
+        }
+        validate_publish_specs(publish)?
+    }
+
+    let ttl_secs: Option<u64> = .None
+    if root.get("ttl") is .Some(ttl_val) {
+        match ttl_val {
+            .Str { v } => {
+                ttl_secs = .Some(parse_session_ttl_secs(v)?)
+            }
+            _ => fail err("expected string for 'ttl' (e.g. \"2h\")"),
         }
     }
 
@@ -617,6 +666,9 @@ pub fn parse(text: str) -> SystemConf fails { Error } {
         gui,
         base,
         env,
+        env_passthrough,
+        publish,
+        ttl_secs,
         on_create,
         caches,
         mounts,
@@ -676,6 +728,9 @@ pub fn scratch_config(
         gui: options.gui,
         base: "linux-fhs",
         env: [],
+        env_passthrough: [],
+        publish: [],
+        ttl_secs: .None,
         on_create: [],
         caches: [],
         mounts: [],

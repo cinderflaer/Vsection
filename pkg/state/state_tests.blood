@@ -30,6 +30,10 @@ priv fn sample_session(id: str, name: str, pid: u64, ticks: u64) -> SessionRecor
         helper_start_ticks: []
         vm_qmp_sock: ""
         worktree_repo: ""
+        ttl_secs: .None
+        last_used_at: .None
+        publish_specs: []
+        env_passthrough: []
     }
 }
 
@@ -365,4 +369,156 @@ test "SessionRecord round-trips mode, helper_pids, helper_start_ticks, and vm_qm
     assert decoded.helper_start_ticks.len() == 3
     assert decoded.helper_start_ticks[1] == 1002
     assert decoded.vm_qmp_sock == "/var/state/vsection/sessions/vm-1/vm-qmp.sock"
+}
+
+test "SessionRecord v0.0.4 fields backward-compat and TTL expiry helpers" {
+    // Old JSON lacking ttl_secs, last_used_at, publish_specs, env_passthrough decodes cleanly
+    let legacy_json = """
+    {"id":"old-v3","name":"old","env_id":"0123456789abcdef","conf_path":"","rootfs_path":"/nix/store/old","workdir_guest":"/work","workdir_host":"/state/old/work","hostname":"old","shell":"/bin/bash","network":true,"gui":false,"anchor_pid":100,"anchor_start_ticks":200,"created_at":1700000000,"env_keys":[],"env_vals":[],"cache_keys":[]}
+    """
+    let legacy = decode_session(legacy_json)?
+    assert legacy.ttl_secs == .None
+    assert legacy.last_used_at == .None
+    assert legacy.publish_specs.is_empty()
+    assert legacy.env_passthrough.is_empty()
+    assert !is_session_expired(legacy, 9999999999)
+    assert session_ttl_remaining(legacy, 1700000500) == .None
+
+    // Round-trip populated v0.0.4 fields
+    let rec = sample_session("ttl-1", "ttl", 1234, 5678)
+    rec.created_at = 1000
+    rec.ttl_secs = .Some(3600)
+    rec.last_used_at = .Some(2000)
+    rec.publish_specs = ["127.0.0.1:8080:3000"]
+    rec.env_passthrough = ["GITHUB_TOKEN"]
+    let enc = encode_session(rec)
+    assert enc.contains("ttl_secs")
+    assert enc.contains("last_used_at")
+    assert enc.contains("publish_specs")
+    assert enc.contains("env_passthrough")
+    let dec = decode_session(enc)?
+    assert dec.ttl_secs == .Some(3600)
+    assert dec.last_used_at == .Some(2000)
+    assert dec.publish_specs == ["127.0.0.1:8080:3000"]
+    assert dec.env_passthrough == ["GITHUB_TOKEN"]
+
+    // Uses last_used_at when present
+    assert !is_session_expired(dec, 5599)
+    assert session_ttl_remaining(dec, 5599) == .Some(1)
+    assert is_session_expired(dec, 5600)
+    assert session_ttl_remaining(dec, 5600) == .Some(0)
+    assert is_session_expired(dec, 9000)
+    assert session_ttl_remaining(dec, 9000) == .Some(0)
+    // Clock skew (now < last_used_at)
+    assert !is_session_expired(dec, 1500)
+    assert session_ttl_remaining(dec, 1500) == .Some(3600)
+
+    // Falls back to created_at when last_used_at is .None
+    let rec2 = sample_session("ttl-2", "ttl2", 1235, 5679)
+    rec2.created_at = 1000
+    rec2.ttl_secs = .Some(600)
+    assert !is_session_expired(rec2, 1599)
+    assert is_session_expired(rec2, 1600)
+    assert session_ttl_remaining(rec2, 1200) == .Some(400)
+
+    // Overflow-safe check near u64.MAX
+    let rec_max = sample_session("ttl-max", "max", 1, 1)
+    rec_max.created_at = std.u64.MAX - 10
+    rec_max.ttl_secs = .Some(100)
+    assert !is_session_expired(rec_max, std.u64.MAX)
+    assert session_ttl_remaining(rec_max, std.u64.MAX) == .Some(90)
+}
+
+test "JSON round-trips for SessionStats, DoctorReport, and OutdatedReport" {
+    let st = SessionStats {
+        id: "demo-1"
+        name: "demo"
+        mode: "ns"
+        status: "running"
+        pid: 4242
+        uptime_secs: 120
+        work_bytes: 1024
+        upper_bytes: 2048
+        snapshots_bytes: 512
+        total_bytes: 3584
+        memory_current_bytes: .Some(65536)
+        memory_max_bytes: .None
+        pids_current: .Some(4)
+        pids_max: .Some(64)
+        cpu_usage_usec: .Some(15000)
+        rss_bytes: .Some(32768)
+        ttl_remaining_secs: .Some(3000)
+        publish: ["127.0.0.1:8080:3000"]
+    }
+    let st_json = std.json.encode(st)
+    assert st_json.contains("\"total_bytes\":3584")
+    assert !st_json.contains("memory_max_bytes")
+    let st2 = std.json.decode<SessionStats>(st_json) catch {
+        std.json.Bad { .. } => {
+            assert false
+            return
+        }
+    }
+    assert st2.id == "demo-1"
+    assert st2.memory_current_bytes == .Some(65536)
+    assert st2.memory_max_bytes == .None
+    assert st2.publish == ["127.0.0.1:8080:3000"]
+
+    let dr = DoctorReport {
+        ok: true
+        arch: "x86_64-linux"
+        kernel: "6.12.0"
+        checks: [
+            DoctorCheck {
+                name: "userns"
+                required: true
+                status: "ok"
+                detail: "unprivileged user namespaces enabled"
+                hint: ""
+            },
+            DoctorCheck {
+                name: "kvm"
+                required: false
+                status: "warn"
+                detail: "/dev/kvm not accessible"
+                hint: "add user to kvm group"
+            },
+        ]
+    }
+    let dr_json = std.json.encode(dr)
+    assert dr_json.contains("\"hint\":\"add user to kvm group\"")
+    let dr2 = std.json.decode<DoctorReport>(dr_json) catch {
+        std.json.Bad { .. } => {
+            assert false
+            return
+        }
+    }
+    assert dr2.ok
+    assert dr2.checks.len() == 2
+    assert dr2.checks[0].hint == ""
+    assert dr2.checks[1].hint == "add user to kvm group"
+
+    let or = OutdatedReport {
+        channel: "26.05"
+        system: "x86_64-linux"
+        outdated_count: 1
+        items: [
+            OutdatedItem {
+                app: "jq"
+                attr: "jq"
+                locked_path: "/nix/store/aaa-jq-1.7"
+                latest_path: "/nix/store/bbb-jq-1.8"
+                outdated: true
+            },
+        ]
+    }
+    let or_json = std.json.encode(or)
+    let or2 = std.json.decode<OutdatedReport>(or_json) catch {
+        std.json.Bad { .. } => {
+            assert false
+            return
+        }
+    }
+    assert or2.outdated_count == 1
+    assert or2.items[0].outdated
 }

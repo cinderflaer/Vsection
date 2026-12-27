@@ -559,3 +559,77 @@ test "select_primary_output prefers out for runtime libs and bin for cli tools" 
 
     assert etc_os_release().contains("VERSION_ID=\"0.0.3\"")
 }
+
+test "retry status and curl exit classification" {
+    assert MAX_HTTP_ATTEMPTS == 5
+    assert MAX_RETRY_AFTER_SECS == 30
+    assert NAR_PARALLEL_WORKERS == 6
+
+    assert is_retryable_http_status(408)
+    assert is_retryable_http_status(429)
+    assert is_retryable_http_status(500)
+    assert is_retryable_http_status(502)
+    assert is_retryable_http_status(503)
+    assert is_retryable_http_status(504)
+    assert !is_retryable_http_status(200)
+    assert !is_retryable_http_status(301)
+    assert !is_retryable_http_status(400)
+    assert !is_retryable_http_status(403)
+    assert !is_retryable_http_status(404)
+
+    assert is_retryable_curl_exit(6)
+    assert is_retryable_curl_exit(7)
+    assert is_retryable_curl_exit(28)
+    assert is_retryable_curl_exit(35)
+    assert is_retryable_curl_exit(52)
+    assert is_retryable_curl_exit(56)
+    assert is_retryable_curl_exit(92)
+    assert !is_retryable_curl_exit(0)
+    assert !is_retryable_curl_exit(22)
+    assert !is_retryable_curl_exit(60)
+}
+
+test "parse_http_status_from_headers and parse_retry_after_secs across redirects" {
+    let h1 = "HTTP/1.1 302 Found\r\nLocation: https://cache.nixos.org/foo\r\nRetry-After: 12\r\n\r\nHTTP/2 200 \r\ncontent-type: text/plain\r\n\r\n"
+    assert parse_http_status_from_headers(h1) == .Some(200)
+    // Last block has no Retry-After even though redirect block did
+    assert parse_retry_after_secs(h1) == .None
+
+    let h2 = "HTTP/1.1 301 Moved\r\n\r\nHTTP/2 429\r\nrEtRy-AfTeR:  7 \r\n\r\n"
+    assert parse_http_status_from_headers(h2) == .Some(429)
+    assert parse_retry_after_secs(h2) == .Some(7)
+
+    // Clamps Retry-After to MAX_RETRY_AFTER_SECS (30)
+    let h3 = "HTTP/1.1 503 Service Unavailable\nRetry-After: 120\n"
+    assert parse_http_status_from_headers(h3) == .Some(503)
+    assert parse_retry_after_secs(h3) == .Some(30)
+
+    // Ignores HTTP-date Retry-After
+    let h4 = "HTTP/1.1 503 Service Unavailable\nRetry-After: Wed, 21 Oct 2026 07:28:00 GMT\n"
+    assert parse_retry_after_secs(h4) == .None
+
+    // Empty / garbage
+    assert parse_http_status_from_headers("") == .None
+    assert parse_http_status_from_headers("not http") == .None
+    assert parse_retry_after_secs("") == .None
+}
+
+test "compute_backoff_ms exponential schedule and Retry-After override" {
+    assert compute_backoff_ms(0, .None) == 500
+    assert compute_backoff_ms(1, .None) == 1000
+    assert compute_backoff_ms(2, .None) == 2000
+    assert compute_backoff_ms(3, .None) == 4000
+    assert compute_backoff_ms(4, .None) == 8000
+    assert compute_backoff_ms(10, .None) == 8000
+
+    // Retry-After: 0 falls back to base
+    assert compute_backoff_ms(0, .Some(0)) == 500
+    assert compute_backoff_ms(2, .Some(0)) == 2000
+
+    // Retry-After larger than base wins
+    assert compute_backoff_ms(0, .Some(3)) == 3000
+    // Base larger than Retry-After wins
+    assert compute_backoff_ms(3, .Some(2)) == 4000
+    // Clamped to MAX_RETRY_AFTER_SECS * 1000
+    assert compute_backoff_ms(0, .Some(999)) == 30000
+}

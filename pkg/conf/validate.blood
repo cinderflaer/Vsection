@@ -975,3 +975,286 @@ pub fn parse_vm_memory(raw: str) -> u64 fails { Error } {
     }
     bytes
 }
+
+priv fn validate_posix_env_key(key: str) fails { Error } {
+    if key.is_empty() {
+        fail v_err("env key must not be empty")
+    }
+    let first = key.byte(0)
+    let first_ok = (first >= 'A' && first <= 'Z')
+        || (first >= 'a' && first <= 'z')
+        || first == '_'
+    if !first_ok {
+        fail v_err("invalid env key '$key': must match [A-Za-z_][A-Za-z0-9_]*")
+    }
+    for i in 1..key.len() {
+        let b = key.byte(i)
+        let ok = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+        if !ok {
+            fail v_err("invalid env key '$key': must match [A-Za-z_][A-Za-z0-9_]*")
+        }
+    }
+}
+
+pub fn parse_env_arg(raw: str) -> EnvArg fails { Error } {
+    if contains_nul(raw) {
+        fail v_err("env argument must not contain NUL bytes")
+    }
+    match (try raw.find("=")) {
+        .Ok(eq_idx) => {
+            let key = raw[0..eq_idx].clone()
+            let value = raw[(eq_idx + 1)..raw.len()].clone()
+            validate_posix_env_key(key)?
+            .Set(EnvEntry { key, value })
+        }
+        .Err(_) => {
+            validate_posix_env_key(raw)?
+            .Passthrough(raw.clone())
+        }
+    }
+}
+
+priv fn line_err(line_no: u64, msg: str) -> Error {
+    Error { line: line_no, col: 0, msg: "line $line_no: $msg" }
+}
+
+priv fn unquote_dotenv_value(raw_val: str, line_no: u64) -> str fails { Error } {
+    if raw_val.is_empty() {
+        return ""
+    }
+    let first = raw_val.byte(0)
+    if first == '\'' {
+        if raw_val.len() < 2 || raw_val.byte(raw_val.len() - 1) != '\'' {
+            fail line_err(line_no, "unterminated single-quoted value")
+        }
+        return raw_val[1..(raw_val.len() - 1)].clone()
+    }
+    if first == '"' {
+        if raw_val.len() < 2 {
+            fail line_err(line_no, "unterminated double-quoted value")
+        }
+        let out = std.bytes.Bytes.with_capacity(raw_val.len())
+        let i: u64 = 1
+        let closed = false
+        while i < raw_val.len() {
+            let b = raw_val.byte(i)
+            if b == '\\' {
+                if i + 1 >= raw_val.len() {
+                    fail line_err(line_no, "unterminated escape sequence in double-quoted value")
+                }
+                let next = raw_val.byte(i + 1)
+                if next == 'n' {
+                    out.push_byte('\n')
+                } else if next == 'r' {
+                    out.push_byte('\r')
+                } else if next == 't' {
+                    out.push_byte('\t')
+                } else if next == '"' {
+                    out.push_byte('"')
+                } else if next == '\\' {
+                    out.push_byte('\\')
+                } else {
+                    out.push_byte('\\')
+                    out.push_byte(next)
+                }
+                i += 2
+                continue
+            }
+            if b == '"' {
+                if i + 1 != raw_val.len() {
+                    fail line_err(line_no, "unexpected characters after closing double quote")
+                }
+                closed = true
+                break
+            }
+            out.push_byte(b)
+            i += 1
+        }
+        if !closed {
+            fail line_err(line_no, "unterminated double-quoted value")
+        }
+        return out.to_str() catch {
+            std.Malformed => fail line_err(line_no, "invalid UTF-8 in double-quoted value")
+        }
+    }
+    raw_val.clone()
+}
+
+pub fn parse_env_file(text: str) -> Vec<EnvEntry> fails { Error } {
+    if text.is_empty() {
+        return []
+    }
+    let out: Vec<EnvEntry> = []
+    let lines = text.split("\n")
+    for idx in 0..lines.len() {
+        let line_no = idx + 1
+        let raw_line = lines[idx]
+        let clean = if !raw_line.is_empty() && raw_line.byte(raw_line.len() - 1) == '\r' {
+            raw_line[0..(raw_line.len() - 1)].clone()
+        } else {
+            raw_line.clone()
+        }
+        if contains_nul(clean) {
+            fail line_err(line_no, "env line must not contain NUL bytes")
+        }
+        let trimmed = clean.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        let body = if trimmed.starts_with("export")
+            && trimmed.len() > 6
+            && (trimmed.byte(6) == ' ' || trimmed.byte(6) == '\t') {
+            trimmed[6..trimmed.len()].trim()
+        } else {
+            trimmed
+        }
+        let eq_idx = body.find("=") catch {
+            NotFound => fail line_err(line_no, "expected KEY=VALUE assignment")
+        }
+        let key = body[0..eq_idx].trim()
+        validate_posix_env_key(key) catch {
+            Error { msg, .. } => fail line_err(line_no, msg)
+        }
+        let raw_val = body[(eq_idx + 1)..body.len()].trim()
+        let value = unquote_dotenv_value(raw_val, line_no)?
+        out.push(EnvEntry { key, value })
+    }
+    out
+}
+
+priv fn parse_publish_port(raw: str, label: str) -> u16 fails { Error } {
+    if raw.is_empty() || !is_ascii_digits(raw) {
+        fail v_err("invalid $label '$raw' (expected port in 1..=65535)")
+    }
+    let n = std.num.parse_u64(raw) catch {
+        _ => fail v_err("invalid $label '$raw' (port overflow)")
+    }
+    if n == 0 || n > 65535 {
+        fail v_err("invalid $label '$raw' (expected port in 1..=65535)")
+    }
+    n.to_u16()
+}
+
+priv fn parse_publish_host_ip(raw: str) -> str fails { Error } {
+    if raw == "localhost" {
+        return "127.0.0.1"
+    }
+    let parts = raw.split(".")
+    if parts.len() != 4 {
+        fail v_err("invalid publish host_ip '$raw' (expected IPv4 dotted-quad or 'localhost')")
+    }
+    for p in parts {
+        if p.is_empty() || p.len() > 3 || !is_ascii_digits(p) {
+            fail v_err("invalid publish host_ip '$raw' (expected IPv4 dotted-quad or 'localhost')")
+        }
+        if p.len() > 1 && p.byte(0) == '0' {
+            fail v_err("invalid publish host_ip '$raw' (leading zero in IPv4 octet)")
+        }
+        let n = std.num.parse_u64(p) catch {
+            _ => fail v_err("invalid publish host_ip '$raw'")
+        }
+        if n > 255 {
+            fail v_err("invalid publish host_ip '$raw' (IPv4 octet out of range 0..=255)")
+        }
+    }
+    raw.clone()
+}
+
+pub fn parse_publish_spec(raw: str) -> PublishSpec fails { Error } {
+    if raw.is_empty() {
+        fail v_err("invalid publish spec '' (expected HOST_PORT:GUEST_PORT or HOST_IP:HOST_PORT:GUEST_PORT)")
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0 {
+            fail v_err("invalid publish spec '$raw' (must not contain whitespace or control characters)")
+        }
+    }
+    let parts = raw.split(":")
+    if parts.len() == 2 {
+        let host_port = parse_publish_port(parts[0], "publish host_port")?
+        let guest_port = parse_publish_port(parts[1], "publish guest_port")?
+        return PublishSpec {
+            host_ip: "127.0.0.1"
+            host_port: host_port
+            guest_port: guest_port
+        }
+    }
+    if parts.len() == 3 {
+        let host_ip = parse_publish_host_ip(parts[0])?
+        let host_port = parse_publish_port(parts[1], "publish host_port")?
+        let guest_port = parse_publish_port(parts[2], "publish guest_port")?
+        return PublishSpec {
+            host_ip: host_ip
+            host_port: host_port
+            guest_port: guest_port
+        }
+    }
+    fail v_err("invalid publish spec '$raw' (expected HOST_PORT:GUEST_PORT or HOST_IP:HOST_PORT:GUEST_PORT)")
+}
+
+pub fn format_publish_spec(spec: PublishSpec) -> str {
+    "${spec.host_ip}:${spec.host_port}:${spec.guest_port}"
+}
+
+pub fn validate_publish_specs(specs: Vec<PublishSpec>) fails { Error } {
+    for i in 0..specs.len() {
+        for j in (i + 1)..specs.len() {
+            if specs[i].host_port == specs[j].host_port {
+                let ip_a = specs[i].host_ip
+                let ip_b = specs[j].host_ip
+                if ip_a == ip_b || ip_a == "0.0.0.0" || ip_b == "0.0.0.0" {
+                    fail v_err("conflicting publish bindings on port ${specs[i].host_port}: '$ip_a' and '$ip_b'")
+                }
+            }
+        }
+    }
+}
+
+priv const MAX_TIMEOUT_MS: u64 = 86400000
+
+pub fn parse_timeout_ms(raw: str) -> u64 fails { Error } {
+    if raw.len() < 2 {
+        fail v_err("invalid timeout '$raw' (expected positive duration with unit ms, s, m, or h)")
+    }
+    let (num_str, mult): (str, u64) = if raw.ends_with("ms") {
+        (raw[0..(raw.len() - 2)].clone(), 1)
+    } else if raw.ends_with("s") {
+        (raw[0..(raw.len() - 1)].clone(), 1000)
+    } else if raw.ends_with("m") {
+        (raw[0..(raw.len() - 1)].clone(), 60000)
+    } else if raw.ends_with("h") {
+        (raw[0..(raw.len() - 1)].clone(), 3600000)
+    } else {
+        fail v_err("invalid timeout '$raw' (expected unit ms, s, m, or h)")
+    }
+    if !is_ascii_digits(num_str) {
+        fail v_err("invalid timeout '$raw' (expected positive integer before unit)")
+    }
+    let n = std.num.parse_u64(num_str) catch {
+        _ => fail v_err("timeout '$raw' overflows integer range")
+    }
+    if n == 0 {
+        fail v_err("timeout '$raw' must be greater than zero")
+    }
+    if n > MAX_TIMEOUT_MS / mult {
+        fail v_err("timeout '$raw' exceeds maximum 24h (86400000ms)")
+    }
+    n * mult
+}
+
+pub fn parse_session_ttl_secs(raw: str) -> u64 fails { Error } {
+    let ttl = parse_duration_ttl(raw)?
+    match ttl {
+        .Forever => fail v_err("session ttl cannot be 'forever' (expected positive duration like '2h')"),
+        .Seconds(secs) => {
+            if secs == 0 {
+                fail v_err("session ttl '$raw' must be greater than zero")
+            }
+            secs
+        }
+    }
+}

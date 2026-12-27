@@ -50,6 +50,110 @@ pub struct SessionRecord {
     pub vm_qmp_sock: str
     @std.Json(omit_empty)
     pub worktree_repo: str
+    @std.Json(omit_empty)
+    pub ttl_secs: Option<u64>
+    @std.Json(omit_empty)
+    pub last_used_at: Option<u64>
+    @std.Json(omit_empty)
+    pub publish_specs: Vec<str>
+    @std.Json(omit_empty)
+    pub env_passthrough: Vec<str>
+}
+
+pub fn is_session_expired(rec: SessionRecord, now: u64) -> bool {
+    if rec.ttl_secs is .Some(ttl) {
+        if ttl == 0 {
+            return false
+        }
+        let last = rec.last_used_at ?? rec.created_at
+        if now < last {
+            return false
+        }
+        return (now - last) >= ttl
+    }
+    false
+}
+
+pub fn session_ttl_remaining(rec: SessionRecord, now: u64) -> Option<u64> {
+    if rec.ttl_secs is .Some(ttl) {
+        if ttl == 0 {
+            return .None
+        }
+        let last = rec.last_used_at ?? rec.created_at
+        if now < last {
+            return .Some(ttl)
+        }
+        let elapsed = now - last
+        if elapsed >= ttl {
+            return .Some(0)
+        }
+        return .Some(ttl - elapsed)
+    }
+    .None
+}
+
+@derive(std.Json)
+pub struct SessionStats {
+    pub id: str
+    pub name: str
+    pub mode: str
+    pub status: str
+    pub pid: u64
+    pub uptime_secs: u64
+    pub work_bytes: u64
+    pub upper_bytes: u64
+    pub snapshots_bytes: u64
+    pub total_bytes: u64
+    @std.Json(omit_empty)
+    pub memory_current_bytes: Option<u64>
+    @std.Json(omit_empty)
+    pub memory_max_bytes: Option<u64>
+    @std.Json(omit_empty)
+    pub pids_current: Option<u64>
+    @std.Json(omit_empty)
+    pub pids_max: Option<u64>
+    @std.Json(omit_empty)
+    pub cpu_usage_usec: Option<u64>
+    @std.Json(omit_empty)
+    pub rss_bytes: Option<u64>
+    @std.Json(omit_empty)
+    pub ttl_remaining_secs: Option<u64>
+    pub publish: Vec<str>
+}
+
+@derive(std.Json)
+pub struct DoctorCheck {
+    pub name: str
+    pub required: bool
+    pub status: str
+    pub detail: str
+    @std.Json(omit_empty)
+    pub hint: str
+}
+
+@derive(std.Json)
+pub struct DoctorReport {
+    pub ok: bool
+    pub arch: str
+    pub kernel: str
+    pub checks: Vec<DoctorCheck>
+}
+
+@derive(std.Json)
+pub struct OutdatedItem {
+    pub app: str
+    pub attr: str
+    pub locked_path: str
+    pub latest_path: str
+    pub outdated: bool
+}
+
+@derive(std.Json)
+pub struct OutdatedReport {
+    pub channel: str
+    pub system: str
+    pub outdated_count: u64
+    pub items: Vec<OutdatedItem>
 }
 
 pub fn effective_mode(rec: SessionRecord) -> str {

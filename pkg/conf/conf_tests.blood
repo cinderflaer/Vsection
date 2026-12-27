@@ -360,3 +360,206 @@ test "system.lock round-trip, matching, and closure env_id" {
     assert id1.len() == 16
     assert id1 != id2
 }
+
+test "parse_publish_spec, format_publish_spec, and duplicate/wildcard validation" {
+    let p1 = parse_publish_spec("8080:3000")?
+    assert p1.host_ip == "127.0.0.1"
+    assert p1.host_port == 8080
+    assert p1.guest_port == 3000
+    assert format_publish_spec(p1) == "127.0.0.1:8080:3000"
+
+    let p2 = parse_publish_spec("localhost:9000:9001")?
+    assert p2.host_ip == "127.0.0.1"
+    assert p2.host_port == 9000
+    assert p2.guest_port == 9001
+
+    let p3 = parse_publish_spec("0.0.0.0:80:8080")?
+    assert p3.host_ip == "0.0.0.0"
+    assert p3.host_port == 80
+    assert p3.guest_port == 8080
+
+    let p4 = parse_publish_spec("192.168.1.10:65535:1")?
+    assert p4.host_ip == "192.168.1.10"
+    assert p4.host_port == 65535
+    assert p4.guest_port == 1
+
+    // Reject invalid specs
+    let bad = [
+        "",
+        "8080",
+        "0:3000",
+        "8080:0",
+        "65536:3000",
+        "8080:70000",
+        "abc:3000",
+        "8080:def",
+        ":3000",
+        "8080:",
+        " 8080:3000",
+        "8080:3000 ",
+        "127.0.0.1:8080:3000:extra",
+        "256.0.0.1:8080:3000",
+        "127.0.0:8080:3000",
+        "01.0.0.1:8080:3000",
+        "example.com:8080:3000",
+    ]
+    for s in bad {
+        assert (try parse_publish_spec(s)).is_err()
+    }
+
+    // Valid non-overlapping bindings on different host IPs
+    validate_publish_specs([
+        parse_publish_spec("127.0.0.1:8080:3000")?,
+        parse_publish_spec("127.0.0.2:8080:3001")?,
+    ])?
+
+    // Duplicate (host_ip, host_port) rejected
+    assert (try validate_publish_specs([
+        parse_publish_spec("8080:3000")?,
+        parse_publish_spec("localhost:8080:4000")?,
+    ])).is_err()
+
+    // Wildcard 0.0.0.0 overlapping explicit bind on same port rejected (both orders)
+    assert (try validate_publish_specs([
+        parse_publish_spec("0.0.0.0:8080:3000")?,
+        parse_publish_spec("127.0.0.1:8080:4000")?,
+    ])).is_err()
+    assert (try validate_publish_specs([
+        parse_publish_spec("127.0.0.1:8080:4000")?,
+        parse_publish_spec("0.0.0.0:8080:3000")?,
+    ])).is_err()
+}
+
+test "parse_env_arg and parse_env_file dotenv parser" {
+    assert parse_env_arg("FOO=bar=baz")? == .Set(EnvEntry { key: "FOO", value: "bar=baz" })
+    assert parse_env_arg("_EMPTY=")? == .Set(EnvEntry { key: "_EMPTY", value: "" })
+    assert parse_env_arg("GITHUB_TOKEN")? == .Passthrough("GITHUB_TOKEN")
+    assert (try parse_env_arg("")).is_err()
+    assert (try parse_env_arg("=val")).is_err()
+    assert (try parse_env_arg("1BAD=val")).is_err()
+    assert (try parse_env_arg("BAD-KEY")).is_err()
+    assert (try parse_env_arg("BAD KEY=1")).is_err()
+
+    let dotenv = "# header comment\n\n  # indented comment\r\nPLAIN=hello\r\nexport EXP_KEY = world \nSINGLE='a\\nb \"raw\"'\nDOUBLE=\"line1\\nline2\\t\\\"q\\\"\\\\end\"\nEMPTY=\n"
+    let entries = parse_env_file(dotenv)?
+    assert entries.len() == 5
+    assert entries[0] == EnvEntry { key: "PLAIN", value: "hello" }
+    assert entries[1] == EnvEntry { key: "EXP_KEY", value: "world" }
+    assert entries[2] == EnvEntry { key: "SINGLE", value: "a\\nb \"raw\"" }
+    assert entries[3] == EnvEntry { key: "DOUBLE", value: "line1\nline2\t\"q\"\\end" }
+    assert entries[4] == EnvEntry { key: "EMPTY", value: "" }
+
+    // Empty file
+    assert parse_env_file("")?.is_empty()
+
+    // Malformed lines report line number
+    match (try parse_env_file("OK=1\nNO_EQUALS_HERE\n")) {
+        .Err(e) => {
+            assert e.line == 2
+            assert e.msg.contains("line 2")
+        }
+        .Ok(_) => assert false
+    }
+    match (try parse_env_file("A=1\nB=2\nUNTERM=\"abc")) {
+        .Err(e) => {
+            assert e.line == 3
+            assert e.msg.contains("line 3")
+        }
+        .Ok(_) => assert false
+    }
+    match (try parse_env_file("UNTERM_SQ='abc")) {
+        .Err(e) => {
+            assert e.line == 1
+            assert e.msg.contains("line 1")
+        }
+        .Ok(_) => assert false
+    }
+    match (try parse_env_file("1INVALID=foo")) {
+        .Err(e) => {
+            assert e.line == 1
+            assert e.msg.contains("line 1")
+        }
+        .Ok(_) => assert false
+    }
+}
+
+test "parse_timeout_ms valid and invalid cases" {
+    assert parse_timeout_ms("1ms")? == 1
+    assert parse_timeout_ms("250ms")? == 250
+    assert parse_timeout_ms("5s")? == 5000
+    assert parse_timeout_ms("2m")? == 120000
+    assert parse_timeout_ms("1h")? == 3600000
+    assert parse_timeout_ms("24h")? == 86400000
+    assert parse_timeout_ms("86400000ms")? == 86400000
+
+    let bad = ["", "0ms", "0s", "10", "-5s", "25h", "86400001ms", "1d", "abc", "9999999999999999999999s"]
+    for s in bad {
+        assert (try parse_timeout_ms(s)).is_err()
+    }
+}
+
+test "system.conf parses publish, env_passthrough, and ttl" {
+    let src = """
+    name = "v004-box"
+    publish = ["8080:3000", "0.0.0.0:9090:9090"]
+    env_passthrough = ["GITHUB_TOKEN", "OPENAI_API_KEY", "GITHUB_TOKEN"]
+    ttl = "2h"
+    """
+    let cfg = parse(src)?
+    assert cfg.publish.len() == 2
+    assert cfg.publish[0] == PublishSpec { host_ip: "127.0.0.1", host_port: 8080, guest_port: 3000 }
+    assert cfg.publish[1] == PublishSpec { host_ip: "0.0.0.0", host_port: 9090, guest_port: 9090 }
+    assert cfg.env_passthrough == ["GITHUB_TOKEN", "OPENAI_API_KEY"]
+    assert cfg.ttl_secs == .Some(7200)
+
+    // Reject forever ttl on session
+    let bad_ttl = """
+    name = "bad-ttl"
+    ttl = "forever"
+    """
+    assert (try parse(bad_ttl)).is_err()
+
+    // Reject invalid env_passthrough key
+    let bad_pt = """
+    name = "bad-pt"
+    env_passthrough = ["NOT-VALID"]
+    """
+    assert (try parse(bad_pt)).is_err()
+
+    // Reject duplicate publish port
+    let dup_pub = """
+    name = "dup-pub"
+    publish = ["8080:3000", "0.0.0.0:8080:3001"]
+    """
+    assert (try parse(dup_pub)).is_err()
+}
+
+test "render_completions supports bash, zsh, fish and rejects unknown" {
+    let bash = render_completions("bash")?
+    assert bash.contains("_vsection()")
+    assert bash.contains("vsection ls")
+    assert bash.contains("--publish")
+    assert bash.contains("--env-file")
+    assert bash.contains("--timeout")
+    assert bash.contains("--ttl")
+    assert bash.contains("completions")
+    assert bash.contains("outdated")
+    assert bash.contains("doctor")
+    assert bash.contains("stats")
+    assert bash.contains("ripgrep")
+
+    let zsh = render_completions("zsh")?
+    assert zsh.contains("#compdef vsection")
+    assert zsh.contains("vsection ls")
+    assert zsh.contains("--publish")
+    assert zsh.contains("ripgrep")
+
+    let fish = render_completions("fish")?
+    assert fish.contains("complete -c vsection")
+    assert fish.contains("vsection ls")
+    assert fish.contains("-l publish")
+    assert fish.contains("ripgrep")
+
+    assert (try render_completions("powershell")).is_err()
+    assert (try render_completions("")).is_err()
+}

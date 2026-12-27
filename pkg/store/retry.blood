@@ -1,0 +1,156 @@
+namespace store
+
+pub const MAX_HTTP_ATTEMPTS: u64 = 5
+pub const MAX_RETRY_AFTER_SECS: u64 = 30
+pub const NAR_PARALLEL_WORKERS: u64 = 6
+
+pub fn is_retryable_http_status(status: u64) -> bool {
+    status == 408
+        || status == 429
+        || status == 500
+        || status == 502
+        || status == 503
+        || status == 504
+}
+
+pub fn is_retryable_curl_exit(code: i64) -> bool {
+    code == 6
+        || code == 7
+        || code == 28
+        || code == 35
+        || code == 52
+        || code == 56
+        || code == 92
+}
+
+priv fn strip_cr(line: str) -> str {
+    if !line.is_empty() && line.byte(line.len() - 1) == '\r' {
+        line[0..(line.len() - 1)].clone()
+    } else {
+        line.clone()
+    }
+}
+
+priv fn is_ascii_digits_store(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_status_line(line: str) -> Option<u64> {
+    if !line.starts_with("HTTP/") {
+        return .None
+    }
+    let sp = line.find(" ") catch {
+        NotFound => return .None
+    }
+    let pos = sp + 1
+    while pos < line.len() && line.byte(pos) == ' ' {
+        pos += 1
+    }
+    let start = pos
+    while pos < line.len() && line.byte(pos) != ' ' && line.byte(pos) != '\t' {
+        pos += 1
+    }
+    if pos - start != 3 {
+        return .None
+    }
+    let code_str = line[start..pos]
+    if !is_ascii_digits_store(code_str) {
+        return .None
+    }
+    let code = std.num.parse_u64(code_str) catch {
+        std.Malformed => return .None
+        std.Overflow => return .None
+    }
+    if code < 100 || code > 599 {
+        return .None
+    }
+    .Some(code)
+}
+
+pub fn parse_http_status_from_headers(headers: str) -> Option<u64> {
+    let last: Option<u64> = .None
+    for raw_line in headers.split("\n") {
+        let line = strip_cr(raw_line)
+        if parse_status_line(line) is .Some(code) {
+            last = .Some(code)
+        }
+    }
+    last
+}
+
+priv fn ascii_lower_eq_prefix(line: str, lower_prefix: str) -> bool {
+    if line.len() < lower_prefix.len() {
+        return false
+    }
+    for i in 0..lower_prefix.len() {
+        let b = line.byte(i)
+        let lb = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if lb != lower_prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn parse_retry_after_secs(headers: str) -> Option<u64> {
+    let result: Option<u64> = .None
+    for raw_line in headers.split("\n") {
+        let line = strip_cr(raw_line)
+        if line.starts_with("HTTP/") {
+            result = .None
+            continue
+        }
+        if ascii_lower_eq_prefix(line, "retry-after:") {
+            let val = line[12..line.len()].trim()
+            if !is_ascii_digits_store(val) {
+                continue
+            }
+            let secs = std.num.parse_u64(val) catch {
+                std.Overflow => MAX_RETRY_AFTER_SECS
+                std.Malformed => continue
+            }
+            let clamped = if secs > MAX_RETRY_AFTER_SECS {
+                MAX_RETRY_AFTER_SECS
+            } else {
+                secs
+            }
+            result = .Some(clamped)
+        }
+    }
+    result
+}
+
+pub fn compute_backoff_ms(attempt: u64, retry_after_secs: Option<u64>) -> u64 {
+    let base: u64 = if attempt == 0 {
+        500
+    } else if attempt == 1 {
+        1000
+    } else if attempt == 2 {
+        2000
+    } else if attempt == 3 {
+        4000
+    } else {
+        8000
+    }
+    if retry_after_secs is .Some(s) {
+        let clamped_s = if s > MAX_RETRY_AFTER_SECS {
+            MAX_RETRY_AFTER_SECS
+        } else {
+            s
+        }
+        let ra_ms = clamped_s * 1000
+        if ra_ms > base {
+            return ra_ms
+        }
+    }
+    base
+}
