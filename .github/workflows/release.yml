@@ -20,14 +20,14 @@ jobs:
           - target: x86_64-linux
             arch: x86_64
             runner: ubuntu-24.04
-            blood_archive: blood-0.0.26-linux-x86_64.tar.gz
-            blood_sha256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+            blood_archive: blood-0.0.30-linux-x86_64.tar.gz
+            blood_sha256: 634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab
             blood_cpu: ""
           - target: aarch64-linux
             arch: aarch64
             runner: ubuntu-24.04-arm
-            blood_archive: blood-0.0.26-linux-arm64.tar.gz
-            blood_sha256: 5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870
+            blood_archive: blood-0.0.30-linux-arm64.tar.gz
+            blood_sha256: db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387
             blood_cpu: generic
 
     steps:
@@ -39,7 +39,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang lld git curl ca-certificates
 
-      - name: Install Blood 0.0.26 (SHA-256 verified)
+      - name: Install Blood 0.0.30 (SHA-256 verified)
         env:
           BLOOD_ARCHIVE: ${{ matrix.blood_archive }}
           BLOOD_SHA256: ${{ matrix.blood_sha256 }}
@@ -47,7 +47,7 @@ jobs:
           set -euo pipefail
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT
-          url="https://github.com/anomalyco/blood/releases/download/v0.0.26/${BLOOD_ARCHIVE}"
+          url="https://github.com/anomalyco/blood/releases/download/v0.0.30/${BLOOD_ARCHIVE}"
           curl -fsSL "$url" -o "$tmp/$BLOOD_ARCHIVE"
           echo "${BLOOD_SHA256}  ${tmp}/${BLOOD_ARCHIVE}" | sha256sum -c -
           mkdir -p "$HOME/.local/blood"
@@ -94,7 +94,7 @@ jobs:
           set -euo pipefail
           tag="${GITHUB_REF_NAME:-dev}"
           if [[ "$tag" != v* ]]; then
-            tag="v0.0.4"
+            tag="v0.0.5"
           fi
           archive="vsection-${tag}-linux-${ARCH}.tar.gz"
           mkdir -p dist/pkg

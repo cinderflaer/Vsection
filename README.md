@@ -2,14 +2,14 @@
 
 # Vsection
 
-[![Pure Blood v0.0.26](https://img.shields.io/badge/Pure%20Blood-v0.0.26-b85c38)](/flake.nix)
+[![Pure Blood v0.0.30](https://img.shields.io/badge/Pure%20Blood-v0.0.30-b85c38)](/flake.nix)
 [![License: MIT](https://img.shields.io/badge/License-MIT-3a7ca5)](/LICENSE)
 [![Sandbox: Rootless Userns + OverlayFS](https://img.shields.io/badge/Sandbox-Rootless%20Userns%20%2B%20OverlayFS-2f855a)](#architecture)
 [![Platform: Linux x86_64 | aarch64](https://img.shields.io/badge/Platform-Linux%20x86__64%20%7C%20aarch64-4a5568)](#requirements--verified-distributions)
 
-Vsection is a reproducible, rootless, disposable Linux FHS workspace runner written in **100% Pure Blood (`v0.0.26`)** with **zero Nix requirement**. Coding agents and ad-hoc experiments stay out of your host filesystem: Vsection resolves an app list in `system.conf`, fetches Ed25519-verified binary packages from `cache.nixos.org` via its pure-Blood `pkg/store` client, exposes `<session>/work/` on the host for agents and MCP servers with zero UID friction, gives you `uid 0` (`root`) inside, and wipes 100% of the session on teardown while keeping configured persistent caches until their TTL expires. The repository holds only `.blood` source files (`5` packages, `39` source/test `.blood` files, `45` total `.blood` files, `0` `.c`/`.h` files, `0` `std.Unsafe`).
+Vsection is a reproducible, rootless, disposable Linux FHS workspace runner written in **100% Pure Blood (`v0.0.30`)** with **zero Nix requirement**. Coding agents and ad-hoc experiments stay out of your host filesystem: Vsection resolves an app list in `system.conf`, fetches Ed25519-verified binary packages from `cache.nixos.org` via its pure-Blood `pkg/store` client, exposes `<session>/work/` on the host for agents and MCP servers with zero UID friction, gives you `uid 0` (`root`) inside, and wipes 100% of the session on teardown while keeping configured persistent caches until their TTL expires. The repository holds only `.blood` source files (`5` packages, `39` source/test `.blood` files, `45` total `.blood` files, `0` `.c`/`.h` files, `0` `std.Unsafe`).
 
-> **Status:** `v0.0.4` release (`121/121` unit & live rootless E2E tests, self-hosting inside its own zero-Nix [`/system.conf`](/system.conf), GitHub Actions CI matrix in [`/.github/workflows/ci.yml`](/.github/workflows/ci.yml) and release pipeline in [`/.github/workflows/release.yml`](/.github/workflows/release.yml)).
+> **Status:** `v0.0.5` release (Pure Blood `v0.0.30`, self-hosting inside its own zero-Nix [`/system.conf`](/system.conf), GitHub Actions CI matrix in [`/.github/workflows/ci.yml`](/.github/workflows/ci.yml) and release pipeline in [`/.github/workflows/release.yml`](/.github/workflows/release.yml)).
 
 ## Quick Start
 
@@ -88,14 +88,14 @@ vsection cache ls
 
 ### Build & Install
 
-Prebuilt SHA-256-verified tarballs for `x86_64-linux` and `aarch64-linux` ship on [GitHub Releases](https://github.com/cinderflaer/Vsection/releases) for `v0.0.4` (see [`/docs/GETTING_STARTED.md`](/docs/GETTING_STARTED.md#install-prebuilt-release-binary-v004) for the copy-paste install snippet). On Arch Linux, install from the AUR ([`vsection-bin`](https://aur.archlinux.org/packages/vsection-bin)):
+Prebuilt SHA-256-verified tarballs for `x86_64-linux` and `aarch64-linux` ship on [GitHub Releases](https://github.com/cinderflaer/Vsection/releases) for `v0.0.5` (see [`/docs/GETTING_STARTED.md`](/docs/GETTING_STARTED.md#install-prebuilt-release-binary-v005) for the copy-paste install snippet). On Arch Linux, install from the AUR ([`vsection-bin`](https://aur.archlinux.org/packages/vsection-bin)):
 
 ```sh
 yay -S vsection-bin   # or: paru -S vsection-bin
 ```
 
 ```sh
-# Or build from source on any Linux distro (requires Blood 0.0.26, clang, lld, curl)
+# Or build from source on any Linux distro (requires Blood 0.0.30, clang, lld, curl)
 git clone https://github.com/cinderflaer/Vsection.git
 cd Vsection
 blood check &&
@@ -112,7 +112,7 @@ Optional NixOS and Home Manager packaging (`packages.default`, `nixosModules.def
 
 ### Self-Hosting, MCP Server & Antigravity Plugin
 
-- **Self-hosting ([`/system.conf`](/system.conf), [`/system.lock`](/system.lock)):** Develop, test, and build Vsection itself inside a Vsection sandbox (SHA-256-verified Blood `0.0.26` persisted in a 30-day shared `blood` cache + `clang@21` + `lld@21`):
+- **Self-hosting ([`/system.conf`](/system.conf), [`/system.lock`](/system.lock)):** Develop, test, and build Vsection itself inside a Vsection sandbox (SHA-256-verified Blood `0.0.30` persisted in a 30-day shared `blood` cache + `clang@21` + `lld@21`):
   ```sh
   vsection up --name vsection-dev --copy .
   vsection exec vsection-dev --cwd /work/Vsection -- blood test pkg/conf pkg/store pkg/state
@@ -172,7 +172,7 @@ flowchart LR
 - `curl` (for fetching narinfos/NARs from `cache.nixos.org` and Hydra channel metadata)
 - Optional `xz` (only for legacy `.nar.xz` archives; `.nar.zst` is decompressed in-process via Pure Blood `std.compress.zstd`)
 - **Zero Nix installation required** on any Linux distro
-- Blood `0.0.26` (only to build Vsection from source; [`/system.conf`](/system.conf) installs it)
+- Blood `0.0.30` (only to build Vsection from source; [`/system.conf`](/system.conf) installs it)
 
 Verified end-to-end across Linux distributions (`Ubuntu 24.04.5 LTS`, `Debian 13 Trixie`, `Fedora 43 Cloud` SELinux Enforcing, `Arch Linux`, `NixOS 26.05`).
 
@@ -183,7 +183,7 @@ Verified end-to-end across Linux distributions (`Ubuntu 24.04.5 LTS`, `Debian 13
 - [`/docs/CLI_REFERENCE.md`](/docs/CLI_REFERENCE.md) - Complete CLI subcommands (`add`, `remove`, `search`, `update`, `lock`, `build --frozen`, `--worktree`, `mcp`), aliases, flags, and environment variables
 - [`/docs/SYSTEM_CONF.md`](/docs/SYSTEM_CONF.md) - Flat app-list `system.conf` schema, friendly aliases & `@version` tags, auto-managed `system.lock`, `allow_hosts`, `[limits]`, `[vm]`, `[[cache]]`, and `[[mount]]`
 - [`/docs/BENCHMARKS.md`](/docs/BENCHMARKS.md) - Verified `v0.0.1` benchmarks, memory/binary footprint, and reproducible methodology
-- [`/CHANGELOG.md`](/CHANGELOG.md) - Release notes for `v0.0.4`, `v0.0.3`, `v0.0.2`, and `v0.0.1`
+- [`/CHANGELOG.md`](/CHANGELOG.md) - Release notes for `v0.0.5`, `v0.0.4`, `v0.0.3`, `v0.0.2`, and `v0.0.1`
 - [`/ROADMAP.md`](/ROADMAP.md) - List of what is still missing
 - [`/AGENTS.md`](/AGENTS.md) - Repository map and verification gates for coding agents
 - [`/LICENSE`](/LICENSE) - MIT License

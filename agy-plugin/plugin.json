@@ -1,7 +1,7 @@
 {
   "name": "vsection",
   "displayName": "Vsection",
-  "version": "0.0.4",
+  "version": "0.0.5",
   "description": "Spawn 100% reproducible, zero-Nix, rootless, throwaway Linux FHS workspaces with app-list system.conf, --worktree git isolation, persistent caches, and a native 20-tool MCP server.",
   "logo": "assets/logo.svg",
   "repository": "https://github.com/cinderflaer/Vsection",

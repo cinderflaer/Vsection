@@ -5,7 +5,7 @@ description: Spawn 100% reproducible, zero-Nix, rootless, disposable Linux FHS w
 
 # Vsection
 
-`vsection` (pure Blood `0.0.26`, installed at `~/.local/bin/vsection`, zero Nix required) resolves app lists from `cache.nixos.org` with Ed25519 signature verification (`pkg/store`), unpacks NARs into `<cache_dir>/store`, and launches unprivileged Linux namespace sessions (`user`, `mnt`, `uts`, `pid`, optional `net`) backed by kernel `overlayfs`.
+`vsection` (pure Blood `0.0.30`, installed at `~/.local/bin/vsection`, zero Nix required) resolves app lists from `cache.nixos.org` with Ed25519 signature verification (`pkg/store`), unpacks NARs into `<cache_dir>/store`, and launches unprivileged Linux namespace sessions (`user`, `mnt`, `uts`, `pid`, optional `net`) backed by kernel `overlayfs`.
 
 - **Host agent + host MCPs stay on the host:** Active sessions expose a user-owned directory `<session>/work` (`vsection path [SESSION]`). Open, read, and edit files there with host tools and MCPs with zero UID mismatch.
 - **Root access inside a clean `/`:** Inside `vsection exec` / `enter`, you run as `uid 0` (`root`) over an ephemeral overlayfs. Writes to `/etc`, `/usr`, `/var`, `/tmp`, `/root`, and `/work` do not touch the host.

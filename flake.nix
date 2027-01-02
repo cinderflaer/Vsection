@@ -10,9 +10,9 @@
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f system);
 
-      bloodVersion = "0.0.26";
-      bloodRev = "5e39bf1df33b6f948a10ad29dc8060682bf0233d";
-      bloodSrcSha256 = "1k5x8m60vjkwp9gj0dqibn8xk5hnscj5m8sdzbqlcynl9g8n61qx";
+      bloodVersion = "0.0.30";
+      bloodRev = "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309";
+      bloodSrcSha256 = "1faf5sgba2kg09kqpffqw5b99x8kbbnxp7v4x3mxk993d4s07lcq";
 
       mkHelpers = system:
         let
@@ -23,13 +23,13 @@
           bloodSources = {
             x86_64-linux = {
               host = "linux-x86_64";
-              sha256 = "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6";
+              sha256 = "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab";
               ld = "/lib64/ld-linux-x86-64.so.2";
               fallbackLd = "${pkgs.glibc}/lib/ld-linux-x86-64.so.2";
             };
             aarch64-linux = {
               host = "linux-arm64";
-              sha256 = "5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870";
+              sha256 = "db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387";
               ld = "/lib/ld-linux-aarch64.so.1";
               fallbackLd = "${pkgs.glibc}/lib/ld-linux-aarch64.so.1";
             };
@@ -125,7 +125,7 @@
 
           vsectionPkg = pkgs.stdenvNoCC.mkDerivation {
             pname = "vsection";
-            version = "0.0.4";
+            version = "0.0.5";
             src = self;
             nativeBuildInputs = [ bloodCc nativeClang llvm.lld ];
             dontConfigure = true;
@@ -257,7 +257,7 @@
 
           unit-tests = pkgs.stdenvNoCC.mkDerivation {
             pname = "vsection-unit-tests";
-            version = "0.0.4";
+            version = "0.0.5";
             src = self;
             nativeBuildInputs = [ h.bloodCc h.nativeClang h.llvm.lld ];
             dontConfigure = true;

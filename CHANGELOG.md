@@ -4,6 +4,15 @@ This file tracks notable changes to Vsection.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.5] - 2027-01-02
+
+Maintenance release built on **Blood `v0.0.30`**.
+
+### Changed
+
+- **Blood `v0.0.30` toolchain upgrade:** Upgraded workspace toolchain pin (`workspace.blood`), `package.lock` (`toml` pinned to `refs/tags/v0.0.30` / `c28f09053cb2`), `system.conf`, built-in `blood` starter template (`pkg/conf/templates.blood`), `flake.nix`, GitHub Actions CI/release workflows, and documentation to Blood `v0.0.30` with verified SHA-256 checksums for `x86_64-linux` and `aarch64-linux`.
+- **Version bump:** Updated CLI (`vsection --version` -> `vsection 0.0.5`), MCP `serverInfo.version`, guest `/etc/os-release` `VERSION_ID`, `flake.nix`, `packaging/aur/PKGBUILD`, and `agy-plugin/plugin.json` to `0.0.5`.
+
 ## [0.0.4] - 2026-12-27
 
 Feature and reliability release built on **Blood `v0.0.25`** (`121/121` unit & live rootless E2E tests, `20` native MCP tools).

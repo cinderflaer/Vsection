@@ -2,7 +2,7 @@
 
 <p align="center"><img src="/docs/assets/vsection-arch.svg" alt="Vsection Architecture" width="100%"></p>
 
-Vsection is a single-workspace, **100% Pure Blood `v0.0.26`** repository rooted at [`/workspace.blood`](/workspace.blood) with **zero Nix CLI dependency**.
+Vsection is a single-workspace, **100% Pure Blood `v0.0.30`** repository rooted at [`/workspace.blood`](/workspace.blood) with **zero Nix CLI dependency**.
 The workspace contains **5 packages** (**39** source/test `.blood` files across `pkg/` and `vsection/`, **45** total `.blood` files including manifests) with **0** `.c`/`.h` source files and **0** `std.Unsafe` blocks. The workspace test suite comprises **121** unit and live rootless E2E tests (`blood test --show-output`), gated by [`/.github/workflows/ci.yml`](/.github/workflows/ci.yml).
 
 ## Workspace Layout

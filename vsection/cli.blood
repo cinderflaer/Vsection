@@ -141,7 +141,7 @@ pub enum Command {
 }
 
 pub fn version_text() -> str {
-    "vsection 0.0.4\n"
+    "vsection 0.0.5\n"
 }
 
 pub fn usage_text() -> str {

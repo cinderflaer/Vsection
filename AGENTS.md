@@ -1,6 +1,6 @@
 # Vsection
 
-Vsection is a **100% Pure Blood `v0.0.26`** repository (`5` packages, `39` source/test `.blood` files, `45` total `.blood` files, `0` `.c`/`.h` files, `0` `std.Unsafe`).
+Vsection is a **100% Pure Blood `v0.0.30`** repository (`5` packages, `39` source/test `.blood` files, `45` total `.blood` files, `0` `.c`/`.h` files, `0` `std.Unsafe`).
 
 ## Where Everything Lives
 
@@ -13,12 +13,12 @@ Vsection is a **100% Pure Blood `v0.0.26`** repository (`5` packages, `39` sourc
 | Pure-Blood glibc namespace, `overlayfs`, `pidfd`, `FICLONE`, `unlinkat` engine (`c_sources: []`) | [`/pkg/linux_ns/`](/pkg/linux_ns/package.blood) |
 | CLI driver, `store_ops.blood`, `mcp.blood` (20 tools), live rootless E2E suite | [`/vsection/`](/vsection/package.blood) |
 | Self-hosting workspace config & lockfile | [`/system.conf`](/system.conf), [`/system.lock`](/system.lock) |
-| Optional Nix Blood `v0.0.26` devShell / packaging flake | [`/flake.nix`](/flake.nix) |
+| Optional Nix Blood `v0.0.30` devShell / packaging flake | [`/flake.nix`](/flake.nix) |
 | Antigravity plugin bundle | [`/agy-plugin/`](/agy-plugin/plugin.json) |
 
 ## Environment & Build
 
-Develop inside a self-hosted Vsection workspace (`vsection up --name vsection-dev --copy .`) or with Blood `v0.0.26` + `clang` + `lld` on any Linux distro (optional `nix develop` also works):
+Develop inside a self-hosted Vsection workspace (`vsection up --name vsection-dev --copy .`) or with Blood `v0.0.30` + `clang` + `lld` on any Linux distro (optional `nix develop` also works):
 
 ```sh
 vsection exec vsection-dev --cwd /work/Vsection -- sh -c '
@@ -35,7 +35,7 @@ VSECTION_BIN="$PWD/target/vsection" blood test --timeout 300 --show-output
 - Zero `std.Unsafe`; `pkg/conf`, `pkg/store`, and `pkg/state` MUST keep `caps: []` and zero `ffi`.
 - Zero `nix build`, `nix flake`, or `run_nix_cmd` invocations in `pkg/` or `vsection/`.
 - `pkg/linux_ns` MUST keep `c_sources: []` (glibc `extern service` only).
-- Every `.blood` file declares `namespace <pkg>` on line 1; follow Blood `v0.0.26` syntax (`pub`/`priv`, `//`/`///` comments only, no `let mut`, `for ... else`).
+- Every `.blood` file declares `namespace <pkg>` on line 1; follow Blood `v0.0.30` syntax (`pub`/`priv`, `//`/`///` comments only, no `let mut`, `for ... else`).
 - No wall-clock latency assertions in CI tests; assert exact functional outcomes and print timings as informational output.
 - No `..` segments in Markdown links; use repo-root paths (e.g. `/docs/BENCHMARKS.md`).
 

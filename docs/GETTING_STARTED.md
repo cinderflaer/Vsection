@@ -4,7 +4,7 @@
 
 - **OS & Architecture:** Linux `x86_64-linux` or `aarch64-linux` with unprivileged user namespaces (`CLONE_NEWUSER`) and userns `overlayfs` support. Works on **Ubuntu, Debian, Fedora, Arch Linux, and NixOS** with **zero Nix installation required**.
 - **Runtime tools:** `curl` (used by `pkg/store` to fetch Hydra channel metadata and `cache.nixos.org` narinfos/NARs). `xz` is optional and only needed if a legacy `.nar.xz` archive is encountered; `.nar.zst` archives are decompressed in-process via Pure Blood `std.compress.zstd`.
-- **Build-from-source tools:** Blood `v0.0.26`, `clang` (18+), and `lld`.
+- **Build-from-source tools:** Blood `v0.0.30`, `clang` (18+), and `lld`.
 
 > **Ubuntu 24.04+ AppArmor note:** Ubuntu restricts unprivileged user namespaces by default (`kernel.apparmor_restrict_unprivileged_userns=1`). Vsection detects this and reports an actionable message; either add an AppArmor profile permitting `userns` for `vsection` or run `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`.
 
@@ -17,12 +17,12 @@ yay -S vsection-bin
 # or: paru -S vsection-bin
 ```
 
-## Install Prebuilt Release Binary (`v0.0.4`)
+## Install Prebuilt Release Binary (`v0.0.5`)
 
 Download a SHA-256-verified tarball for `x86_64-linux` or `aarch64-linux` from [GitHub Releases](https://github.com/cinderflaer/Vsection/releases):
 
 ```sh
-ver=v0.0.4
+ver=v0.0.5
 arch=$(uname -m)   # x86_64 or aarch64
 archive="vsection-${ver}-linux-${arch}.tar.gz"
 base="https://github.com/cinderflaer/Vsection/releases/download/${ver}"
@@ -135,7 +135,7 @@ Vsection bind-mounts `<repo>/.git` so `git status`, `git diff`, and `git commit`
 
 ## Workflow 4: Developing Vsection Inside Vsection
 
-The repository ships its own zero-Nix [`/system.conf`](/system.conf) and [`/system.lock`](/system.lock) with `clang@21`, `lld@21`, `git`, `ripgrep`, `fd`, `jq`, and SHA-256-verified Blood `0.0.26` cached in a 30-day shared `blood` cache:
+The repository ships its own zero-Nix [`/system.conf`](/system.conf) and [`/system.lock`](/system.lock) with `clang@21`, `lld@21`, `git`, `ripgrep`, `fd`, `jq`, and SHA-256-verified Blood `0.0.30` cached in a 30-day shared `blood` cache:
 
 ```sh
 cd Vsection

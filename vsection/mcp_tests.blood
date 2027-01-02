@@ -157,7 +157,7 @@ test "mcp initialize negotiation and tools/list schema validity" {
     let res1 = parse_json_doc(r1b.view_of()).field("result")?
     assert res1.field("protocolVersion")?.as_str()? == "2025-06-18"
     assert res1.field("serverInfo")?.field("name")?.as_str()? == "vsection"
-    assert res1.field("serverInfo")?.field("version")?.as_str()? == "0.0.4"
+    assert res1.field("serverInfo")?.field("version")?.as_str()? == "0.0.5"
     assert !res1.field("capabilities")?.field("tools")?.field("listChanged")?.as_bool()?
 
     let init_2024 = mcp_handle_line_with(

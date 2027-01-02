@@ -1,6 +1,6 @@
 # Vsection Antigravity Plugin
 
-Integrates [Vsection](https://github.com/cinderflaer/Vsection), a pure-Blood (`0.0.26`) tool for spawning reproducible, rootless, disposable Linux FHS workspaces, into Antigravity.
+Integrates [Vsection](https://github.com/cinderflaer/Vsection), a pure-Blood (`0.0.30`) tool for spawning reproducible, rootless, disposable Linux FHS workspaces, into Antigravity.
 
 ## What This Plugin Provides
 

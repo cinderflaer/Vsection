@@ -34,7 +34,7 @@
 | `vsection cache rm <SCOPE/NAME>` | - | Delete one non-active cache (`shared/<name>` or `project/<proj>/<name>`) |
 | `vsection cache clear --yes` | - | Delete all non-active persistent caches |
 | `vsection mcp [--stdio]` | - | Run native Pure-Blood MCP server (JSON-RPC 2.0 NDJSON over stdio; **20 tools**: `vsection_up`, `vsection_exec`, `vsection_run`, `vsection_down`, `vsection_ls`, `vsection_path`, `vsection_diff`, `vsection_export`, `vsection_snapshot`, `vsection_reset`, `vsection_fork`, `vsection_stats`, `vsection_doctor`, `vsection_outdated`, `vsection_cache_ls`, `vsection_cache_prune`, `vsection_add`, `vsection_remove`, `vsection_search`, `vsection_update`) |
-| `vsection --version` | `-V`, `version` | Print version (`vsection 0.0.4`) |
+| `vsection --version` | `-V`, `version` | Print version (`vsection 0.0.5`) |
 | `vsection --help` | `-h`, `help` | Print top-level usage |
 
 ## `up` and `run` Options

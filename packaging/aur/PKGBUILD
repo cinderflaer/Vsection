@@ -1,7 +1,7 @@
 # Maintainer: cinderflaer <https://github.com/cinderflaer>
 
 pkgname=vsection-bin
-pkgver=0.0.4
+pkgver=0.0.5
 pkgrel=1
 pkgdesc="Reproducible, zero-Nix, rootless Linux FHS workspaces for coding agents"
 arch=('x86_64' 'aarch64')
